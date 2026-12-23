@@ -785,11 +785,11 @@ def test_strangers_cannot_submit(world: World) -> None:
 
 def test_descriptions_have_to_fit_into_an_answer(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """Volunteers do not read answers of any size, so a task that takes megabytes to describe would never be done."""
-    with pytest.raises(HubError, match=r"task 't0' takes \d+ characters to describe; put large arguments into files"):
+    with pytest.raises(HubError, match=r"task 't0' takes \d+ bytes to describe; put large arguments into files"):
         world.submit(simple_graph(args=["x" * 60_000] * 40))
     world.submit(simple_graph(5))
     assert len(world.lease(world.join("alice", approved=True), 2)) == 2
-    monkeypatch.setattr("csci.hub.core.MAX_GRANT_CHARS", 1)
+    monkeypatch.setattr("csci.hub.core.MAX_GRANT_BYTES", 1)
     assert len(world.lease(world.join("bob", approved=True), 2)) == 1
 
 

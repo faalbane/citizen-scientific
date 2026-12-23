@@ -23,7 +23,7 @@ from typing import Final, Literal
 from pydantic import ValidationError
 
 from csci.blobs import BlobMismatch, BlobMissing, BlobStore, BlobTooLarge
-from csci.client import HubClient, HubRefused, HubUnreachable, printable
+from csci.client import MAX_WORK_BYTES, HubClient, HubRefused, HubUnreachable, printable
 from csci.evidence import Attestation, Vote
 from csci.identity import Identity
 from csci.model import CertificatePolicy, Outcome, Unit, policy_digest
@@ -230,7 +230,7 @@ class Agent:
         slots = min(slots, MAX_SLOTS)
         request = LeaseRequest(slots=slots, memory_bytes=max(memory, 0), runtime=RUNTIME_ID)
         try:
-            reply = LeaseReply.from_wire(self._client.post("/v1/leases", request))
+            reply = LeaseReply.from_wire(self._client.post("/v1/leases", request, MAX_WORK_BYTES))
         except ValidationError as exc:
             raise HubUnreachable("the hub handed out something that this version of csci cannot read") from exc
         leases = {grant.lease for grant in reply.leases}
@@ -342,6 +342,7 @@ class Agent:
         while not task.cancel.is_set():
             try:
                 self._client.download(digest, self._store, limit, task.cancel)
+                self._connection()
                 return
             except BlobTooLarge:
                 raise _Declined("its inputs are larger than allowed here") from None
@@ -352,6 +353,8 @@ class Agent:
             except HubUnreachable as exc:
                 if time.monotonic() > deadline:
                     raise _Declined(f"could not fetch its inputs: {exc}") from None
+                if not task.cancel.is_set():
+                    self._connection(str(exc))
             task.cancel.wait(delay * random.uniform(0.5, 1.5))  # noqa: S311
             delay = min(delay * 2, 60.0)
         raise HostError("cancelled", "stopped while downloading")
@@ -389,9 +392,11 @@ class Agent:
             cancel=task.cancel,
             cache=self._compiled,
         )
-        with contextlib.suppress(OSError):  # often an input of the next task, but not worth losing the result for
-            for data in result.execution.outputs.values():
-                self._store.put(data)
+        outputs = result.execution.outputs.values()
+        if sum(map(len, outputs)) <= self._options.disk_bytes // 2:
+            with contextlib.suppress(OSError):  # often an input of the next task, but not worth losing the result for
+                for data in outputs:
+                    self._store.put(data)
         return result
 
     def outcome_to_report(self, grant: LeaseGrant, result: SandboxResult) -> Outcome:
@@ -480,7 +485,10 @@ class Agent:
         ``private`` details may name files on this computer, and with them its owner. They are not for the hub.
         """
         self._setback()
-        self._on_event(Event("failed", task.label, printable(f"{reason}: {detail}")))
+        why = (
+            detail if len(detail) <= 400 else f"... {detail[-400:]}"
+        )  # the last lines of a traceback say what happened
+        self._on_event(Event("failed", task.label, printable(f"{reason}: {why}")))
         self._release(task.grant, reason, "" if private else detail)
 
     def _release(self, grant: LeaseGrant, reason: ReleaseReason, detail: str = "") -> None:

@@ -19,7 +19,7 @@ from csci.hub.state import Conflict, Forbidden, HubError, HubState, NotFound, ou
 from csci.model import MAX_NODES, CertificatePolicy, Manifest, Node, Outcome, QuorumPolicy, Unit, policy_digest
 from csci.runtime.abi import RUNTIME_ID
 
-MAX_NODE_CHARS: Final = 2**21
+MAX_NODE_BYTES: Final = 2**21
 START_BATCH: Final = 200
 
 
@@ -115,10 +115,10 @@ class Graphs(HubState):
     @staticmethod
     def _described(node: Node) -> str:
         """A task as it is stored, and in much the same form sent to every volunteer who takes it."""
-        spec = node.to_canonical().decode("utf-8")
-        if len(spec) > MAX_NODE_CHARS:
-            raise HubError(f"task {node.id!r} takes {len(spec)} characters to describe; put large arguments into files")
-        return spec
+        spec = node.to_canonical()
+        if len(spec) > MAX_NODE_BYTES:
+            raise HubError(f"task {node.id!r} takes {len(spec)} bytes to describe; put large arguments into files")
+        return spec.decode("utf-8")
 
     def _missing(self, digests: Iterable[str], submitter: str) -> list[str]:
         """Files that ``submitter`` has to upload first. One that is here for another reason is not mentioned."""

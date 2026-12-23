@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import os
 import re
 import signal
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from socket import gethostname
@@ -14,7 +18,7 @@ import pytest
 
 from csci import Graph, Limits, quorum
 from csci.checkpoint import Checkpoint
-from csci.cli import volunteer
+from csci.cli import main, volunteer
 from csci.cli.computations import submit_graph
 from csci.cli.console import Console
 from csci.cli.volunteer import Reporter
@@ -32,6 +36,7 @@ from csci.worker.agent import Agent, Event
 from tests.cli.conftest import ANYWHERE, Cli, RealHub, process, read_until
 from tests.conftest import SPIN
 from tests.hub.world import World, simple_graph
+from tests.net.support import honest
 
 ANOTHER_KEY = Identity.from_seed(b"x" * 32).id
 
@@ -148,7 +153,8 @@ def test_limits_reach_the_harness(cli: Cli, world: World, monkeypatch: pytest.Mo
     (agent,) = seen
     chosen = agent._options
     assert (chosen.slots, chosen.memory_bytes, chosen.task_seconds, chosen.max_tasks) == (3, 5 * 2**30, 7200, 7)
-    assert (chosen.disk_bytes, chosen.max_input_bytes) == (2**29, 2**29), "one task may not download more than all"
+    assert chosen.disk_bytes == 2**29
+    assert chosen.max_input_bytes == 2**29 // 3, "all three may be downloading at the same time"
     assert (chosen.name, chosen.until_idle) == ("me", True)
 
 
@@ -271,6 +277,76 @@ def test_stopping(
         assert output.rstrip().endswith("Thank you!")
         with hub.db.read() as tx:
             assert [row["state"] for row in tx.execute("SELECT state FROM leases")] == leases
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform != "linux", reason="looks at processes in /proc")
+def test_ctrl_z_pauses_the_tasks_as_well(tmp_path: Path) -> None:
+    """The shell said "Stopped", and the sandboxes went on computing, without heartbeats and without a time limit."""
+
+    def states() -> set[str]:
+        family = [harness.pid]
+        for task in Path(f"/proc/{harness.pid}/task").iterdir():
+            family += map(int, (task / "children").read_text().split())
+        return {Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] for pid in family}
+
+    def wait_for(condition: Callable[[set[str]], bool]) -> None:
+        deadline = time.monotonic() + 30
+        while not condition(states()):
+            assert time.monotonic() < deadline, states()
+            time.sleep(0.05)
+
+    Hub.create(tmp_path / "hub", "Test hub")
+    graph = Graph("spin")
+    kernel = graph.kernel("spin", SPIN)
+    for number in range(2):
+        limits = Limits(fuel=10**13, memory_bytes=2**20)
+        graph.task(f"t{number}", kernel, args=[number], limits=limits, verify=quorum(2))
+    with background_hub(tmp_path / "hub", HubConfig(min_free_bytes=0)) as (hub, url):
+        me = Identity.load_or_create(tmp_path / "me.pem")
+        hub.authorize(me.id, "me")
+        submit_graph(HubClient(url, KnownHubs(tmp_path / "known.json"), me), graph)
+        with process("work", url, "--cores", "2", ANYWHERE) as harness:
+            read_until(harness, "started")
+            read_until(harness, "started")
+            harness.send_signal(signal.SIGTSTP)
+            wait_for(lambda found: found == {"T"})
+            harness.send_signal(signal.SIGCONT)
+            wait_for(lambda found: "T" not in found and "R" in found)
+            harness.send_signal(signal.SIGTERM)
+            assert "Stopping now" in harness.communicate(timeout=60)[0]
+
+
+def test_a_full_disk_costs_log_lines_and_no_tasks(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`csci work >> log` ended at its next message when the disk was full, and threw away what it was computing."""
+    world.submit(simple_graph(3))
+    lost = []
+
+    class Full(io.StringIO):
+        def write(self, text: str) -> int:
+            if re.match(r"\d\d:\d\d:\d\d", text):
+                lost.append(text)
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stdout", full := Full())
+    monkeypatch.setattr(Agent, "_execute", lambda _, task: honest(task.grant.unit))
+    assert main(["work", os.environ["CSCI_HUB"], "--cores", "1", "--tasks", "3", ANYWHERE]) == 0
+    assert len(lost) >= 6, "started and handed in, three times"
+    assert "Stopped after handing in 3 results." in full.getvalue()
+
+
+def test_elsewhere_a_line_that_cannot_be_written_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whoever writes results to a full disk has to notice."""
+
+    class Full(io.StringIO):
+        def write(self, _: str) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(sys, "stdout", Full())
+    console = Console()
+    with pytest.raises(OSError, match="No space left"):
+        console.say("a result")
 
 
 # --- csci doctor and csci id ----------------------------------------------------------------------------

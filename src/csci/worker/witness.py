@@ -13,7 +13,7 @@ from pathlib import Path
 
 from csci.canonical import digest_bytes
 from csci.checkpoint import Checkpoint, CheckpointError
-from csci.client import HubClient, HubRefused, HubUnreachable
+from csci.client import MAX_SMALL_BYTES, HubClient, HubRefused, HubUnreachable
 from csci.evidence import LogView
 from csci.merkle import EMPTY_ROOT, verify_consistency
 
@@ -24,7 +24,7 @@ class LogTampered(Exception):
 
 def current_checkpoint(client: HubClient) -> tuple[bytes, Checkpoint]:
     """The hub's latest statement about its log: the signed note, and what it says."""
-    note = client.get("/v1/log/checkpoint")
+    note = client.get("/v1/log/checkpoint", MAX_SMALL_BYTES)
     try:
         checkpoint = Checkpoint.verify(note, client.hub)
     except CheckpointError as exc:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import io
 import os
 import sys
 from pathlib import Path
@@ -82,3 +84,19 @@ def test_key_files(tmp_path: Path) -> None:
 
 def test_repr_does_not_leak_the_private_key() -> None:
     assert "PrivateKey" not in repr(Identity.generate())
+
+
+def test_a_full_disk_leaves_no_broken_key_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It blocked every later start: "restore it from a backup". There never was anything to restore."""
+
+    class Full(io.FileIO):
+        def write(self, _: object) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    path = tmp_path / "identity.pem"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", Full)
+        with pytest.raises(OSError, match="No space left"):
+            Identity.load_or_create(path)
+    assert not path.exists()
+    assert Identity.load_or_create(path).id == Identity.load_or_create(path).id

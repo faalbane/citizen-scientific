@@ -63,6 +63,7 @@ class Console:
     """Where one command writes. May be used from several threads."""
 
     def __init__(self) -> None:
+        self.may_lose_lines = False  # if one cannot be written, carry on without it
         self._out, self._err = sys.stdout, sys.stderr
         self._terminal = self._out.isatty() and self._err.isatty()
         self._colour = (
@@ -167,9 +168,13 @@ class Console:
         if self._colour and style in _CODES:
             line = f"\x1b[{_CODES[style]}m{line}\x1b[0m"
         with self._lock:
-            self._clear_progress()
-            stream.write(line + "\n")
-            stream.flush()
+            try:
+                self._clear_progress()
+                stream.write(line + "\n")
+                stream.flush()
+            except OSError:
+                if not self.may_lose_lines:
+                    raise
 
     def _clear_progress(self) -> None:
         if self._progress_length:

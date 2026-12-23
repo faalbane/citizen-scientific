@@ -838,7 +838,49 @@ def test_abandoning_while_the_hub_is_away_does_not_take_hours(
     harness.abandon()
     harness.finish(20)  # and not after the 100 seconds until the next attempt
     assert releases(fake) == [("shutdown", "")]
-    assert harness.kinds() == ["started", *(["offline"] if step != "blobs" else []), "failed"]
+    assert harness.kinds() == ["started", "offline", "failed"]
+
+
+def test_the_volunteer_hears_that_inputs_do_not_arrive(
+    fake: FakeHub, volunteer: Callable[..., Volunteer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """For a quarter of an hour, a harness that could not download anything only said that it had started a task."""
+    monkeypatch.setattr("csci.worker.agent.random.uniform", lambda *_: 0.001)
+    fake.replies["leases"] = [fake.offer(grant())]
+    fake.replies["blobs"] = [httpx.ConnectError("no route to host")] * 3
+    harness = volunteer().start().finish()
+    assert harness.kinds() == ["started", "offline", "online", "counted"]
+
+
+def test_what_a_crash_says_in_the_end_is_what_counts(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:
+    traceback = (
+        "Traceback (most recent call last):\n" + '  File "x.py", line 1\n' * 50 + "ImportError: no module named x"
+    )
+
+    def crash(_: _Task) -> SandboxResult:
+        raise HostError("crashed", traceback)
+
+    fake.replies["leases"] = [fake.offer(grant())]
+    harness = volunteer(crash).start().finish()
+    (failed,) = (event for event in harness.events if event.kind == "failed")
+    assert failed.detail.startswith("crashed: ... ")
+    assert failed.detail.endswith("ImportError: no module named x")
+
+
+@pytest.mark.parametrize(("size", "kept"), [(50_000, True), (50_001, False)])
+def test_large_results_do_not_fill_the_disk(
+    volunteer: Callable[..., Volunteer], monkeypatch: pytest.MonkeyPatch, size: int, kept: bool
+) -> None:
+    """They are kept because the next task often needs them, but not at any price."""
+    data = b"x" * size
+    outputs = {"stdout": digest_bytes(data), "stderr": digest_bytes(b"")}
+    outcome = Outcome(status="ok", reason="exit", exit_code=0, fuel=1, outputs=outputs)
+    monkeypatch.setattr("csci.worker.agent.sandbox.run", lambda *_, **__: result_of(outcome, data))
+    harness = volunteer(disk_bytes=100_000)
+    harness._store.put(b"kernel")
+    result = Agent._execute(harness, _Task(grant()))
+    assert result.execution.outputs["stdout"] == data
+    assert (digest_bytes(data) in harness._store) == kept
 
 
 def test_abandoning_between_two_uploads(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:

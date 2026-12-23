@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import platform
 import queue
 import re
@@ -23,9 +24,9 @@ from csci.canonical import digest_bytes
 from csci.cli.console import Console
 from csci.cli.errors import BAD, FINE, CliError, gist
 from csci.cli.session import hub_address, own_identity, pinned_hubs
-from csci.cli.signals import INTERRUPT, TERMINATE, handling
+from csci.cli.signals import INTERRUPT, SUSPEND, TERMINATE, handling
 from csci.cli.values import format_duration, format_size, parse_volunteer_name, plural
-from csci.client import HubClient, HubRefused, HubUnreachable, printable
+from csci.client import MAX_SMALL_BYTES, HubClient, HubRefused, HubUnreachable, printable
 from csci.identity import Identity, short_id
 from csci.model import Limits, Unit
 from csci.paths import cache_dir, config_dir, identity_file
@@ -165,12 +166,13 @@ def work(args: argparse.Namespace, console: Console) -> int:
     console.say(f"This computer calculates correctly. Tasks are confined by {isolation(lockdown)}.")
 
     identity, name = own_identity(console), _volunteer_name(args.name)
+    slots = args.cores or default_cores()
     options = Options(
         name=name,
-        slots=args.cores or default_cores(),
+        slots=slots,
         memory_bytes=memory,
         disk_bytes=args.disk,
-        max_input_bytes=min(MAX_INPUT_BYTES, args.disk),
+        max_input_bytes=min(MAX_INPUT_BYTES, args.disk // slots),  # they may all be downloading at the same time
         task_seconds=args.max_task_time,
         max_tasks=args.tasks,
         until_idle=args.until_idle,
@@ -187,6 +189,9 @@ def work(args: argparse.Namespace, console: Console) -> int:
             f"Limits     {plural(options.slots, 'task')} at a time, {format_size(memory)} of memory for all of them, "
             f"{format_size(options.disk_bytes)} of disk, {format_duration(options.task_seconds)} per task"
         )
+        # From here on, a line that cannot be written costs that line, and not the tasks in progress: the disk with the log
+        # file may be full, or the terminal gone.
+        console.may_lose_lines = True
         reporter = Reporter(console)
         agent = Agent(client, identity, options, cache=cache_dir(), state=config_dir() / "hub-logs", on_event=reporter)
         supervise(agent, reporter, console)
@@ -209,7 +214,7 @@ def _volunteer_name(chosen: str | None) -> str:
 def _summary(client: HubClient, identity: Identity, finished: int) -> str:
     session = f"Stopped after handing in {plural(finished, 'result')}."
     try:
-        record = client.get_json(f"/v1/workers/{identity.id}")
+        record = client.get_json(f"/v1/workers/{identity.id}", MAX_SMALL_BYTES)
     except (HubUnreachable, HubRefused) as exc:
         return f"{session} How many the hub has accepted is not known: {exc}"
     return f"{session} The hub has accepted {record['accepted']:,} of yours so far. Thank you!"
@@ -274,7 +279,7 @@ def supervise(agent: Agent, reporter: Reporter, console: Console) -> None:
             errors.append(exc)
 
     thread = threading.Thread(target=harness, name="csci-harness", daemon=True)
-    with handling((INTERRUPT, *TERMINATE), requests.put):
+    with handling((INTERRUPT, *TERMINATE, *SUSPEND), requests.put):
         thread.start()
         draining = False
         while thread.is_alive():
@@ -282,7 +287,11 @@ def supervise(agent: Agent, reporter: Reporter, console: Console) -> None:
                 received = requests.get(timeout=0.2)
             except queue.Empty:
                 continue
-            if received == INTERRUPT and not draining:
+            if received in SUSPEND:
+                # The terminal has stopped nobody but us: every sandbox has a session of its own.
+                with sandbox.paused():
+                    os.kill(os.getpid(), signal.SIGSTOP)  # until somebody types fg or bg
+            elif received == INTERRUPT and not draining:
                 draining = True
                 agent.drain()
                 if reporter.running:

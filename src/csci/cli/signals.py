@@ -11,6 +11,7 @@ from typing import Final
 INTERRUPT: Final = signal.SIGINT
 # Windows knows no SIGHUP, which elsewhere means that the terminal was closed.
 TERMINATE: Final = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
+SUSPEND: Final = tuple(getattr(signal, name) for name in ("SIGTSTP",) if hasattr(signal, name))  # Ctrl-Z
 
 
 @contextmanager

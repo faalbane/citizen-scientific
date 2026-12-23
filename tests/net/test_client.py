@@ -332,9 +332,15 @@ def test_rubbish_is_not_discussed_item_by_item() -> None:
     assert caught.value.error_count() == 1
 
 
-def test_too_much(fake: FakeHub, client: HubClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client_module, "MAX_ANSWER_BYTES", 40 * 2**20)
-    for ask, limit in ((client.post, client_module.MAX_REPLY_BYTES), (client.get, 40 * 2**20)):
+def test_too_much(fake: FakeHub, client: HubClient) -> None:
+    """Parsed, a megabyte of brackets takes thirty. A hub once made a harness use six gigabytes, whatever its limit was."""
+    small, work = client_module.MAX_SMALL_BYTES, client_module.MAX_WORK_BYTES
+    for ask, limit in (
+        (client.post, small),
+        (client.proof, small),
+        (lambda path: client.post(path, None, work), work),
+        (lambda path: client.get(path, 20 * 2**20), 20 * 2**20),
+    ):
         taken = []
 
         def body(taken: list[int] = taken) -> Iterator[bytes]:
@@ -377,7 +383,7 @@ def test_a_hub_gets_time_to_digest_a_large_request(fake: FakeHub, me: Identity, 
     assert seconds[-1] == client_module.LONGEST_SILENCE_SECONDS
 
 
-def test_nothing_is_unpacked(fake: FakeHub, client: HubClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nothing_is_unpacked(fake: FakeHub, client: HubClient) -> None:
     """A stranger could send a megabyte that unpacks to a gigabyte."""
     bomb = gzip.compress(b"0" * 10**7)
 
@@ -387,9 +393,8 @@ def test_nothing_is_unpacked(fake: FakeHub, client: HubClient, monkeypatch: pyte
         return answer
 
     fake.replies["heartbeat"] = [packed]
-    monkeypatch.setattr(client_module, "MAX_REPLY_BYTES", len(bomb))
     with pytest.raises(HubUnreachable, match="cannot read"):
-        client.post(HEARTBEAT)
+        client.post(HEARTBEAT, None, len(bomb))
 
 
 class Line:

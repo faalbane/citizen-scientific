@@ -122,8 +122,14 @@ class Identity:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # O_EXCL: losing a key means losing an identity and its credit, so never clobber one.
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(pem)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(pem)
+        except (
+            BaseException
+        ):  # the disk is full. What is there is no key, and would look like a damaged one from now on
+            path.unlink()
+            raise
 
     @classmethod
     def load(cls, path: Path) -> Identity:

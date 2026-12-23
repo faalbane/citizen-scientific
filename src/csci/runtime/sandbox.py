@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -176,6 +176,23 @@ class _Watchdog:
         self._thread.join()
 
 
+_running: Final[set[subprocess.Popen[bytes]]] = set()
+_running_lock: Final = threading.Lock()
+
+
+@contextlib.contextmanager
+def paused() -> Iterator[None]:
+    """Stop all sandbox processes that this process has started, and let them go on when the block ends. POSIX only."""
+    with _running_lock:
+        for process in _running:
+            process.send_signal(signal.SIGSTOP)
+        try:
+            yield
+        finally:
+            for process in _running:
+                process.send_signal(signal.SIGCONT)
+
+
 def run(
     unit: Unit,
     wasm: bytes,
@@ -212,6 +229,8 @@ def run(
         creationflags=flags,
         start_new_session=sys.platform != "win32",  # a Ctrl-C at the terminal is for the harness to handle
     )
+    with _running_lock:
+        _running.add(process)
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
     watchdog = _Watchdog(process, wall_seconds, cancel)
@@ -254,6 +273,8 @@ def run(
             detail = "the system killed the sandbox process, probably because this computer ran out of memory"
         raise HostError("crashed", _explained(detail or f"exit status {status}", cap)) from exc
     finally:
+        with _running_lock:
+            _running.discard(process)
         process.kill()
         process.wait()
         watchdog.stop()

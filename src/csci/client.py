@@ -30,8 +30,10 @@ from csci.protocol import HubInfo
 from csci.text import is_plain, made_plain
 from csci.transport import H_HUB_SIGNATURE, H_NONCE, Question, body_hash, new_nonce, sign_request, verify_response
 
-MAX_ANSWER_BYTES: Final = 256 * 2**20
-MAX_REPLY_BYTES: Final = 32 * 2**20  # to what a harness sends; unpacked, that already takes some hundred megabytes
+# Parsed, an answer can take thirty times its size. So a volunteer's computer accepts no more than an honest hub would send.
+MAX_ANSWER_BYTES: Final = 256 * 2**20  # to somebody who asked for all of a large computation
+MAX_WORK_BYTES: Final = 8 * 2**20  # tasks for a volunteer
+MAX_SMALL_BYTES: Final = 2**20  # everything else, such as proofs
 # How long an answer may take: this long, plus the time its size needs on a very slow line. The socket's own timeout starts
 # anew with every byte, so on its own it would wait for years on somebody who sends one byte every twenty seconds.
 PATIENCE_SECONDS: Final = 120.0
@@ -206,7 +208,7 @@ class HubClient:
         headers: dict[str, str],
         content: bytes | Iterable[bytes] = b"",
         size: int = 0,
-        max_bytes: int = MAX_REPLY_BYTES,
+        max_bytes: int = MAX_SMALL_BYTES,
     ) -> tuple[int, bytes, str]:
         try:
             with self._http.stream(
@@ -259,21 +261,27 @@ class HubClient:
         except CanonicalError as exc:
             raise HubGarbled(f"{self.url} sent an answer that this version of csci cannot read") from exc
 
-    def get(self, path: str) -> bytes:
+    def get(self, path: str, max_bytes: int = MAX_ANSWER_BYTES) -> bytes:
         """An authenticated read."""
         nonce = new_nonce()
         try:
             asked = httpx.URL(self.url + path).path  # the way the hub will see it
         except (httpx.InvalidURL, UnicodeError):
             raise HubRefused(404, f"{path[:80]!r} cannot exist on a hub") from None
-        answer = self._send("GET", path, {H_NONCE: nonce}, max_bytes=MAX_ANSWER_BYTES)
+        answer = self._send("GET", path, {H_NONCE: nonce}, max_bytes=max_bytes)
         return self._checked(Question("GET", asked, nonce), *answer)
 
-    def get_json(self, path: str) -> Any:
-        return self._parsed(self.get(path))
+    def get_json(self, path: str, max_bytes: int = MAX_ANSWER_BYTES) -> Any:
+        return self._parsed(self.get(path, max_bytes))
 
     def _signed(
-        self, method: str, path: str, body_sha256: str, content: Callable[[], bytes | Iterable[bytes]], size: int
+        self,
+        method: str,
+        path: str,
+        body_sha256: str,
+        content: Callable[[], bytes | Iterable[bytes]],
+        size: int,
+        max_bytes: int = MAX_SMALL_BYTES,
     ) -> bytes:
         if self.identity is None:
             raise ValueError("this request needs an identity")
@@ -283,7 +291,7 @@ class HubClient:
             headers = sign_request(self.identity, self.hub, method, path, body_sha256, now, question.nonce)
             headers["Content-Length"] = str(size)  # so that the hub can turn down what is too large before it is sent
             try:
-                return self._checked(question, *self._send(method, path, headers, content(), size))
+                return self._checked(question, *self._send(method, path, headers, content(), size, max_bytes))
             except _SignAgain:
                 if attempt:
                     raise
@@ -297,9 +305,9 @@ class HubClient:
             # We know this hub and it has just answered, so whoever speaks now is somebody in between.
             raise HubUnreachable(str(exc)) from exc
 
-    def post(self, path: str, message: Model | None = None) -> Any:
+    def post(self, path: str, message: Model | None = None, max_bytes: int = MAX_SMALL_BYTES) -> Any:
         body = message.to_canonical() if message is not None else b"{}"
-        return self._parsed(self._signed("POST", path, body_hash(body), lambda: body, len(body)))
+        return self._parsed(self._signed("POST", path, body_hash(body), lambda: body, len(body), max_bytes))
 
     def upload(self, path: str, data: bytes, cancel: threading.Event | None = None) -> None:
         """PUT a blob at ``path/<digest>``."""
@@ -334,7 +342,7 @@ class HubClient:
 
     def proof(self, path: str) -> list[bytes]:
         """A Merkle proof. Raises ValueError if the hub itself, and nobody in between, sent something else instead."""
-        body = self.get(path)
+        body = self.get(path, MAX_SMALL_BYTES)
         try:
             return [base64.b64decode(item, validate=True) for item in parse_json(body)["proof"]]
         except (KeyError, TypeError) as exc:

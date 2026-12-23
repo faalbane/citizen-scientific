@@ -38,7 +38,7 @@ MAX_ERRORS_PER_WORKER: Final = 2  # attempts at one task by a computer that keep
 MAX_PAUSE_SECONDS: Final = 3600.0
 LEASE_WINDOW: Final = 256  # tasks to choose from at random, the most urgent ones
 WIDE_WINDOW: Final = 2048  # including others that are just as urgent as the last of these
-MAX_GRANT_CHARS: Final = 2**22  # no more tasks in one answer once their descriptions are this long
+MAX_GRANT_BYTES: Final = 2**22  # no more tasks in one answer once their descriptions are this long; see csci.client
 RECENTLY_SEEN_SECONDS: Final = 600
 IDLE_POLLS_PER_SECOND: Final = 20  # what volunteers who find nothing to do may cost this hub together
 MAX_NEW_WORKERS_PER_NETWORK: Final = 100  # per day
@@ -221,7 +221,7 @@ class Hub(Decisions):
         bind = {"worker": worker, "network": network, "memory": memory}
         effort, described = self._effort_per_run(tx), 0
         pools: dict[str, tuple[list[int], list[int]]] = {}
-        while len(grants) < room and effort and described < MAX_GRANT_CHARS:
+        while len(grants) < room and effort and described < MAX_GRANT_BYTES:
             run = min(effort, key=lambda name: effort[name])
             if run not in pools:
                 pools[run] = self._tasks_for(tx, run, bind)
@@ -232,7 +232,8 @@ class Hub(Decisions):
                 continue
             size, job = len(pool), pool.pop(self._random.randrange(len(pool)))
             grants.append(self._grant(tx, job, size, worker, network))
-            described += tx.execute("SELECT length(unit) + length(policy) FROM jobs WHERE id = ?", (job,)).fetchone()[0]
+            size_of = "SELECT length(CAST(unit AS BLOB)) + length(CAST(policy AS BLOB)) FROM jobs WHERE id = ?"
+            described += tx.execute(size_of, (job,)).fetchone()[0]
             effort[run] += 1
         if not grants and room > 0:
             straggler = self._straggler(tx, bind)
