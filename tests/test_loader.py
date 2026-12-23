@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from csci.loader import LoadError, load_graph, parse_params
+
+FILE = """
+from csci import Graph
+import helper
+
+def graph(count: int = 3, scale: float = 1.5, label: str = "x", fast: bool = False):
+    g = Graph(f"demo-{count}-{scale}-{label}-{fast}-{helper.VALUE}")
+    k = g.kernel("k", b"k")
+    for n in range(count):
+        g.task(f"t{n}", k, args=[n])
+    return g
+"""
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    (tmp_path / "helper.py").write_text("VALUE = 7")
+    target = tmp_path / "graph.py"
+    target.write_text(FILE)
+    return target
+
+
+def test_parameters_are_converted(path: Path) -> None:
+    assert load_graph(path).name == "demo-3-1.5-x-False-7"
+    params = parse_params(["count=1e1", "scale=2", "label=a=b", "fast=yes"])
+    assert load_graph(path, params).name == "demo-10-2.0-a=b-True-7"
+    assert load_graph(path, {"count": "1_0"}).name.startswith("demo-10-")
+
+
+@pytest.mark.parametrize(
+    ("params", "message"),
+    [
+        ({"nope": "1"}, "no parameter 'nope'; it has: count, scale, label, fast"),
+        ({"count": "1.5"}, "whole number"),
+        ({"count": "many"}, "whole number"),
+        ({"scale": "x"}, "must be a number"),
+        ({"fast": "maybe"}, "true or false"),
+    ],
+)
+def test_bad_parameters_are_explained(path: Path, params: dict[str, str], message: str) -> None:
+    with pytest.raises(LoadError, match=message):
+        load_graph(path, params)
+
+
+def test_bad_files(tmp_path: Path) -> None:
+    with pytest.raises(LoadError, match="does not exist"):
+        load_graph(tmp_path / "missing.py")
+    (tmp_path / "empty.py").write_text("")
+    with pytest.raises(LoadError, match="must define a Graph"):
+        load_graph(tmp_path / "empty.py")
+    (tmp_path / "fixed.py").write_text("from csci import Graph\ngraph = Graph('fixed')")
+    assert load_graph(tmp_path / "fixed.py").name == "fixed"
+    with pytest.raises(LoadError, match="takes no parameters"):
+        load_graph(tmp_path / "fixed.py", {"a": "1"})
+    with pytest.raises(LoadError, match="name=value"):
+        parse_params(["oops"])
