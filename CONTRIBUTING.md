@@ -36,6 +36,9 @@ that after touching `src/csci/hub`.
 | `cli/`, `demo.py` | the command line |
 | `hub/static/` | the dashboard: plain JavaScript, no build step |
 
+[Why things are the way they are](docs/decisions.md) gives the reasons, and [where the project stands](docs/status.md) says what is
+checked, what is not, and what comes next. Coding agents find what they need to know first in [AGENTS.md](AGENTS.md).
+
 ## What we care about
 
 * **Say what is true.** An interface that overstates what was verified is a bug, even if every line works.

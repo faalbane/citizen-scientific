@@ -139,6 +139,7 @@ All of them reproduce independently known results, and their tests check that th
 * [Trust model](docs/trust-model.md)
 * [The deterministic runtime](docs/runtime.md)
 * [Protocol](docs/protocol.md)
+* [Where the project stands](docs/status.md), and [why things are the way they are](docs/decisions.md)
 
 ## Related work
 

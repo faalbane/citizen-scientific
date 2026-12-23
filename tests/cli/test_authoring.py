@@ -64,8 +64,10 @@ def test_names_that_this_computer_cannot_tell_apart(tmp_path: Path) -> None:
     ]
     if sys.platform == "linux":
         assert len(save(store, files, tmp_path / "here")) == 3
-    (tmp_path / "elsewhere" / "density" / "out").mkdir(parents=True)
-    (tmp_path / "elsewhere" / "density" / "out" / "J.txt").symlink_to("j.txt")
+        (tmp_path / "elsewhere" / "density" / "out").mkdir(parents=True)
+        (tmp_path / "elsewhere" / "density" / "out" / "J.txt").symlink_to(
+            "j.txt"
+        )  # as if they were one file here as well
     with pytest.raises(
         CliError, match=r"cannot store density/out/J.txt under that name: .*J.txt now holds something else"
     ):

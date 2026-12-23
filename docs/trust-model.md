@@ -91,9 +91,10 @@ A quorum of two protects a task well and a large computation poorly.
 **A ring that helps chance along gets much more than that.** Volunteers decide when they ask for work, and may return tasks.
 If a few keys ask at the same moment again and again, they are dealt a common task sooner or later, and one is enough. We
 simulated computations of 300 tasks with `quorum(3)`. Three keys with a long and honest record, which did 0.3 % of the work, got a
-false result into 11 of 12 of them, where the table says 0.001 %. In a computation of that size they can even choose which task it
-is, with some patience, because each of them may turn down nearly two hundred before the hub makes them wait. So the table shows
-what a larger quorum does against accidents and opportunists. It is no protection against a patient conspiracy.
+false result into 42 of 48 of them, where the table says 0.001 % (`tools/simulate_ring.py` repeats that). In a computation of that
+size they can even choose which task it is, with some patience, because each of them may turn down nearly two hundred before the hub
+makes them wait. So the table shows what a larger quorum does against accidents and opportunists. It is no protection against a
+patient conspiracy.
 
 What makes lying a bad plan is audits: one that hits exposes the ring and everything they ever vouched for. Lying five times
 survives 5 % audits with probability 77 %, twenty times with 36 %, sixty times with 5 %. But somebody who lies exactly once gets
