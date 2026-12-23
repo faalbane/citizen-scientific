@@ -302,7 +302,7 @@ def audit_everything(world: World) -> None:
 
 def test_mass_disagreement_asks_the_operator_instead_of_expelling_everybody(tmp_path: Path) -> None:
     """If one processor family computed differently, every honest owner of one would look like a colluder."""
-    world = World(tmp_path, audit_rate=0, max_suspensions_per_day=2)
+    world = World(tmp_path, audit_rate=0, max_overruled_per_day=2)
     others = [world.join(f"arm{n}", streak=100) for n in range(8)]
     for pair in range(4):
         world.submit(simple_graph(name=f"job{pair}", args=["pair", pair]))
@@ -824,10 +824,9 @@ def test_a_graph_that_was_only_half_started_when_the_hub_died(world: World, monk
     with pytest.raises(StopIteration):
         world.submit(simple_graph(100))
     monkeypatch.undo()
-    world.restart()
     states = "SELECT count(*) FILTER (WHERE state = 'scheduled'), count(*) FILTER (WHERE state = 'waiting') FROM nodes"
     assert world.rows(states) == [(40, 60)]
-    world.hub.resume()
+    world.restart()
     assert world.rows(states) == [(100, 0)]
     for name in ("alice", "bob"):
         world.work(world.join(name, approved=True))
@@ -954,7 +953,7 @@ def test_nobody_is_overruled_by_a_vote_the_referee_had_not_seen(world: World) ->
 
 
 def test_idle_audits_do_not_loop_while_the_operator_is_away(tmp_path: Path) -> None:
-    world = World(tmp_path, audit_rate=0, idle_audits=True, max_suspensions_per_day=1)
+    world = World(tmp_path, audit_rate=0, idle_audits=True, max_overruled_per_day=1)
     for pair in (("m1", "m2"), ("m3", "m4")):
         world.submit(simple_graph(name=pair[0], args=pair))
         for name in pair:

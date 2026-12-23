@@ -8,6 +8,8 @@ from __future__ import annotations
 import secrets
 import shutil
 import sqlite3
+import threading
+from collections.abc import Mapping
 from typing import Final
 
 from csci import __version__
@@ -19,6 +21,7 @@ from csci.hub.state import (
     Forbidden,
     Gone,
     HubError,
+    Missing,
     NotFound,
     OutOfSpace,
     TooMany,
@@ -33,7 +36,8 @@ from csci.runtime.abi import MAX_OUTPUT_FILES, RUNTIME_ID
 ERROR_WORKERS: Final = 3  # computers that failed to run a task before the referee takes over
 MAX_ERRORS_PER_WORKER: Final = 2  # attempts at one task by a computer that keeps failing to run it
 MAX_PAUSE_SECONDS: Final = 3600.0
-LEASE_WINDOW: Final = 256  # tasks to choose from at random
+LEASE_WINDOW: Final = 256  # tasks to choose from at random, the most urgent ones
+WIDE_WINDOW: Final = 2048  # including others that are just as urgent as the last of these
 MAX_GRANT_CHARS: Final = 2**22  # no more tasks in one answer once their descriptions are this long
 RECENTLY_SEEN_SECONDS: Final = 600
 IDLE_POLLS_PER_SECOND: Final = 20  # what volunteers who find nothing to do may cost this hub together
@@ -43,6 +47,7 @@ MAX_PATIENCE_SECONDS: Final = 4 * 3600
 CLOCK_JUMP_SECONDS: Final = 30.0
 UNREFERENCED_BLOB_SECONDS: Final = 24 * 3600
 OLD_LEASE_SECONDS: Final = 3600
+FAILURE_COUNTS_SECONDS: Final = 600  # how long somebody who could not run a task counts as working on its computation
 _EMPTY_BLOB: Final = digest_bytes(b"")
 
 # A volunteer may not take a task it voted on, holds, turned down, or repeatedly failed to run.
@@ -59,14 +64,21 @@ class Hub(Decisions):
     """One hub."""
 
     _ticked_at: float
+    _awake_since: float
+    _last_seen: float  # when the last volunteer was here, before this hub was absent
     _active_volunteers: int
 
     def _prepare(self, tx: sqlite3.Connection) -> None:
         super()._prepare(tx)
         self._refuse_foreign_runtime(tx)
-        self._renew_leases(tx)
         self._active_volunteers = self._count_active(tx)
-        self._ticked_at = self.now()
+        self._ticked_at = self._awake_since = self._last_seen = self.now()
+
+    def wake_up(self) -> None:
+        """Begin to serve, after an absence of any length. Looking at a hub does not need this, and must change nothing."""
+        with self.db.write() as tx:
+            self._forgive_absence(tx)
+        self.resume()
 
     @staticmethod
     def _refuse_foreign_runtime(tx: sqlite3.Connection) -> None:
@@ -82,9 +94,12 @@ class Hub(Decisions):
                 "with the csci version that started it, then upgrade."
             )
 
-    def _renew_leases(self, tx: sqlite3.Connection) -> None:
-        """Volunteers kept computing while this hub was down or suspended. That is not their fault."""
-        deadline = self.now() + self.config.lease_seconds
+    def _forgive_absence(self, tx: sqlite3.Connection) -> None:
+        """Volunteers kept computing while this hub was down or suspended. They need a while to come back."""
+        self._awake_since = self.now()
+        last_seen = tx.execute("SELECT max(seen_at) FROM workers").fetchone()[0]
+        self._last_seen = min(self._awake_since if last_seen is None else last_seen, self._awake_since)
+        deadline = self._awake_since + self.config.lease_seconds
         tx.execute("UPDATE leases SET expires_at = max(expires_at, ?) WHERE state = 'active'", (deadline,))
 
     def _count_active(self, tx: sqlite3.Connection) -> int:
@@ -137,8 +152,12 @@ class Hub(Decisions):
                 )
             if now < row["paused_until"]:
                 pause = int(row["paused_until"] - now) + 1
-                why = {"paused, because tasks keep failing on this computer": 1}
-                return LeaseReply(leases=[], retry_after=pause, waiting=why, drained=False)
+                why = (
+                    "tasks keep failing on this computer"
+                    if row["errors"]
+                    else "you returned very many tasks unfinished"
+                )
+                return LeaseReply(leases=[], retry_after=pause, waiting={f"paused, because {why}": 1}, drained=False)
             room = min(request.slots, self._allowance(tx, row, network))
             grants = self._grant_work(tx, worker, network, request.memory_bytes, room)
             if grants:
@@ -195,42 +214,65 @@ class Hub(Decisions):
         """Pick tasks one by one: from the run with the fewest volunteers, at random within it.
 
         Random on purpose. If the next task were predictable, two colluding volunteers could ask at the same moment and
-        reliably be dealt the same one.
+        reliably be dealt the same one. Asking for many at the same moment still improves their chances. That is why results
+        are audited, however many volunteers agree on them.
         """
         grants: list[LeaseGrant] = []
-        bind = {"worker": worker, "network": network, "memory": memory, "window": LEASE_WINDOW}
-        runs = {
-            row["id"]: row["active"]
-            for row in tx.execute(
-                "SELECT r.id, (SELECT count(*) FROM leases l JOIN jobs j ON j.id = l.job WHERE l.state = 'active' "
-                "AND j.run = r.id) AS active FROM runs r WHERE r.state = 'running' ORDER BY r.seq"
-            )
-        }
-        described = 0
-        while len(grants) < room and runs and described < MAX_GRANT_CHARS:
-            run = min(runs, key=lambda name: runs[name])
-            rows = tx.execute(
-                "SELECT j.id, EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.network = :network "
-                "AND l.state IN ('active', 'voted')) AS neighbour FROM jobs j WHERE j.run = :run AND j.state = 'open' "
-                f"AND j.wanted > 0 AND {_MAY_TAKE} ORDER BY j.height DESC, j.id LIMIT :window",
-                {**bind, "run": run},
-            ).fetchall()
+        bind = {"worker": worker, "network": network, "memory": memory}
+        effort, described = self._effort_per_run(tx), 0
+        pools: dict[str, tuple[list[int], list[int]]] = {}
+        while len(grants) < room and effort and described < MAX_GRANT_CHARS:
+            run = min(effort, key=lambda name: effort[name])
+            if run not in pools:
+                pools[run] = self._tasks_for(tx, run, bind)
             # A task that another machine on this network works on is acceptable, but only if nothing else is left.
-            pool = [row["id"] for row in rows if not row["neighbour"]] or [row["id"] for row in rows]
+            pool = pools[run][0] or pools[run][1]
             if not pool:
-                del runs[run]
+                del effort[run]
                 continue
-            job = self._random.choice(pool)
-            grants.append(self._grant(tx, job, len(pool), worker, network))
+            size, job = len(pool), pool.pop(self._random.randrange(len(pool)))
+            grants.append(self._grant(tx, job, size, worker, network))
             described += tx.execute("SELECT length(unit) + length(policy) FROM jobs WHERE id = ?", (job,)).fetchone()[0]
-            runs[run] += 1
+            effort[run] += 1
         if not grants and room > 0:
             straggler = self._straggler(tx, bind)
             if straggler is not None:
                 grants.append(self._grant(tx, straggler, 1, worker, network))
         return grants
 
-    def _straggler(self, tx: sqlite3.Connection, bind: dict[str, object]) -> int | None:
+    def _effort_per_run(self, tx: sqlite3.Connection) -> dict[str, int]:
+        """How many volunteers work on each computation.
+
+        One who had to give up counts for a while longer. Tasks that crash at once would otherwise always seem to have the
+        fewest volunteers, and one faulty graph would take them all away from everybody else's.
+        """
+        effort = {row["id"]: 0 for row in tx.execute("SELECT id FROM runs WHERE state = 'running' ORDER BY seq")}
+        leases = "SELECT j.run, count(*) AS n FROM leases l JOIN jobs j ON j.id = l.job WHERE"
+        query = (
+            f"{leases} l.state = 'active' GROUP BY j.run "
+            f"UNION ALL {leases} l.state = 'error' AND l.issued_at > ? GROUP BY j.run"
+        )
+        for row in tx.execute(query, (self.now() - FAILURE_COUNTS_SECONDS,)):
+            if row["run"] in effort:
+                effort[row["run"]] += row["n"]
+        return effort
+
+    @staticmethod
+    def _tasks_for(tx: sqlite3.Connection, run: str, bind: Mapping[str, object]) -> tuple[list[int], list[int]]:
+        """What this volunteer could do for ``run``: tasks nobody on the same network has to do with, and the others."""
+        rows = tx.execute(
+            "SELECT j.id, j.height, EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.network = :network "
+            "AND l.state IN ('active', 'voted')) AS neighbour FROM jobs j WHERE j.run = :run AND j.state = 'open' "
+            f"AND j.wanted > 0 AND {_MAY_TAKE} ORDER BY j.height DESC, j.id LIMIT :window",
+            {**bind, "run": run, "window": WIDE_WINDOW},
+        ).fetchall()
+        if len(rows) > LEASE_WINDOW:
+            last = rows[LEASE_WINDOW - 1]["height"]
+            rows = [row for row in rows if row["height"] >= last]
+        fresh = [row["id"] for row in rows if not row["neighbour"]]
+        return fresh, [row["id"] for row in rows if row["neighbour"]]
+
+    def _straggler(self, tx: sqlite3.Connection, bind: Mapping[str, object]) -> int | None:
         """A task somebody has been holding for suspiciously long.
 
         Handed out a second time once there is nothing else to do, so nobody can stall a computation by sitting on it.
@@ -324,11 +366,11 @@ class Hub(Decisions):
                 (now + self.config.lease_seconds, lease),
             )
             if row["state"] == "expired":
+                tx.execute("UPDATE workers SET returned = max(returned - 1, 0) WHERE id = ?", (worker,))
                 self._evaluate(tx, job["id"])
 
     def release(self, worker: str, lease: str, request: ReleaseRequest) -> None:
         """Give a task back unfinished."""
-        now = self.now()
         with self.db.write() as tx:
             row, job = self._lease(tx, worker, lease)
             if row["state"] not in ("active", "expired"):
@@ -341,16 +383,17 @@ class Hub(Decisions):
             }.get(request.reason, "error")
             if state == "forgotten":
                 tx.execute("DELETE FROM leases WHERE id = ?", (lease,))
+                self._count_returned(tx, worker)
             else:
                 detail = clean(f"{request.reason}: {request.detail}")
                 tx.execute("UPDATE leases SET state = ?, detail = ? WHERE id = ?", (state, detail, lease))
             if state == "error":
-                # A computer that fails instantly would otherwise always be first in line for the next task.
-                errors = tx.execute("SELECT errors FROM workers WHERE id = ?", (worker,)).fetchone()["errors"] + 1
-                pause = min(30.0 * 2 ** min(errors, 10), MAX_PAUSE_SECONDS)
-                tx.execute(
-                    "UPDATE workers SET errors = ?, paused_until = ? WHERE id = ?", (errors, now + pause, worker)
-                )
+                # A computer that fails instantly would otherwise always be first in line for the next task. How deep a kernel
+                # may recurse, however, is much the same everywhere: that one is hardly the computer's fault.
+                if request.reason != "stack_overflow":
+                    errors = tx.execute("SELECT errors FROM workers WHERE id = ?", (worker,)).fetchone()["errors"] + 1
+                    self._pause(tx, worker, errors)
+                    tx.execute("UPDATE workers SET errors = ? WHERE id = ?", (errors, worker))
                 failed_on = tx.execute(
                     "SELECT count(DISTINCT worker) FROM leases WHERE job = ? AND state = 'error'", (job["id"],)
                 ).fetchone()[0]
@@ -359,6 +402,22 @@ class Hub(Decisions):
                     self._send_to_review(tx, job["id"], "dispute")
                     return
             self._evaluate(tx, job["id"])
+
+    def _pause(self, tx: sqlite3.Connection, worker: str, times: int) -> None:
+        pause = min(30.0 * 2 ** min(times, 10), MAX_PAUSE_SECONDS)
+        tx.execute("UPDATE workers SET paused_until = ? WHERE id = ?", (self.now() + pause, worker))
+
+    def _count_returned(self, tx: sqlite3.Connection, worker: str) -> None:
+        """Every result handed in makes up for one task that was not.
+
+        Whoever keeps returning tasks can wait until the one they want is dealt to them. That must take longer than the
+        computation. Nobody gets there by switching off a computer: twice everything a volunteer may hold is fine.
+        """
+        tx.execute("UPDATE workers SET returned = returned + 1 WHERE id = ?", (worker,))
+        returned = tx.execute("SELECT returned FROM workers WHERE id = ?", (worker,)).fetchone()["returned"]
+        excess = returned - 2 * self.config.max_leases_per_worker
+        if excess > 0:
+            self._pause(tx, worker, excess)
 
     # --- results ---------------------------------------------------------------------------------------
 
@@ -410,12 +469,13 @@ class Hub(Decisions):
                     attestation.outcome,
                     outcome.to_canonical().decode("utf-8"),
                     request.vote.to_canonical().decode("utf-8"),
-                    row["state"] != "active",
+                    row["lapsed"] or row["state"] != "active",
                     row["pool"],
                     now,
                 ),
             )
             tx.execute("UPDATE leases SET state = 'voted' WHERE id = ?", (lease,))
+            tx.execute("UPDATE workers SET returned = max(returned - 1, 0) WHERE id = ?", (worker,))
             tx.execute(
                 "UPDATE leases SET state = 'revoked' WHERE job = ? AND worker = ? AND state IN ('active', 'expired')",
                 (job["id"], worker),
@@ -503,12 +563,16 @@ class Hub(Decisions):
         with self.db.write() as tx:
             tx.execute("DELETE FROM nonces WHERE expires_at < ?", (int(now),))
             if not 0 <= since <= CLOCK_JUMP_SECONDS:
-                self._renew_leases(tx)  # this machine slept, or its clock was set
+                self._forgive_absence(tx)  # this machine slept, or its clock was set
             expired = tx.execute(
-                "SELECT id, job FROM leases WHERE state = 'active' AND (expires_at < ? OR issued_at < ?)",
+                "SELECT id, job, worker FROM leases WHERE state = 'active' AND (expires_at < ? OR issued_at < ?)",
                 (now, now - self.config.max_lease_seconds),
             ).fetchall()
-            tx.executemany("UPDATE leases SET state = 'expired' WHERE id = ?", [(row["id"],) for row in expired])
+            tx.executemany(
+                "UPDATE leases SET state = 'expired', lapsed = 1 WHERE id = ?", [(row["id"],) for row in expired]
+            )
+            for row in expired:
+                self._count_returned(tx, row["worker"])
             for job in sorted({row["job"] for row in expired}):
                 self._evaluate(tx, job)
             for job in self._starving(tx):
@@ -516,7 +580,13 @@ class Hub(Decisions):
             self._active_volunteers = self._count_active(tx)
 
     def _starving(self, tx: sqlite3.Connection) -> list[int]:
-        """Jobs somebody already worked on, but that no volunteer who is still around may take."""
+        """Jobs somebody already worked on, but that no volunteer who is still around may take.
+
+        While this hub was absent, nobody could be seen. For a while after that, whoever was around before still counts.
+        """
+        recent = self.now() - RECENTLY_SEEN_SECONDS
+        if recent < self._awake_since:
+            recent = min(recent, self._last_seen - RECENTLY_SEEN_SECONDS)
         rows = tx.execute(
             "SELECT j.id FROM jobs j WHERE j.state = 'open' AND j.wanted > 0 AND j.changed_at < :quiet "
             "AND (EXISTS (SELECT 1 FROM votes v WHERE v.job = j.id) "
@@ -531,21 +601,26 @@ class Hub(Decisions):
             "ORDER BY j.changed_at LIMIT 100",
             {
                 "quiet": self.now() - self.config.starvation_seconds,
-                "recent": self.now() - RECENTLY_SEEN_SECONDS,
+                "recent": recent,
                 "open": self.config.registration == "open",
                 "errors": MAX_ERRORS_PER_WORKER,
             },
         )
         return [row["id"] for row in rows]
 
-    def collect_garbage(self) -> int:
-        """Delete blobs nobody refers to: outputs of rejected votes, abandoned uploads. Returns how many."""
+    def collect_garbage(self, stop: threading.Event | None = None) -> int:
+        """Delete blobs nobody refers to: outputs of rejected votes, abandoned uploads. Returns how many.
+
+        May take long. Ends early when ``stop`` is set.
+        """
         deleted, cutoff = 0, self.now() - UNREFERENCED_BLOB_SECONDS
         self._forget_old_leases()
         with self.db.write() as tx:  # who sent a file no longer matters once it is public
             tx.execute("DELETE FROM uploads WHERE digest IN (SELECT digest FROM public_blobs)")
             tx.execute("DELETE FROM supplies WHERE digest IN (SELECT digest FROM public_blobs)")
         for digest in list(self.blobs):
+            if stop is not None and stop.is_set():
+                break
             try:
                 recent = self.blobs.path(digest).stat().st_mtime > cutoff
             except FileNotFoundError:
@@ -599,6 +674,7 @@ __all__ = [
     "Gone",
     "Hub",
     "HubError",
+    "Missing",
     "NotFound",
     "OutOfSpace",
     "Review",

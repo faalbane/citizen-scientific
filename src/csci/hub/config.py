@@ -30,7 +30,7 @@ class HubConfig(BaseModel):
     probation: int = Field(default=3, ge=0, le=1000)
     audit_rate: float = Field(default=0.05, ge=0, le=1)
     idle_audits: bool = True
-    max_suspensions_per_day: int = Field(default=10, ge=1)
+    max_overruled_per_day: int = Field(default=10, ge=1)
 
     # --- leases ---
     lease_seconds: float = Field(default=60, gt=0)
@@ -66,7 +66,12 @@ class HubConfig(BaseModel):
     @classmethod
     def load(cls, path: Path) -> Self:
         try:
-            return cls._parse(path.read_text(encoding="utf-8"), str(path))
+            text = path.read_text(encoding="utf-8")
+            if (
+                not text.strip()
+            ):  # a disk that was full, or a crash. It must not silently open an approved-only hub to everybody
+                raise ConfigError(f"{path} is empty; restore it from a backup")
+            return cls._parse(text, str(path))
         except FileNotFoundError:
             raise ConfigError(f"{path} does not exist; create a hub with `csci hub init`") from None
         except UnicodeDecodeError as exc:
@@ -84,10 +89,14 @@ class HubConfig(BaseModel):
             raise ConfigError(f"{where}, {setting}: {str(problem['msg']).removeprefix('Value error, ')}") from exc
 
     @classmethod
-    def first_file(cls, name: str, trusted_proxies: Sequence[str] = ()) -> str:
-        """The settings file of a new hub, with everything explained and set to its default."""
-        # JSON strings and arrays of strings are written the same way in TOML.
-        given = {"name": name, "trusted_proxies": list(trusted_proxies)}
+    def first_file(cls, name: str, trusted_proxies: Sequence[str] = (), referee_memory_bytes: int = 2 * GIB) -> str:
+        """The settings file of a new hub, with everything explained and otherwise set to its default."""
+        # JSON strings, numbers and arrays of strings are written the same way in TOML.
+        given = {
+            "name": name,
+            "trusted_proxies": list(trusted_proxies),
+            "referee_memory_bytes": referee_memory_bytes,
+        }
         text = _TEMPLATE.format(**{key: canonical_json(value).decode("utf-8") for key, value in given.items()})
         cls._parse(text, "these settings are not possible")
         return text
@@ -113,14 +122,16 @@ idle_audits = true
 
 # What this machine may spend on re-execution and on certificate checkers. Tasks beyond these limits are refused when a
 # graph is submitted, because nobody here could ever check them. As a rule of thumb, one core keeps up with the audits of
-# about 40 volunteer cores.
+# about 40 volunteer cores for tasks under a quorum of 2, and of about 20 for tasks under a certificate. While most volunteers
+# are new, it is more like 4. If results stay unchecked for long, the dashboard shows it.
+# Each core needs about 200 MiB more than referee_memory_bytes, which was chosen to fit this computer.
 referee_cores = 1
-referee_memory_bytes = 2147483648
+referee_memory_bytes = {referee_memory_bytes}
 max_fuel = 10000000000000
 
-# If this machine overrules more than this many volunteers in a day, it stops judging and asks you. Many "liars" at once
-# are more likely a compiler bug on one kind of processor.
-max_suspensions_per_day = 10
+# Once this machine has overruled this many volunteers in a day, it stops overruling anybody and asks you. Many "liars" at
+# once are more likely a compiler bug on one kind of processor. Only volunteers who have had results accepted count.
+max_overruled_per_day = 10
 
 # Stop handing out work when the disk has less free space than this.
 min_free_bytes = 1073741824

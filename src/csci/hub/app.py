@@ -13,6 +13,7 @@ import base64
 import hashlib
 import logging
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
@@ -34,7 +35,7 @@ from starlette.routing import Route
 from csci.blobs import BlobMismatch, BlobTooLarge
 from csci.canonical import CanonicalError, canonical_json, is_digest, parse_json
 from csci.hub import queries
-from csci.hub.core import Conflict, Hub, HubError, NotFound, TooMany
+from csci.hub.core import Conflict, Hub, HubError, Missing, NotFound, TooMany
 from csci.identity import is_identity
 from csci.model import Model
 from csci.protocol import LeaseRequest, RegisterRequest, ReleaseRequest, SubmitReply, SubmitRequest, VoteRequest
@@ -429,14 +430,23 @@ class Api:
             raise NotFound("no such log entry")
         return entry
 
+    def _logged(self, tx: sqlite3.Connection, size: str) -> int:
+        """A size that the log has or once had."""
+        wanted, present = _number(size), self.hub.log.size(tx)
+        if wanted > present:
+            raise HubError(f"the log has only {present} entries")
+        return wanted
+
     def leaves(self, size: str) -> Payload:
         with self.hub.db.read() as tx:
-            return self.hub.log.leaf_hashes(tx, _number(size))
+            return self.hub.log.leaf_hashes(tx, self._logged(tx, size))
 
     def retracted(self, size: str) -> Payload:
         """The retractions among the first ``size`` entries, matching the checkpoint of that size."""
         with self.hub.db.read() as tx:
-            rows = tx.execute("SELECT entry FROM log WHERE kind = 'retract' AND idx < ? ORDER BY idx", (_number(size),))
+            rows = tx.execute(
+                "SELECT entry FROM log WHERE kind = 'retract' AND idx < ? ORDER BY idx", (self._logged(tx, size),)
+            )
             return {"retracted": sorted(parse_json(row["entry"])["index"] for row in rows)}
 
     def inclusion(self, index: str, size: str) -> Payload:
@@ -463,7 +473,8 @@ class Api:
                 # The same answer for "never heard of it" and "somebody's undecided result".
                 raise NotFound("no such public blob")
             if digest not in self.hub.blobs:
-                raise RuntimeError(f"public blob {digest} is missing from the disk")
+                log.error("the public file %s is missing from the disk; restore it from a backup", digest)
+                raise Missing("this file is missing from the hub's disk")
         except Exception as exc:
             return self.failure(request, exc)
         return FileResponse(

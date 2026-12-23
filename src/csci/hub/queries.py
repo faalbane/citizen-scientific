@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from csci.canonical import parse_json
-from csci.hub.core import RECENTLY_SEEN_SECONDS, Hub, NotFound
+from csci.hub.core import RECENTLY_SEEN_SECONDS, Hub, Missing, NotFound
 from csci.hub.db import row_or_none
 from csci.model import Manifest, Outcome
 
@@ -102,7 +102,10 @@ def _known_run(tx: sqlite3.Connection, run: str) -> sqlite3.Row:
 @lru_cache(maxsize=256)
 def _about(manifest_file: Path) -> Json:
     """The descriptive part of a manifest. Cached, because a large manifest takes a second to read and never changes."""
-    manifest = Manifest.from_json(manifest_file.read_bytes())
+    try:
+        manifest = Manifest.from_json(manifest_file.read_bytes())
+    except OSError as exc:
+        raise Missing("the description of this computation is missing from the hub's disk") from exc
     return {
         "description": manifest.description,
         "url": manifest.url,

@@ -17,6 +17,8 @@ ExecStart=/opt/csci/bin/csci hub serve /srv/csci/hub
 User=csci
 Restart=on-failure
 RestartSec=5
+# Tell only the hub itself to stop. It ends what it has started, and does not take that for a failure of the task.
+KillMode=mixed
 # The hub needs its own directory and nothing else. (MemoryDenyWriteExecute would stop the referee: kernels are compiled.)
 NoNewPrivileges=yes
 ProtectSystem=strict

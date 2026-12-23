@@ -163,7 +163,9 @@ def test_the_script_knows_every_state_there_is(hub: tuple[Hub, str]) -> None:
     letters = set(re.findall(r"(?:THEN|ELSE) '(\w)'", queries._PROGRESS))
     assert keys("STATES") == letters
     assert keys("RUN_LETTERS") == set(queries.stats(hub[0])["runs"])
-    assert keys("AILMENTS") == set(Service(hub[0]).health()["checks"])
+    assert keys("AILMENTS") | {"operator"} == set(Service(hub[0]).health()["checks"]), (
+        "that one has a notice of its own"
+    )
 
 
 def test_the_commands_on_the_page_work() -> None:

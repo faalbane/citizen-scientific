@@ -71,6 +71,26 @@ def test_creating_a_hub(cli: Cli, tmp_path: Path, home: Path) -> None:
     assert (again.status, again.err) == (2, f"csci: {tmp_path / 'hub'} is not empty\n")
 
 
+@pytest.mark.parametrize(("gib", "largest_mib"), [(0.5, 256), (1, 512), (2, 1024), (4, 2048), (64, 2048)])
+def test_a_new_hub_accepts_what_its_computer_can_check(
+    cli: Cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gib: float, largest_mib: int
+) -> None:
+    """On a small server, the system killed the hub's own checks, and computations failed because of that."""
+    monkeypatch.setattr(operator, "total_memory", lambda: int(gib * 2**30))
+    assert cli("hub", "init", tmp_path / "small").status == 0
+    assert HubConfig.load(tmp_path / "small" / "hub.toml").referee_memory_bytes == largest_mib * 2**20
+
+
+def test_a_computer_that_became_too_small(cli: Cli, directory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(csci.hub.server, "serve", lambda *_: None)
+    port = free_port()
+    assert "Lower referee_memory_bytes" not in cli("hub", "serve", directory, "--port", port).err
+    monkeypatch.setattr(operator, "total_memory", lambda: 2**30)
+    result = cli("hub", "serve", directory, "--port", port)
+    assert result.status == 0
+    assert "Lower referee_memory_bytes or referee_cores in hub.toml." in result.err
+
+
 def test_a_hub_behind_a_proxy(cli: Cli, tmp_path: Path) -> None:
     networks = ("127.0.0.1", "172.30.0.0/24")
     options = [word for network in networks for word in ("--trusted-proxy", network)]
@@ -270,13 +290,13 @@ def test_a_prefix_has_to_be_unambiguous(cli: Cli, busy: World) -> None:
 
 
 def test_siding_with_the_referee_takes_a_deliberate_yes(cli: Cli, tmp_path: Path) -> None:
-    world = World(tmp_path / "torn", max_suspensions_per_day=1, audit_rate=0)
+    world = World(tmp_path / "torn", max_overruled_per_day=1, audit_rate=0.05)
     world.submit(simple_graph(2))
     for name in ("m1", "m2"):
-        world.work(world.join(name), lambda unit: outcome_with(b"shared lie about " + output_of(unit)))
+        world.work(world.join(name, streak=9), lambda unit: outcome_with(b"shared lie about " + output_of(unit)))
     world.referee(limit=1)  # both are suspended for it, which is as many as the hub allows itself in a day
     for name in ("m3", "m4"):
-        world.work(world.join(name), lambda unit: outcome_with(b"another lie about " + output_of(unit)))
+        world.work(world.join(name, streak=9), lambda unit: outcome_with(b"another lie about " + output_of(unit)))
     world.referee(limit=1)
     assert world.one("SELECT count(*) FROM jobs WHERE review = 'operator'") == 1
 

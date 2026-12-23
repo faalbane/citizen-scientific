@@ -75,6 +75,7 @@ class World:
     def restart(self) -> None:
         self.hub.close()
         self.hub = self.open()
+        self.hub.wake_up()
 
     # --- scientist -------------------------------------------------------------------------------------
 

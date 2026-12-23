@@ -55,7 +55,7 @@ A new hub has only newcomers, whose results all need checking. If you know some 
 `GET /healthz` answers 200 if results are being decided and 503 with the reason if not. Point your monitoring at it.
 `csci hub status` and the dashboard show the rest.
 
-If the hub overrules more than `max_suspensions_per_day` volunteers in a day, it stops judging and says that it needs you. Look
+If the hub overrules more than `max_overruled_per_day` volunteers in a day, it stops judging and says that it needs you. Look
 at `csci hub volunteers`: do the suspended ones share a kind of system? Then you have probably found a bug that breaks
 reproducibility. Please report it, and do not proceed. If they look like one person with many accounts,
 `csci hub trust-referee` tells the hub to carry on.

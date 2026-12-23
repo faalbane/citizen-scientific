@@ -22,7 +22,7 @@ from csci.hub.core import Hub
 from csci.hub.server import background_hub
 from csci.identity import Identity
 from csci.transport import H_HUB_SIGNATURE, H_NONCE, new_nonce
-from tests.hub.world import World
+from tests.hub.world import World, simple_graph
 from tests.net.support import Wire
 
 REGISTER = b'{"name":"x","platform":"other"}'
@@ -81,7 +81,9 @@ def status_of(answer: bytes) -> int:
         ("/v1/log/entries/-1", 400),
         ("/v1/log/entries/" + "9" * 400, 400),
         ("/v1/log/entries/%D9%A3", 400),  # a digit, but not one of ours
-        ("/v1/log/leaves/999999999999999", 200),
+        ("/v1/log/leaves/0", 200),
+        ("/v1/log/leaves/999999999999999", 400),
+        ("/v1/log/retracted/999999999999999", 400),
         ("/v1/log/consistency/1/999999999999999", 400),
         ("/v1/hub?x=1#y", 200),
         ("/" + "a" * 50_000, 404),
@@ -175,8 +177,20 @@ def test_a_missing_file_is_the_hubs_problem(wire: Wire, caplog: pytest.LogCaptur
         wire.world.hub._publish_blob(tx, digest)
     wire.world.hub.blobs.delete(digest)
     answer = wire.ask("GET", f"/v1/blobs/{digest}")
-    assert (answer.status, answer.json) == (500, {"error": "internal error"})
-    assert "missing from the disk" in caplog.text
+    assert (answer.status, answer.json) == (503, {"error": "this file is missing from the hub's disk"})
+    assert "missing from the disk; restore it from a backup" in caplog.text
+
+
+def test_a_computation_whose_description_is_lost(wire: Wire) -> None:
+    """After an incomplete restore, for example. Everything else about it is in the database."""
+    run = wire.world.submit(simple_graph())
+    wire.world.hub.blobs.delete(str(wire.world.one("SELECT manifest FROM runs")))
+    answer = wire.ask("GET", f"/v1/runs/{run}")
+    assert (answer.status, answer.json) == (
+        503,
+        {"error": "the description of this computation is missing from the hub's disk"},
+    )
+    assert wire.ask("GET", "/v1/runs").status == 200
 
 
 # --- proxies --------------------------------------------------------------------------------------------

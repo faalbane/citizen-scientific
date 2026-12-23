@@ -36,12 +36,16 @@ CREATE TABLE workers (
     accepted      INTEGER NOT NULL DEFAULT 0,
     rejected      INTEGER NOT NULL DEFAULT 0,
     streak        INTEGER NOT NULL DEFAULT 0,  -- accepted since the last rejection: the basis of trust
+    overruled_at  REAL,                   -- when the referee last contradicted this volunteer, who had a record by then
     errors        INTEGER NOT NULL DEFAULT 0,  -- consecutive failures of this computer to run a task
+    returned      INTEGER NOT NULL DEFAULT 0,  -- tasks given back or let go of, less the results handed in since
     paused_until  REAL NOT NULL DEFAULT 0,
     megafuel      INTEGER NOT NULL DEFAULT 0,  -- verified compute, in millions of instructions
     created_at    REAL NOT NULL,
     seen_at       REAL NOT NULL
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX workers_overruled ON workers (overruled_at) WHERE overruled_at IS NOT NULL;
 
 -- Keys allowed to submit computations, and requests already served.
 CREATE TABLE submitters (
@@ -138,11 +142,13 @@ CREATE TABLE leases (
     state      TEXT NOT NULL,             -- active | expired | voted | declined | error | revoked
     detail     TEXT,
     pool       INTEGER NOT NULL,          -- how many tasks this one was drawn from
+    lapsed     INTEGER NOT NULL DEFAULT 0,  -- expired once, even if it came back to life
     issued_at  REAL NOT NULL,
     expires_at REAL NOT NULL
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX leases_by_job ON leases (job, worker);
 CREATE INDEX leases_active ON leases (expires_at) WHERE state = 'active';
+CREATE INDEX leases_failed ON leases (issued_at) WHERE state = 'error';
 CREATE INDEX leases_by_worker ON leases (worker, state);
 
 CREATE TABLE uploads (
@@ -173,7 +179,7 @@ CREATE TABLE votes (
     outcome     TEXT NOT NULL,
     vote        TEXT NOT NULL,            -- the signed vote, canonical
     verdict     TEXT NOT NULL,            -- pending | refuted | accepted | rejected | void
-    lapsed      INTEGER NOT NULL,         -- cast under a lease that had expired
+    lapsed      INTEGER NOT NULL,         -- cast under a lease that had expired at some time
     pool        INTEGER NOT NULL,         -- how many tasks this one was drawn from
     checked     INTEGER NOT NULL DEFAULT 0,  -- certificate claims: passed the checker
     received_at REAL NOT NULL,

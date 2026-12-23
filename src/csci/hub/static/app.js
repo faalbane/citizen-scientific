@@ -381,7 +381,7 @@ const bar = (parts) =>
 
 // --- the overview ----------------------------------------------------------------------------------------------------
 
-/** What fails, in the words of somebody who is not the operator. */
+/** What fails, in the words of somebody who is not the operator. That the hub waits for a decision has its own notice. */
 const AILMENTS = {
   housekeeping: "Its housekeeping has stalled, so tasks that volunteers abandoned are not handed out again.",
   referee: "The part that checks results itself has stopped, so disagreements stay undecided.",
@@ -400,9 +400,9 @@ function notices() {
   }
   const found = [];
   if (hub.health && !hub.health.ok) {
-    const failing = Object.entries(hub.health.checks ?? {}).filter(([, passes]) => !passes);
+    const failing = Object.entries(hub.health.checks ?? {}).filter(([name, passes]) => !passes && name !== "operator");
     const reasons = failing.map(([name]) => AILMENTS[name] ?? `Its check "${name}" fails.`);
-    found.push(notice("This hub needs attention from its operator.", reasons.join(" ")));
+    if (reasons.length) found.push(notice("This hub needs attention from its operator.", reasons.join(" ")));
   }
   if (hub.stats?.needs_operator) {
     found.push(notice("This hub has stopped settling disagreements until its operator has looked at them.",

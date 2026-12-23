@@ -194,7 +194,7 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
         idle_audits=True,  # in the end everything is looked at, so every lie must come out
         probation=rng.choice([0, 1, 3]),
         referee_cores=rng.choice([1, 1, 3]),
-        max_suspensions_per_day=1000,
+        max_overruled_per_day=1000,
         max_leases_per_newcomer=3,
     )
     networks = ["", "", "home", "office"]

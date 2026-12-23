@@ -113,13 +113,36 @@ def test_a_stranger_learns_what_the_operator_has_to_do(cli: Cli, world: World, g
 
 def test_other_refusals_are_passed_on(cli: Cli, world: World, tmp_path: Path) -> None:
     source = (
-        "from csci import Graph, Limits\n"
+        "from csci import Graph\n"
         "graph = Graph('greedy')\n"
-        "graph.task('t', graph.kernel('k', b'x'), limits=Limits(memory_bytes=2**32))\n"
+        "graph.task('t', graph.kernel('k', b'x'), args=['x' * 65536] * 40)\n"
     )
     result = cli("submit", write_graph(tmp_path / "g", source), "--yes")
     assert result.status == 2
-    assert "the hub declined: task 't' may use 4294967296 bytes of memory" in result.err
+    assert "the hub declined: task 't' takes 262" in result.err
+    assert "put large arguments into files" in " ".join(result.err.split())
+
+
+@pytest.mark.parametrize(
+    ("limits", "complaint"),
+    [
+        ("fuel=2 * 10**13", "task big may use 2.0e+13 fuel, and A csci hub accepts up to 1.0e+13. Split the work into"),
+        ("memory_bytes=3 * 2**30", "task big may use 3.0 GiB of memory, and A csci hub accepts up to 2.0 GiB."),
+    ],
+)
+def test_tasks_that_are_too_large_are_noticed_before_anything_is_uploaded(
+    cli: Cli, world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limits: str, complaint: str
+) -> None:
+    monkeypatch.setattr(HubClient, "upload", lambda *_: pytest.fail("nothing may be uploaded"))
+    path = tmp_path / "graph.py"
+    path.write_text(
+        "from csci import Graph, Limits\n"
+        "graph = Graph('large')\n"
+        f"graph.task('big', graph.kernel('k', b'kernel'), limits=Limits({limits}))\n"
+    )
+    result = cli("submit", path, "--yes")
+    assert result.status == 2
+    assert complaint in " ".join(result.err.split())
 
 
 def test_only_what_the_hub_lacks_is_uploaded(

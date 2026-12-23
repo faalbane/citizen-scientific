@@ -412,7 +412,21 @@ class Graphs(HubState):
                     (f"needs {broken['id']}", run, seq),
                 )
         ready: list[int] = []
+        computed = unit_of(self._job(tx, job))
         for seq in nodes:
+            row = tx.execute("SELECT spec FROM nodes WHERE run = ? AND seq = ?", (run, seq)).fetchone()
+            needed = resolve(Node.from_json(row["spec"]), RUNTIME_ID, self._upstream(tx, run, seq))
+            if not satisfies(needed, computed, outcome):
+                # The wrong outcome was within the limits of this task, which may be tighter than those it was computed
+                # under. The right one is not, so this task needs an answer of its own.
+                tx.execute("UPDATE nodes SET state = 'waiting', job = NULL WHERE run = ? AND seq = ?", (run, seq))
+                tx.execute(
+                    "UPDATE nodes SET waiting = waiting + 1 WHERE run = ? AND seq IN "
+                    "(SELECT child FROM edges WHERE run = ? AND parent = ?)",
+                    (run, run, seq),
+                )
+                ready.append(seq)
+                continue
             # Put the node back to where it was just before the wrong outcome arrived, then deliver the right one.
             tx.execute("UPDATE nodes SET state = 'scheduled' WHERE run = ? AND seq = ?", (run, seq))
             tx.execute(

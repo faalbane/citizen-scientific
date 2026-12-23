@@ -38,31 +38,40 @@ class Service:
         self._tick_seconds = tick_seconds
         self._stop = threading.Event()
         self._ticked_at = time.monotonic()
-        self._thread = threading.Thread(target=self._housekeeping, name="csci-housekeeping", daemon=True)
+        self._threads = [
+            threading.Thread(target=self._housekeeping, name="csci-housekeeping", daemon=True),
+            # Going through all files can take minutes. Leases must expire meanwhile.
+            threading.Thread(target=self._garbage_collection, name="csci-garbage", daemon=True),
+        ]
         self.app = create_app(hub, self.health)
 
     def start(self) -> None:
-        self.hub.resume()
-        self._thread.start()
+        self.hub.wake_up()
+        for thread in self._threads:
+            thread.start()
         self.referee.start()
 
     def stop(self) -> None:
         self._stop.set()
         self.referee.stop()
-        self._thread.join(10)
+        for thread in self._threads:
+            thread.join(10)
 
     def _housekeeping(self) -> None:
-        collected_at = time.monotonic()
         while not self._stop.wait(self._tick_seconds):
             try:
                 self.hub.tick()
-                if time.monotonic() - collected_at > GARBAGE_SECONDS:
-                    collected_at = time.monotonic()
-                    log.info("deleted %d unreferenced files", self.hub.collect_garbage())
                 self._ticked_at = time.monotonic()
             except Exception:
                 # Reported by /healthz once it has lasted for a minute.
                 log.exception("housekeeping failed")
+
+    def _garbage_collection(self) -> None:
+        while not self._stop.wait(GARBAGE_SECONDS):
+            try:
+                log.info("deleted %d unreferenced files", self.hub.collect_garbage(self._stop))
+            except Exception:
+                log.exception("cannot delete files that are no longer needed")
 
     def health(self) -> dict[str, Any]:
         """What a monitoring system wants to know. ``ok`` is false if results would stop being decided.
@@ -76,6 +85,7 @@ class Service:
             "housekeeping": time.monotonic() - self._ticked_at < STALE_SECONDS,
             "referee": self.referee.alive,
             "disk": shutil.disk_usage(self.hub.root).free >= self.hub.config.min_free_bytes,
+            "operator": not self.hub.needs_operator(),
         }
         return {"ok": all(checks.values()), "checks": checks, "waiting_for_referee": waiting}
 

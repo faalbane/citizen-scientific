@@ -18,7 +18,7 @@ from pydantic import TypeAdapter
 from csci import __version__
 from csci.blobs import BlobStore
 from csci.canonical import parse_json
-from csci.hub.config import HubConfig
+from csci.hub.config import GIB, HubConfig
 from csci.hub.db import Database, row_or_none
 from csci.hub.log import TransparencyLog
 from csci.identity import Identity
@@ -63,6 +63,12 @@ class OutOfSpace(HubError):
     status = 507
 
 
+class Missing(HubError):
+    """Something the hub promised to keep is not on its disk. That is for the operator to repair, not a mistake of the caller."""
+
+    status = 503
+
+
 class HubState:
     """Everything one hub knows, below one directory."""
 
@@ -98,9 +104,11 @@ class HubState:
         self._publish_blob(tx, self.blobs.put(b""))  # every empty stdout and stderr
 
     @staticmethod
-    def create(root: Path, name: str, trusted_proxies: Sequence[str] = ()) -> Identity:
+    def create(
+        root: Path, name: str, trusted_proxies: Sequence[str] = (), referee_memory_bytes: int = 2 * GIB
+    ) -> Identity:
         """Set up a new hub directory. Refuses to touch an existing one."""
-        settings = HubConfig.first_file(name, trusted_proxies)
+        settings = HubConfig.first_file(name, trusted_proxies, referee_memory_bytes)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if any(root.iterdir()):
             raise Conflict(f"{root} is not empty")
@@ -168,9 +176,13 @@ class HubState:
     def _already_public(tx: sqlite3.Connection, core_key: str, job: int = -1) -> bool:
         """Whether some answer to this work is in the public log, right or wrong.
 
-        Agreeing with it would then prove only that a volunteer can read.
+        Agreeing with it would then prove only that a volunteer can read. A failure is no answer: that a task ran out of fuel
+        does not say what it gives with more.
         """
-        query = "SELECT 1 FROM jobs WHERE core_key = ? AND id != ? AND receipt IS NOT NULL LIMIT 1"
+        query = (
+            "SELECT 1 FROM jobs WHERE core_key = ? AND id != ? AND receipt IS NOT NULL "
+            "AND json_extract(outcome, '$.status') = 'ok' LIMIT 1"
+        )
         return row_or_none(tx.execute(query, (core_key, job))) is not None
 
     # --- implemented further down the chain ------------------------------------------------------------

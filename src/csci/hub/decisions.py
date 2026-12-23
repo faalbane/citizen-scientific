@@ -37,6 +37,9 @@ DOUBTFUL: Final = 2.0
 ReviewKind = Literal["check", "audit", "dispute", "background"]
 Lane = Literal["check", "execute"]
 
+# In a query for workers: whether this one has ever done anything for this hub.
+_HAS_A_RECORD: Final = "(approved OR accepted >= max(:probation, 1))"
+
 _VOTES: Final = (
     "SELECT v.*, w.approved, w.streak FROM votes v JOIN workers w ON w.id = v.worker "
     "WHERE v.job = ? AND v.verdict IN ('pending', 'refuted') ORDER BY v.id"
@@ -130,7 +133,11 @@ class Decisions(Graphs):
         return bool(worker["approved"]) or worker["streak"] >= self.config.probation
 
     def _independent(self, votes: list[sqlite3.Row]) -> int:
-        """Votes that count in full: established volunteers, one per network, answering while their lease was alive."""
+        """Votes that count in full.
+
+        Those of volunteers whom the operator approved, whatever the circumstances. Of the others, established volunteers,
+        one per network, whose lease never expired: whoever lets go of a task and comes back chooses the moment.
+        """
         approved = sum(1 for vote in votes if vote["approved"])
         others = {
             vote["network"]
@@ -151,7 +158,8 @@ class Decisions(Graphs):
             return self.config.audit_rate
         newcomer = self.config.probation / max(1, *(vote["streak"] for vote in supporters))
         exposure = EXPOSED_POOL / max(1, min(vote["pool"] for vote in supporters))
-        return max(self.config.audit_rate, newcomer, exposure)
+        # What is higher than that means that somebody was caught, and is shown to everybody as a doubtful result.
+        return min(max(self.config.audit_rate, newcomer, exposure), OWED)
 
     def _send_to_review(self, tx: sqlite3.Connection, job: int, reason: str) -> None:
         tx.execute(
@@ -258,7 +266,11 @@ class Decisions(Graphs):
 
     def _strike(self, tx: sqlite3.Connection, worker: str) -> None:
         """One wrong result. Could be a cosmic ray, so it costs trust first and membership only when it keeps happening."""
-        tx.execute("UPDATE workers SET rejected = rejected + 1, streak = 0 WHERE id = ?", (worker,))
+        tx.execute(
+            f"UPDATE workers SET overruled_at = CASE WHEN {_HAS_A_RECORD} THEN :now ELSE overruled_at END, "
+            "rejected = rejected + 1, streak = 0 WHERE id = :worker",
+            {"worker": worker, "now": self.now(), "probation": self.config.probation},
+        )
         row = tx.execute("SELECT accepted, rejected FROM workers WHERE id = ?", (worker,)).fetchone()
         if row["rejected"] >= max(MIN_STRIKES, row["accepted"] / 100):
             reason = (
@@ -408,12 +420,19 @@ class Decisions(Graphs):
                 tx.execute("UPDATE votes SET verdict = 'refuted' WHERE id = ?", (claim.vote,))
             self._reopen(tx, review.job)
 
-    def _contradicts_volunteers(self, tx: sqlite3.Connection, review: Review, outcome: Outcome) -> bool:
-        """Whether recording this outcome would declare somebody's result wrong."""
-        if review.kind == "background":
-            return outcome_of(self._job(tx, review.job)).digest != outcome.digest
-        others = "SELECT 1 FROM votes WHERE job = ? AND verdict = 'pending' AND outcome_key != ? LIMIT 1"
-        return row_or_none(tx.execute(others, (review.job, outcome.digest))) is not None
+    def _contradicted(self, tx: sqlite3.Connection, review: Review, outcome: Outcome) -> list[sqlite3.Row]:
+        """Volunteers whose results would be declared wrong by recording this outcome."""
+        verdict = "accepted" if review.kind == "background" else "pending"
+        return tx.execute(
+            f"SELECT w.id, {_HAS_A_RECORD} AS has_a_record FROM votes v JOIN workers w ON w.id = v.worker "
+            "WHERE v.job = :job AND v.verdict = :verdict AND v.outcome_key != :outcome",
+            {
+                "job": review.job,
+                "verdict": verdict,
+                "outcome": outcome.digest,
+                "probation": self.config.probation,
+            },
+        ).fetchall()
 
     def unit_executed(self, review: Review, outcome: Outcome, *, reproduced: bool) -> bool:
         """Record what this machine got when it ran the unit itself. Its word is final.
@@ -422,13 +441,14 @@ class Decisions(Graphs):
         recorded and the answer is False. Only this transaction can tell: votes keep coming in while a unit is running.
         """
         with self.db.write() as tx:
-            if self._contradicts_volunteers(tx, review, outcome):
-                if not reproduced:
-                    return False
-                if self._too_many_culprits(tx):
-                    self._ask_operator(tx, review)
-                    return True
             job = self._job(tx, review.job)
+            contradicted = self._contradicted(tx, review, outcome)
+            differs = review.kind == "background" and outcome_of(job).digest != outcome.digest
+            if (contradicted or differs) and not reproduced:
+                return False
+            if any(volunteer["has_a_record"] for volunteer in contradicted) and self._too_many_overruled(tx):
+                self._ask_operator(tx, review)
+                return True
             if review.kind == "background":
                 self._audit_done(tx, job, outcome)
                 return True
@@ -572,18 +592,17 @@ class Decisions(Graphs):
 
     # --- circuit breaker -------------------------------------------------------------------------------
 
-    def _too_many_culprits(self, tx: sqlite3.Connection) -> bool:
-        """Whether this machine has overruled suspiciously many volunteers lately.
+    def _too_many_overruled(self, tx: sqlite3.Connection) -> bool:
+        """Whether this machine has overruled suspiciously many volunteers with a record lately.
 
         If a compiler bug made one family of processors compute differently, every honest volunteer who owns one would
-        look like a colluder. Better to stop and ask than to throw them all out.
+        look like a liar. Better to stop and ask than to throw them all out. Those who never had a result accepted do not
+        count, and are not protected: anybody can make up as many of them as it takes to stop a hub.
         """
         row = row_or_none(tx.execute("SELECT value FROM meta WHERE key = 'breaker_reset'"))
         since = max(self.now() - 86400, float(row["value"]) if row is not None else 0.0)
-        count = tx.execute("SELECT count(*) FROM workers WHERE proven_wrong AND suspended_at > ?", (since,)).fetchone()[
-            0
-        ]
-        return int(count) >= self.config.max_suspensions_per_day
+        count = tx.execute("SELECT count(*) FROM workers WHERE overruled_at > ?", (since,)).fetchone()[0]
+        return int(count) >= self.config.max_overruled_per_day
 
     def _ask_operator(self, tx: sqlite3.Connection, review: Review) -> None:
         if review.kind == "background":
@@ -595,7 +614,7 @@ class Decisions(Graphs):
         """Whether something waits for :meth:`trust_referee`, or would the next time this machine overrules somebody."""
         with self.db.read() as tx:
             parked = "SELECT 1 FROM jobs WHERE state = 'review' AND review = 'operator' LIMIT 1"
-            return row_or_none(tx.execute(parked)) is not None or self._too_many_culprits(tx)
+            return row_or_none(tx.execute(parked)) is not None or self._too_many_overruled(tx)
 
     def trust_referee(self) -> int:
         """The operator has looked and sides with this machine. Returns how many jobs were waiting for that."""

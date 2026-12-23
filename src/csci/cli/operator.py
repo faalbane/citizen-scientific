@@ -31,6 +31,9 @@ from csci.hub import queries
 from csci.hub.config import HubConfig
 from csci.hub.core import Hub
 from csci.identity import short_id
+from csci.model import Limits
+from csci.runtime.sandbox import memory_needed
+from csci.worker.platform import total_memory
 
 LOCK_FILE: Final = "serve.lock"
 SETTINGS: Final = "hub.toml"
@@ -118,7 +121,7 @@ def _is_served(directory: Path) -> bool:
 def init(args: argparse.Namespace, console: Console) -> int:
     directory: Path = args.directory
     me = own_identity(console)
-    identity = Hub.create(directory, args.name, args.trusted_proxy)
+    identity = Hub.create(directory, args.name, args.trusted_proxy, _referee_memory(total_memory()))
     with contextlib.closing(Hub(directory)) as hub:
         hub.authorize(me.id, "created this hub")
     console.say(f"Created the hub {args.name} in {directory}")
@@ -142,6 +145,13 @@ def init(args: argparse.Namespace, console: Console) -> int:
     return FINE
 
 
+def _referee_memory(available: int) -> int:
+    """The largest tasks that a computer with this much memory can execute again, and still do something else."""
+    sizes = [2048, 1024, 512, 256]
+    fitting = [size for size in sizes if memory_needed(Limits(memory_bytes=size * 2**20)) <= available * 3 / 4]
+    return (fitting or sizes[-1:])[0] * 2**20
+
+
 def serve(args: argparse.Namespace, console: Console) -> int:
     directory: Path = args.directory
     with needs_extra("hub"):
@@ -160,6 +170,13 @@ def serve(args: argparse.Namespace, console: Console) -> int:
                 f"listening on {args.host} without encryption. Somebody on the way could pose as this hub when a volunteer "
                 "connects for the first time, and csci refuses such addresses outside of private networks. Put a web server "
                 "with TLS in front, and name it under trusted_proxies in hub.toml."
+            )
+        needed = memory_needed(Limits(memory_bytes=config.referee_memory_bytes)) * config.referee_cores
+        if needed > total_memory():
+            console.warn(
+                f"checking the largest tasks that this hub accepts takes {format_size(needed)} of memory, and this computer has "
+                f"{format_size(total_memory())}. The system would stop the check, and the computation would fail. Lower "
+                "referee_memory_bytes or referee_cores in hub.toml."
             )
         console.say("Ctrl-C stops it. Volunteers keep their work and deliver it when the hub is back.")
         layout = "%(asctime)s %(levelname)s %(name)s: %(message)s"

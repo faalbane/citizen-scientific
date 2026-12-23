@@ -28,7 +28,7 @@ from csci.dag import Plan
 from csci.evidence import Submission
 from csci.identity import short_id
 from csci.model import CertificatePolicy
-from csci.protocol import SubmitReply, SubmitRequest
+from csci.protocol import HubInfo, SubmitReply, SubmitRequest
 from csci.sdk import Graph
 
 UPLOADS_AT_A_TIME: Final = 8
@@ -49,6 +49,7 @@ Json = dict[str, Any]
 def submit(args: argparse.Namespace, console: Console) -> int:
     graph, plan = load(args)
     with connected(args, console, signed=True) as (client, info):
+        _check_limits(plan, info)
         _describe(console, graph, plan, f"{info.name} ({client.url})")
         if not args.yes and not console.confirm("Submit?"):
             raise CliError("nothing was submitted. Use --yes to submit without being asked.")
@@ -68,6 +69,21 @@ def submit(args: argparse.Namespace, console: Console) -> int:
         console.say(f"Progress   csci status {run}{option}")
         console.say(f"Results    csci results {run}{option} -o {run}")
         return _follow(client, run, console) if args.wait else FINE
+
+
+def _check_limits(plan: Plan, hub: HubInfo) -> None:
+    """The hub would say so as well, but only after everything was uploaded."""
+    for node in plan.nodes.values():
+        if node.limits.fuel > hub.max_fuel:
+            raise CliError(
+                f"task {node.id} may use {node.limits.fuel:.1e} fuel, and {hub.name} accepts up to {hub.max_fuel:.1e}. Split the "
+                "work into smaller tasks."
+            )
+        if node.limits.memory_bytes > hub.max_memory_bytes:
+            raise CliError(
+                f"task {node.id} may use {format_size(node.limits.memory_bytes)} of memory, and {hub.name} accepts up to "
+                f"{format_size(hub.max_memory_bytes)}."
+            )
 
 
 def _describe(console: Console, graph: Graph, plan: Plan, hub: str) -> None:

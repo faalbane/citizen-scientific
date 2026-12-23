@@ -62,7 +62,7 @@ def checks(service: Service) -> dict[str, bool]:
 
 
 def test_a_healthy_hub(service: Service) -> None:
-    assert checks(service) == {"housekeeping": True, "referee": True, "disk": True}
+    assert checks(service) == {"housekeeping": True, "referee": True, "disk": True, "operator": True}
 
 
 def test_a_thread_that_died(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
