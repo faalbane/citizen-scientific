@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
@@ -41,6 +42,7 @@ from csci.runtime import sandbox
 from csci.runtime.abi import RUNTIME_ID
 from csci.runtime.errors import HostError
 from csci.runtime.sandbox import OVERHEAD_BYTES, CompileCache, SandboxResult, memory_needed
+from csci.worker.disk import COMPILED_SHARE, Announce, NoRoom, Shelf
 from csci.worker.platform import platform_name
 from csci.worker.witness import Witness
 
@@ -75,7 +77,7 @@ class Options:
     name: str
     slots: int = 1
     memory_bytes: int = 2048 * MIB  # for all slots together
-    disk_bytes: int = 2048 * MIB  # for what is kept between tasks: half for downloads, half for compiled kernels
+    disk_bytes: int = 2048 * MIB  # for everything on the disk together; see csci.worker.disk
     max_input_bytes: int = 1024 * MIB  # for one task
     task_seconds: float = 6 * 3600.0
     max_tasks: int | None = None
@@ -87,7 +89,6 @@ class _Task:
     grant: LeaseGrant
     cancel: threading.Event = field(default_factory=threading.Event)
     unwanted: str = ""  # why the hub told us to stop, if it did
-    over: bool = False  # whether its inputs may go
 
     @property
     def label(self) -> str:
@@ -111,7 +112,8 @@ class Agent:
         self._identity = identity
         self._options = options
         self._store = BlobStore(cache / "blobs")
-        self._compiled = CompileCache(cache / "compiled", max_bytes=options.disk_bytes // 2)
+        self._shelf = Shelf(self._store, options.disk_bytes, options.slots)
+        self._compiled = CompileCache(cache / "compiled", max_bytes=options.disk_bytes // COMPILED_SHARE)
         self._state = state
         self._on_event = on_event
         self._draining = threading.Event()
@@ -156,6 +158,7 @@ class Agent:
             )
         self._heartbeat_seconds = float(min(info.heartbeat_seconds, LONGEST_WAIT))
         self._client.post("/v1/workers", RegisterRequest(name=self._options.name, platform=platform_name()))
+        self._shelf.tidy()
         self._witness = Witness(self._client, self._state)
         self._refresh_view(force=True)
         heart = threading.Thread(target=self._heartbeats, name="csci-heartbeat", daemon=True)
@@ -291,6 +294,11 @@ class Agent:
             self._deliver(task, result, time.monotonic() - started)
         except _Declined as exc:
             self._give_back(task, "declined", str(exc))
+        except NoRoom:
+            if task.cancel.is_set():
+                self._interrupted(task)
+            else:  # this may be different in an hour, so we may get it again
+                self._give_back(task, "cancelled", "its files do not fit on the disk next to those of other tasks")
         except HostError as exc:
             if task.cancel.is_set():
                 self._interrupted(task)
@@ -300,7 +308,7 @@ class Agent:
             problem = str(exc) or type(exc).__name__
             self._give_back(task, "cancelled", f"this computer has a problem: {problem}", private=True)
         finally:
-            self._tidy(task)
+            self._shelf.release(task.grant.lease)
 
     def _compute(self, task: _Task) -> SandboxResult:
         self._accept_locally(task.grant.unit)
@@ -323,25 +331,23 @@ class Agent:
     def _fetch(self, task: _Task) -> int:
         """Download the inputs that are not cached. Returns how much memory the task needs."""
         unit, total = task.grant.unit, 0
+        most = min(self._options.max_input_bytes, self._shelf.max_input_bytes)
         for digest in sorted({unit.kernel, *unit.files.values()}):
-            limit = self._options.max_input_bytes - total
-            if digest == unit.kernel:
-                limit = min(limit, MAX_KERNEL_BYTES)
-            if digest not in self._store:
-                self._download(task, digest, limit)
-            size = self._store.size(digest)
+            limit = min(most - total, MAX_KERNEL_BYTES if digest == unit.kernel else most)
+            download = partial(self._download, task, digest, limit)
+            size = self._shelf.obtain(task.grant.lease, digest, download, task.cancel.is_set)
             if size > limit:
                 raise _Declined("its inputs are larger than allowed here")
             total += size
         inputs = sum(self._store.size(digest) for digest in set(unit.files.values()))
         return memory_needed(unit.limits, self._store.size(unit.kernel), inputs)
 
-    def _download(self, task: _Task, digest: str, limit: int) -> None:
+    def _download(self, task: _Task, digest: str, limit: int, announce: Announce) -> None:
         """Get one file, however often the network fails for a while."""
         deadline, delay, damaged = time.monotonic() + DOWNLOAD_SECONDS, 1.0, 0
         while not task.cancel.is_set():
             try:
-                self._client.download(digest, self._store, limit, task.cancel)
+                self._client.download(digest, self._store, limit, task.cancel, announce)
                 self._connection()
                 return
             except BlobTooLarge:
@@ -392,11 +398,7 @@ class Agent:
             cancel=task.cancel,
             cache=self._compiled,
         )
-        outputs = result.execution.outputs.values()
-        if sum(map(len, outputs)) <= self._options.disk_bytes // 2:
-            with contextlib.suppress(OSError):  # often an input of the next task, but not worth losing the result for
-                for data in outputs:
-                    self._store.put(data)
+        self._shelf.keep(result.execution.outputs.values())
         return result
 
     def outcome_to_report(self, grant: LeaseGrant, result: SandboxResult) -> Outcome:
@@ -495,15 +497,6 @@ class Agent:
         request = ReleaseRequest(reason=reason, detail=printable(detail, 2000))
         with contextlib.suppress(HubUnreachable, HubRefused):  # if this fails, the lease expires by itself
             self._client.post(f"/v1/leases/{grant.lease}/release", request)
-
-    def _tidy(self, finished: _Task) -> None:
-        """Keep the cache within the volunteer's limit, but spare what other tasks need."""
-        with self._lock:  # held throughout, so that no task can come to rely on a file that is about to be deleted
-            finished.over = True
-            units = [task.grant.unit for task in self._tasks.values() if not task.over]
-            needed = {digest for unit in units for digest in (unit.kernel, *unit.files.values())}
-            with contextlib.suppress(OSError):
-                self._store.trim(self._options.disk_bytes // 2, keep=needed)
 
     # --- background ------------------------------------------------------------------------------------
 

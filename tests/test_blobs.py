@@ -67,8 +67,8 @@ def test_trim_drops_least_recently_used(store: BlobStore) -> None:
     for age, digest in enumerate(digests):
         os.utime(store.path(digest), (1000 + age, 1000 + age))
     store.get(digests[0])  # touching a blob makes it recent
-    assert store.trim(250, keep={digests[1]}) == 300
-    assert set(store) == {digests[0], digests[1]}
+    assert store.trim(250, keep={digests[1]}) == 200
+    assert set(store) == {digests[0], digests[1], digests[4]}, "what has to stay does not count"
 
 
 def test_a_file_that_windows_will_not_touch_while_it_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

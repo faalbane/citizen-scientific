@@ -201,7 +201,11 @@ def test_interrupting_a_large_upload(cli: Cli, world: World, graph: Path, monkey
         stopped.append(cancel.wait(30))
 
     monkeypatch.setattr(HubClient, "upload", endless)
-    result = cli("submit", graph, "--yes")
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job ignores it
+    try:
+        result = cli("submit", graph, "--yes")
+    finally:
+        signal.signal(signal.SIGINT, before)
     assert (result.status, result.err.splitlines()[-1]) == (130, "Interrupted.")
     deadline = time.monotonic() + 30
     while not stopped and time.monotonic() < deadline:  # the thread that sends it may need another moment

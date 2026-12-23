@@ -171,18 +171,21 @@ class BlobStore:
                         yield digest
 
     def trim(self, max_bytes: int, keep: Collection[str] = ()) -> int:
-        """Delete least recently used blobs until at most ``max_bytes`` remain. Returns the bytes freed."""
+        """Delete least recently used blobs until, besides those to ``keep``, at most ``max_bytes`` remain.
+
+        Returns how many bytes that freed.
+        """
         entries = []
         for digest in self:
-            with contextlib.suppress(FileNotFoundError):
-                info = self.path(digest).stat()
-                entries.append((info.st_mtime_ns, info.st_size, digest))
+            if digest not in keep:
+                with contextlib.suppress(FileNotFoundError):
+                    info = self.path(digest).stat()
+                    entries.append((info.st_mtime_ns, info.st_size, digest))
         total, freed = sum(size for _, size, _ in entries), 0
         for _, size, digest in sorted(entries):
             if total - freed <= max_bytes:
                 break
-            if digest not in keep:
-                with contextlib.suppress(PermissionError):  # Windows does not delete a file that somebody is reading
-                    self.delete(digest)
-                    freed += size
+            with contextlib.suppress(PermissionError):  # Windows does not delete a file that somebody is reading
+                self.delete(digest)
+                freed += size
         return freed

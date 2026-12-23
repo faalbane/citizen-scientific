@@ -393,6 +393,19 @@ def test_nothing_unchecked_on_the_checkpoint(bench: Bench) -> None:
     assert "another signature" in bench.verify(replace(parts, checkpoint=odd)).problems[0]
 
 
+@pytest.mark.parametrize("change", [lambda indexes: indexes[::-1], lambda indexes: indexes + indexes[-1:]])
+def test_the_list_of_retractions_has_one_spelling(bench: Bench, change: Callable[[list[int]], list[int]]) -> None:
+    """The digest that the hub signs is of the sorted list. What is in the bundle has to be that list, not a variant of it."""
+    forge = Forge()
+    old = forge.run(chain(3), lies={"t1": b"wrong", "t2": b"wrong"})
+    for task in ("t1", "t2"):
+        forge.retract(old.index["nodes"][task])
+    parts = forge.run(chain(1))
+    assert bench.verify(parts).verdict == "proven"
+    parts.index["retracted"] = change(parts.index["retracted"])
+    assert bench.verify(parts).problems == ["the list of retractions is not in order"]
+
+
 @pytest.mark.parametrize("index", [-1, 4, 999])
 def test_retractions_of_what_is_not_in_the_log(bench: Bench, index: int) -> None:
     forge = Forge()

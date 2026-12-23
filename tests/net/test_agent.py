@@ -28,6 +28,7 @@ from csci.runtime.errors import HostError
 from csci.runtime.sandbox import SandboxResult, memory_needed
 from csci.worker import agent as agent_module
 from csci.worker.agent import MIB, Agent, Event, _Task
+from csci.worker.disk import NoRoom
 from csci.worker.witness import LogTampered
 from tests.hub.world import World, outcome_with, simple_graph
 from tests.net.support import (
@@ -644,7 +645,7 @@ def test_a_cache_that_never_keeps_anything(fake: FakeHub, volunteer: Callable[..
 
 
 def test_tidying_up_spares_what_running_tasks_need(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:
-    """With room for nothing at all, every file goes as soon as nobody needs it, and not a moment earlier."""
+    """With room for hardly more than that, files go as soon as nobody needs them, and not a moment earlier."""
     inputs = [bytes([number]) * 1000 for number in range(12)]
     fake.blobs |= {digest_bytes(data): data for data in inputs}
     lock, missing = threading.Lock(), []
@@ -663,23 +664,23 @@ def test_tidying_up_spares_what_running_tasks_need(fake: FakeHub, volunteer: Cal
         for n in range(24)
     ]
     fake.replies["leases"] = [fake.offer(offer) for offer in offers]
-    harness = volunteer(compute, slots=4, memory_bytes=8192 * MIB, disk_bytes=0)
+    harness = volunteer(compute, slots=4, memory_bytes=8192 * MIB, disk_bytes=2 * (4 * 2000 + len(b"kernel")))
     assert harness.start().finish().finished == 24
     assert missing == []
-    assert list(harness._store) == [], "and nothing is left in the end"
+    assert sum(harness._store.size(digest) for digest in harness._store) <= 2000, "an eighth is kept"
 
 
 def test_tasks_that_end_together_do_not_spare_each_others_files(
     fake: FakeHub, volunteer: Callable[..., Volunteer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    harness = volunteer(slots=2, memory_bytes=4096 * MIB, disk_bytes=0)
-    together, tidy = threading.Barrier(2), harness._tidy
+    harness = volunteer(slots=2, memory_bytes=4096 * MIB, disk_bytes=2 * len(b"kernel"))
+    together, release = threading.Barrier(2), harness._shelf.release
 
-    def tidy_together(task: _Task) -> None:
-        tidy(task)
+    def release_together(task: str) -> None:
+        release(task)
         together.wait(10)
 
-    monkeypatch.setattr(harness, "_tidy", tidy_together)
+    monkeypatch.setattr(harness._shelf, "release", release_together)
     fake.replies["leases"] = [fake.offer(grant(0), grant(1))]
     assert harness.start().finish().finished == 2
     assert list(harness._store) == []
@@ -689,18 +690,18 @@ def test_a_task_cannot_begin_while_files_are_being_deleted(
     fake: FakeHub, volunteer: Callable[..., Volunteer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Otherwise it could find a file in the cache that is gone when it wants to read it."""
-    harness = volunteer(disk_bytes=0)
+    harness = volunteer(disk_bytes=2 * len(b"kernel"))
     held: list[bool] = []
     trim = harness._store.trim
 
     def watched(*args: Any, **options: Any) -> int:
-        held.append(harness._lock.locked())
+        held.append(harness._shelf._changed._is_owned())
         return trim(*args, **options)
 
     monkeypatch.setattr(harness._store, "trim", watched)
     fake.replies["leases"] = [fake.offer(grant(number)) for number in range(3)]
     assert harness.start().finish().finished == 3
-    assert held == [True] * 3
+    assert held == [True] * 4, "once at the beginning, and after every task"
 
 
 def test_downloads_do_not_pile_up_when_nothing_gets_done(
@@ -719,11 +720,66 @@ def test_downloads_do_not_pile_up_when_nothing_gets_done(
     fake.replies["leases"] = offers
     harness = volunteer(crash, disk_bytes=200_000)
     harness.start().finish()
-    assert sum(harness._store.size(digest) for digest in harness._store) <= 100_000
+    assert sum(harness._store.size(digest) for digest in harness._store) <= 25_000
     harness._compiled.put(digest_bytes(b"one"), b"x" * 60_000)
     harness._compiled.put(digest_bytes(b"two"), b"x" * 60_000)
     everything = [file for file in (tmp_path / "cache").rglob("*") if file.is_file()]
     assert sum(file.stat().st_size for file in everything) <= 200_000, "compiled kernels need space as well"
+
+
+def test_a_file_that_everybody_needs_is_downloaded_once(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:
+    """An interpreter, for example. Every slot of a large computer fetched its own copy, and each counted."""
+    fake.replies["leases"] = [fake.offer(*(grant(number) for number in range(8)))]
+    everybody = threading.Barrier(8)
+
+    def compute(task: _Task) -> SandboxResult:
+        everybody.wait(10)
+        return honest(task.grant.unit)
+
+    harness = volunteer(compute, slots=8, memory_bytes=16384 * MIB, disk_bytes=2 * len(b"kernel"))
+    assert harness.start().finish().finished == 8
+    assert len(fake.named("blobs")) == 1
+
+
+def test_tasks_take_turns_if_their_files_do_not_fit_next_to_each_other(
+    fake: FakeHub, volunteer: Callable[..., Volunteer]
+) -> None:
+    offers = []
+    for number in range(4):
+        data = bytes([number]) * 600
+        fake.blobs[digest_bytes(data)] = data
+        offers.append(grant(number, files={"in/data": digest_bytes(data)}))
+    running, most, lock = 0, 0, threading.Lock()
+
+    def compute(task: _Task) -> SandboxResult:
+        nonlocal running, most
+        with lock:
+            running += 1
+            most = max(most, running)
+        time.sleep(0.02)
+        with lock:
+            running -= 1
+        return honest(task.grant.unit)
+
+    fake.replies["leases"] = [fake.offer(*offers)]
+    harness = volunteer(compute, slots=4, memory_bytes=8192 * MIB, disk_bytes=2000)
+    assert harness.start().finish().finished == 4
+    assert most == 1
+    assert releases(fake) == []
+
+
+def test_tasks_that_block_each_other_go_back_for_now(
+    fake: FakeHub, volunteer: Callable[..., Volunteer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.replies["leases"] = [fake.offer(grant())]
+    harness = volunteer()
+
+    def everybody_waits(*_: object) -> int:
+        raise NoRoom
+
+    monkeypatch.setattr(harness._shelf, "obtain", everybody_waits)
+    harness.start().finish()
+    assert releases(fake) == [("cancelled", "its files do not fit on the disk next to those of other tasks")]
 
 
 # --- this computer's own trouble ------------------------------------------------------------------------
@@ -867,7 +923,7 @@ def test_what_a_crash_says_in_the_end_is_what_counts(fake: FakeHub, volunteer: C
     assert failed.detail.endswith("ImportError: no module named x")
 
 
-@pytest.mark.parametrize(("size", "kept"), [(50_000, True), (50_001, False)])
+@pytest.mark.parametrize(("size", "kept"), [(6_250, True), (6_251, False)])
 def test_large_results_do_not_fill_the_disk(
     volunteer: Callable[..., Volunteer], monkeypatch: pytest.MonkeyPatch, size: int, kept: bool
 ) -> None:
@@ -876,7 +932,7 @@ def test_large_results_do_not_fill_the_disk(
     outputs = {"stdout": digest_bytes(data), "stderr": digest_bytes(b"")}
     outcome = Outcome(status="ok", reason="exit", exit_code=0, fuel=1, outputs=outputs)
     monkeypatch.setattr("csci.worker.agent.sandbox.run", lambda *_, **__: result_of(outcome, data))
-    harness = volunteer(disk_bytes=100_000)
+    harness = volunteer(disk_bytes=100_000, slots=2)
     harness._store.put(b"kernel")
     result = Agent._execute(harness, _Task(grant()))
     assert result.execution.outputs["stdout"] == data

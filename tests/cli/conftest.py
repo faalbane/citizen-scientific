@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -88,10 +89,18 @@ def cli(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> 
     return run
 
 
+def _heed_signals() -> None:
+    """A test suite that runs in the background, or under nohup, ignores some, and so would everything it starts."""
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_DFL)
+
+
 @contextmanager
 def process(*arguments: object, **options: object) -> Iterator[subprocess.Popen[str]]:
     """Run a command as a process of its own, with both of its outputs in one pipe. It never outlives the test."""
     command = [sys.executable, "-m", "csci", *map(str, arguments)]
+    if sys.platform != "win32":
+        options.setdefault("preexec_fn", _heed_signals)
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **options)  # type: ignore[call-overload]
     try:
         yield child

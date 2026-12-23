@@ -22,12 +22,17 @@ from csci.hub.config import GIB, HubConfig
 from csci.hub.db import Database, row_or_none
 from csci.hub.log import TransparencyLog
 from csci.identity import Identity
-from csci.model import CertificatePolicy, Outcome, Policy, QuorumPolicy, Unit
+from csci.model import CertificatePolicy, Limits, Outcome, Policy, QuorumPolicy, Unit
 from csci.protocol import HubInfo
-from csci.runtime.abi import RUNTIME_ID
+from csci.runtime.abi import RUNTIME_ID, WASM_PAGE
+from csci.runtime.sandbox import memory_needed
 from csci.text import made_plain
+from csci.worker.platform import total_memory
 
 MEGA: Final = 10**6
+SPARE_MEMORY_BYTES: Final = (
+    memory_needed(Limits(memory_bytes=WASM_PAGE)) + 2**27
+)  # around a task, and for the hub itself
 _POLICY: Final[TypeAdapter[QuorumPolicy | CertificatePolicy]] = TypeAdapter(Policy)
 
 
@@ -83,6 +88,11 @@ class HubState:
     ) -> None:
         self.root = root
         self.config = config or HubConfig.load(root / "hub.toml")
+        # The largest task to accept. If this machine does not have what the operator allows, the system would stop the referee
+        # in the middle of a task, again and again, and the computation would fail.
+        self.max_memory_bytes = max(
+            WASM_PAGE, min(self.config.referee_memory_bytes, total_memory() - SPARE_MEMORY_BYTES)
+        )
         self.identity = Identity.load(root / "hub.pem")
         self.blobs = BlobStore(root / "blobs", durable=durable)
         self.now = clock
@@ -134,7 +144,7 @@ class HubState:
             registration=self.config.registration,
             heartbeat_seconds=max(1, int(self.config.lease_seconds / 3)),
             max_fuel=self.config.max_fuel,
-            max_memory_bytes=self.config.referee_memory_bytes,
+            max_memory_bytes=self.max_memory_bytes,
         )
 
     def remember_nonce(self, identity: str, nonce: str, expires_at: int) -> None:

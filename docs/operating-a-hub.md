@@ -45,7 +45,7 @@ Tasks that are too big for it are refused when a graph is submitted. In `hub.tom
 * `referee_cores`: under a quorum of 2, one core keeps up with the audits of about forty volunteer cores. With certificates, it is
   about twenty, because every task needs its checker and is computed only once. While most volunteers are new, it is about four;
 * `referee_memory_bytes`, `max_fuel`: the largest task you accept. `init` chooses the memory to fit your computer. Each core needs
-  about 200 MiB more than that;
+  about 200 MiB more than that. What does not fit into your computer's memory is refused, whatever you allow here;
 * `audit_rate`: the share of established volunteers' results that is executed again;
 * `idle_audits`: whether to use spare time for more. Turn it off if you pay by the processor second.
 
@@ -65,6 +65,9 @@ Once the hub has overruled `max_overruled_per_day` volunteers in a day who had r
 anybody and says that it needs you. Everything on which volunteers agree goes on. Look at `csci hub volunteers`: do those with
 rejected results share a kind of system? Then you have probably found a bug that breaks reproducibility. Please report it, and
 do not proceed. If they look like one person with many accounts, `csci hub trust-referee` tells the hub to carry on.
+
+As long as nearly all of your volunteers are new, the hub does not stop by itself, because anybody can make up new volunteers.
+`csci hub status` shows how many were overruled within a day, and on which kind of system.
 
 `csci hub suspend` and `reinstate` override the hub's own judgement about a volunteer, and `csci hub cancel` stops a run, whoever
 submitted it.

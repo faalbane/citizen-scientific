@@ -820,6 +820,16 @@ def test_strangers_cannot_submit(world: World) -> None:
         world.submit_manifest(manifest)
 
 
+def test_tasks_that_this_machine_cannot_run_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The settings allowed 2 GiB on a server with 1 GiB. The system stopped the referee three times, and the run failed."""
+    monkeypatch.setattr("csci.hub.state.total_memory", lambda: 2**30)
+    world = World(tmp_path)
+    assert 500 * 2**20 < world.hub.info().max_memory_bytes < 900 * 2**20 < world.config.referee_memory_bytes
+    with pytest.raises(HubError, match=r"this hub can only check tasks of up to \d+"):
+        world.submit(simple_graph(limits=Limits(memory_bytes=900 * 2**20)))
+    world.submit(simple_graph(limits=Limits(memory_bytes=500 * 2**20)))
+
+
 def test_descriptions_have_to_fit_into_an_answer(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """Volunteers do not read answers of any size, so a task that takes megabytes to describe would never be done."""
     with pytest.raises(HubError, match=r"task 't0' takes \d+ bytes to describe; put large arguments into files"):

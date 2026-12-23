@@ -290,11 +290,12 @@ def run(
 
 def _explained(detail: str, cap: int) -> str:
     """``detail`` as it is, unless it is one of the many ways to say that the sandbox process ran into its memory limit."""
-    if any(sign in detail for sign in _OUT_OF_MEMORY):
-        return (
-            f"the sandbox needs more than the {cap // 2**20} MiB it gets for this task. If compiling the kernel takes that much, "
-            f"a higher memory limit for the task helps. ({detail[-300:]})"
-        )
+    for line in detail.splitlines():
+        if any(sign in line for sign in _OUT_OF_MEMORY):
+            return (
+                f"the sandbox needs more than the {cap // 2**20} MiB it gets for this task ({line.strip()[:200]}). If compiling "
+                "the kernel takes that much, a higher memory limit for the task helps"
+            )
     return detail
 
 

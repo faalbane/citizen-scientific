@@ -152,10 +152,10 @@ class Graphs(HubState):
             if isinstance(node.policy, CertificatePolicy):
                 limits.append(node.policy.checker.limits)
             for limit in limits:
-                if limit.memory_bytes > self.config.referee_memory_bytes:
+                if limit.memory_bytes > self.max_memory_bytes:
                     raise HubError(
                         f"task {node.id!r} may use {limit.memory_bytes} bytes of memory; this hub can only check "
-                        f"tasks of up to {self.config.referee_memory_bytes}"
+                        f"tasks of up to {self.max_memory_bytes}"
                     )
                 if limit.fuel > self.config.max_fuel:
                     raise HubError(

@@ -154,7 +154,6 @@ def test_limits_reach_the_harness(cli: Cli, world: World, monkeypatch: pytest.Mo
     chosen = agent._options
     assert (chosen.slots, chosen.memory_bytes, chosen.task_seconds, chosen.max_tasks) == (3, 5 * 2**30, 7200, 7)
     assert chosen.disk_bytes == 2**29
-    assert chosen.max_input_bytes == 2**29 // 3, "all three may be downloading at the same time"
     assert (chosen.name, chosen.until_idle) == ("me", True)
 
 

@@ -26,6 +26,7 @@ from csci.cli.errors import CliError
 from csci.hub.config import HubConfig
 from csci.hub.core import Hub
 from csci.identity import Identity
+from csci.protocol import RegisterRequest
 from tests.cli.conftest import Cli, process, read_until
 from tests.hub.world import World, outcome_with, output_of, simple_graph
 
@@ -120,6 +121,7 @@ def test_one_server_per_hub_and_an_orderly_end(cli: Cli, directory: Path) -> Non
             assert f"Volunteers  csci work http://127.0.0.1:{port}\n" in output
             assert f"Dashboard   http://127.0.0.1:{port}/\n" in output
             assert Identity.load(directory / "hub.pem").id in output
+            assert "Open to     anybody may contribute\nProxies     none\n" in output
             assert "Warning" not in output
             _wait_for(port)
             assert "Server       running" in cli("hub", "status", directory).out
@@ -264,6 +266,21 @@ def test_volunteers_are_found_by_the_first_digits_of_their_id(cli: Cli, busy: Wo
     assert "is suspended already: asked for it" in cli("hub", "suspend", busy.root, ids["bob"], "--reason", "x").err
     assert "Reinstated bob" in cli("hub", "reinstate", busy.root, ids["bob"]).out
     assert "0 suspended" in cli("hub", "status", busy.root).out
+
+
+def test_systems_whose_volunteers_are_overruled(cli: Cli, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """On a new hub nobody has a record yet. Here, everybody with one kind of processor gets the same wrong result."""
+    world = World(tmp_path / "new", audit_rate=0.05)
+    world.submit(simple_graph())
+    for name, platform in (("odd-1", "linux-arm64"), ("odd-2", "linux-arm64"), ("usual", "linux-x86_64")):
+        who = world.join(name)
+        world.hub.register(who.id, RegisterRequest(name=name, platform=platform), name)
+        world.work(who, None if name == "usual" else lambda _: outcome_with(b"odd"))
+    assert "Overruled" not in cli("hub", "status", world.root).out
+    world.referee()
+    world.hub.close()
+    assert "Overruled    2 volunteers within a day: 2 on linux-arm64\n" in cli("hub", "status", world.root).out
+    assert "who works on linux-arm64: returned the same wrong result as another volunteer" in caplog.text
 
 
 def test_a_prefix_has_to_be_unambiguous(cli: Cli, busy: World) -> None:

@@ -19,13 +19,13 @@ Ctrl-Z pauses everything until you type `fg`.
 |---|---|---|
 | `--cores N` | half of them | tasks to run at the same time |
 | `--memory SIZE` | a quarter of yours | for all tasks together. Each needs about 160 MiB more than its author allows it |
-| `--disk SIZE` | 2 GiB | for programs and data kept between tasks |
+| `--disk SIZE` | 2 GiB | for the files of all running tasks, at most half of it, and those kept for later ones |
 | `--max-task-time TIME` | 6 hours | give a task back if it takes longer |
 | `--name NAME` | a random one | shown on the hub's public pages |
 | `--tasks N` | no limit | stop after that many |
 | `--until-idle` | | stop when the hub has nothing left to do |
 
-New volunteers get two tasks at a time. After a few accepted results that grows.
+New volunteers get one or two tasks at a time. After a few accepted results that grows.
 
 ## Is it safe?
 

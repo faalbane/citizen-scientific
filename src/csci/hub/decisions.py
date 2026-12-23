@@ -13,6 +13,7 @@ The rules, all of which follow from one fact: running a unit is deterministic.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable
@@ -23,6 +24,7 @@ from csci.evidence import MAX_VOTES, AcceptEntry, AuditEntry, Claims, RetractEnt
 from csci.hub.db import row_or_none
 from csci.hub.graphs import Graphs
 from csci.hub.state import MEGA, clean, outcome_of, policy_of, unit_of
+from csci.identity import short_id
 from csci.model import CertificatePolicy, Outcome, QuorumPolicy, Unit
 
 MAX_REFUTED: Final = 2  # certificate claims the checker rejects before the referee runs the kernel itself
@@ -33,6 +35,8 @@ AUDIT_QUEUE_LIMIT: Final = 1000
 AUDIT_RETRY_SECONDS: Final = 3600
 OWED: Final = 1.0  # audit priorities from here on are obligations and are never dropped
 DOUBTFUL: Final = 2.0
+
+log = logging.getLogger("csci.hub")
 
 ReviewKind = Literal["check", "audit", "dispute", "background"]
 Lane = Literal["check", "execute"]
@@ -287,6 +291,8 @@ class Decisions(Graphs):
         ).rowcount
         if not changed:
             return
+        platform = tx.execute("SELECT platform FROM workers WHERE id = ?", (worker,)).fetchone()["platform"]
+        log.warning("suspended volunteer %s, who works on %s: %s", short_id(worker), platform, reason)
         affected = {
             row["job"]
             for row in tx.execute(

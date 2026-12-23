@@ -150,7 +150,7 @@ or anything else on this computer.
         type=parse_size,
         default=volunteer.DEFAULT_DISK,
         metavar="SIZE",
-        help="disk space for the programs and data that are kept between tasks (default: 2GiB)",
+        help="disk space for the files of all running tasks and those kept for later ones (default: 2GiB)",
     )
     parser.add_argument(
         "--max-task-time",

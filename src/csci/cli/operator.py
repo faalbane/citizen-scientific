@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import tarfile
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from ipaddress import ip_address
@@ -165,6 +166,10 @@ def serve(args: argparse.Namespace, console: Console) -> int:
         console.say(f"Volunteers  csci work {address}")
         console.say(f"Dashboard   {address}/")
         console.say(f"Hub key     {identity}")
+        # Whoever finds something else here than in their hub.toml has lost a part of that file.
+        who = "anybody may contribute" if config.registration == "open" else "only volunteers whom you approve"
+        console.say(f"Open to     {who}")
+        console.say(f"Proxies     {', '.join(config.trusted_proxies) or 'none'}")
         if not _is_loopback(args.host) and not config.trusted_proxies:
             console.warn(
                 f"listening on {args.host} without encryption. Somebody on the way could pose as this hub when a volunteer "
@@ -226,6 +231,7 @@ def status(args: argparse.Namespace, console: Console) -> int:
         with hub.db.read() as tx:
             suspended = tx.execute("SELECT count(*) FROM workers WHERE status = 'suspended'").fetchone()[0]
             submitters = tx.execute("SELECT id, note FROM submitters ORDER BY created_at").fetchall()
+            overruled = _overruled_lately(tx, hub.now())
         config, identity, parked = hub.config, hub.id, _parked_tasks(hub)
     volunteers, tasks, runs = stats["volunteers"], stats["tasks"], stats["runs"]
     free = shutil.disk_usage(directory).free
@@ -235,6 +241,9 @@ def status(args: argparse.Namespace, console: Console) -> int:
     console.say(
         f"Volunteers   {volunteers['active']:,} active, {volunteers['total']:,} in all, {suspended:,} suspended"
     )
+    if overruled:
+        kinds = ", ".join(f"{count:,} on {kind}" for kind, count in overruled.most_common())
+        console.say(f"Overruled    {plural(overruled.total(), 'volunteer')} within a day: {kinds}")
     console.say(f"Runs         {', '.join(f'{count:,} {state}' for state, count in runs.items() if count) or 'none'}")
     console.say(f"Tasks        {', '.join(f'{count:,} {state}' for state, count in tasks.items() if count) or 'none'}")
     console.say(f"Owed audits  {stats['audits_owed']:,}")
@@ -253,6 +262,19 @@ def status(args: argparse.Namespace, console: Console) -> int:
             f"csci hub trust-referee {directory}"
         )
     return FINE
+
+
+def _overruled_lately(tx: sqlite3.Connection, now: float) -> Counter[str]:
+    """How many volunteers returned a wrong result within a day, for every kind of system.
+
+    If nearly all of them share one, they are hardly liars. The hub itself stops only once it has overruled many volunteers
+    with a record, because anybody can make up new ones. On a hub where all are new, this is where the operator can see it.
+    """
+    query = (
+        "SELECT w.platform, count(DISTINCT w.id) AS volunteers FROM votes v JOIN workers w ON w.id = v.worker "
+        "WHERE v.verdict = 'rejected' AND v.received_at > ? GROUP BY w.platform"
+    )
+    return Counter({row["platform"]: row["volunteers"] for row in tx.execute(query, (now - 86400,))})
 
 
 def volunteers(args: argparse.Namespace, console: Console) -> int:

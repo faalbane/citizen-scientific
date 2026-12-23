@@ -166,13 +166,12 @@ def work(args: argparse.Namespace, console: Console) -> int:
     console.say(f"This computer calculates correctly. Tasks are confined by {isolation(lockdown)}.")
 
     identity, name = own_identity(console), _volunteer_name(args.name)
-    slots = args.cores or default_cores()
     options = Options(
         name=name,
-        slots=slots,
+        slots=args.cores or default_cores(),
         memory_bytes=memory,
         disk_bytes=args.disk,
-        max_input_bytes=min(MAX_INPUT_BYTES, args.disk // slots),  # they may all be downloading at the same time
+        max_input_bytes=MAX_INPUT_BYTES,
         task_seconds=args.max_task_time,
         max_tasks=args.tasks,
         until_idle=args.until_idle,

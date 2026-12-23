@@ -259,6 +259,8 @@ class Verifier:
         # somebody who reads the whole log.
         if retracted_digest(index.retracted) != checkpoint.retracted:
             raise VerificationFailed("the list of retractions does not match the signed checkpoint")
+        if index.retracted != sorted(set(index.retracted)):
+            raise VerificationFailed("the list of retractions is not in order")
         if not all(0 <= number < checkpoint.size for number in index.retracted):
             raise VerificationFailed("the hub retracted something that is not in its log")
 
