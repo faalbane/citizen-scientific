@@ -123,7 +123,10 @@ CREATE TABLE jobs (
     changed_at    REAL NOT NULL,
     UNIQUE (unit_key, policy_key)
 ) STRICT;
-CREATE INDEX jobs_to_lease ON jobs (run, height DESC, id) WHERE state = 'open' AND wanted > 0;
+-- Two of these include the memory a task needs, so that skipping thousands that are too big for a volunteer is cheap.
+CREATE INDEX jobs_to_lease ON jobs (run, height DESC, id, memory_bytes) WHERE state = 'open' AND wanted > 0;
+CREATE INDEX jobs_in_progress ON jobs (height DESC, id) WHERE state = 'open' AND wanted = 0;
+CREATE INDEX jobs_undecided ON jobs (state, id, memory_bytes) WHERE state IN ('open', 'review');
 CREATE INDEX jobs_by_state ON jobs (state, changed_at);
 CREATE INDEX jobs_by_core ON jobs (core_key, policy_key);
 

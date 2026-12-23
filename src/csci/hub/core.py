@@ -40,6 +40,7 @@ MAX_ERRORS_PER_WORKER: Final = 2  # attempts at one task by a computer that keep
 MAX_PAUSE_SECONDS: Final = 3600.0
 LEASE_WINDOW: Final = 256  # tasks to choose from at random
 RECENTLY_SEEN_SECONDS: Final = 600
+IDLE_POLLS_PER_SECOND: Final = 20  # what volunteers who find nothing to do may cost this hub together
 MAX_NEW_WORKERS_PER_NETWORK: Final = 100  # per day
 MAX_NEWCOMER_LEASES_PER_NETWORK: Final = 16
 MAX_PATIENCE_SECONDS: Final = 4 * 3600
@@ -74,6 +75,7 @@ class Hub(Decisions):
         with self.db.write() as tx:
             self._refuse_foreign_runtime(tx)
             self._renew_leases(tx)
+            self._active_volunteers = self._count_active(tx)
 
     @staticmethod
     def _refuse_foreign_runtime(tx: sqlite3.Connection) -> None:
@@ -93,6 +95,10 @@ class Hub(Decisions):
         """Volunteers kept computing while this hub was down or suspended. That is not their fault."""
         deadline = self.now() + self.config.lease_seconds
         tx.execute("UPDATE leases SET expires_at = max(expires_at, ?) WHERE state = 'active'", (deadline,))
+
+    def _count_active(self, tx: sqlite3.Connection) -> int:
+        since = self.now() - RECENTLY_SEEN_SECONDS
+        return int(tx.execute("SELECT count(*) FROM workers WHERE seen_at > ?", (since,)).fetchone()[0])
 
     # --- volunteers ------------------------------------------------------------------------------------
 
@@ -146,12 +152,18 @@ class Hub(Decisions):
             grants = self._grant_work(tx, worker, network, request.memory_bytes, room)
             if grants:
                 return LeaseReply(leases=grants, retry_after=0, waiting={}, drained=False)
+        with self.db.read() as tx:  # counting takes a while when there is much to count; nobody else has to wait for it
             drained = row_or_none(tx.execute("SELECT 1 FROM runs WHERE state = 'running' LIMIT 1")) is None
             if room <= 0 and not self._is_established(row):
                 waiting = {"waiting for a turn, because new volunteers start with a few tasks at a time": 1}
             else:
                 waiting = self._why_no_work(tx, worker, request.memory_bytes)
-            return LeaseReply(leases=[], retry_after=30 if drained else 5, waiting=waiting, drained=drained)
+        return LeaseReply(leases=[], retry_after=self._come_back_in(drained), waiting=waiting, drained=drained)
+
+    def _come_back_in(self, drained: bool) -> int:
+        """Seconds until an idle volunteer should ask again: soon, unless there is a crowd of them."""
+        soon = 30 if drained else 5
+        return min(max(soon, self._active_volunteers // IDLE_POLLS_PER_SECOND), 600)
 
     def _check_disk(self) -> None:
         if shutil.disk_usage(self.root).free < self.config.min_free_bytes:
@@ -229,7 +241,7 @@ class Hub(Decisions):
         """
         row = row_or_none(
             tx.execute(
-                "SELECT j.id FROM jobs j WHERE j.state = 'open' AND j.wanted = 0 AND "
+                "SELECT j.id FROM jobs j INDEXED BY jobs_in_progress WHERE j.state = 'open' AND j.wanted = 0 AND "
                 "(SELECT max(l.issued_at) FROM leases l WHERE l.job = j.id AND l.state = 'active') < :now - "
                 "min(:longest, max(:patience, json_extract(j.unit, '$.limits.fuel') / 1e9)) "
                 f"AND {_MAY_TAKE} ORDER BY j.height DESC, j.id LIMIT 1",
@@ -493,6 +505,7 @@ class Hub(Decisions):
                 self._evaluate(tx, job)
             for job in self._starving(tx):
                 self._send_to_review(tx, job, "dispute")
+            self._active_volunteers = self._count_active(tx)
 
     def _starving(self, tx: sqlite3.Connection) -> list[int]:
         """Jobs somebody already worked on, but that no volunteer who is still around may take."""

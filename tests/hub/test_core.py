@@ -578,6 +578,19 @@ def test_memory_requirements_are_respected_and_explained(world: World) -> None:
     assert len(world.lease(small, 5, memory=GIB)) == 2
 
 
+def test_a_crowd_with_nothing_to_do_does_not_swamp_the_hub(world: World) -> None:
+    alone = world.join("alone")
+    assert world.ask(alone).retry_after == 30, "nothing is running"
+    world.submit(simple_graph(1, limits=Limits(memory_bytes=GIB)))
+    assert world.ask(alone, memory=1).retry_after == 5
+    for index in range(1000):
+        world.join(f"idler {index}")
+    world.hub.tick()
+    assert world.ask(alone, memory=1).retry_after == 50, "a thousand volunteers make 20 requests a second together"
+    world.restart()
+    assert world.ask(alone, memory=1).retry_after == 50
+
+
 def test_drained_means_nothing_is_left_to_wait_for(world: World) -> None:
     alice = world.join("alice", approved=True)
     assert world.ask(alice).drained
