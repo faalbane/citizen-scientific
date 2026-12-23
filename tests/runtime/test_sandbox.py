@@ -43,7 +43,10 @@ def test_cancellation() -> None:
 
 def test_child_gets_no_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "hunter2")
-    assert "AWS_SECRET_ACCESS_KEY" not in sandbox._environment()
+    monkeypatch.setenv("PROCESSOR_ARCHITECTURE", "AMD64")  # without it, Windows does not always know what it runs on
+    environment = sandbox._environment()
+    assert "AWS_SECRET_ACCESS_KEY" not in environment
+    assert environment["PROCESSOR_ARCHITECTURE"] == "AMD64"
 
 
 def test_large_inputs_and_outputs_do_not_deadlock() -> None:

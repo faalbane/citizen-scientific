@@ -31,6 +31,10 @@ from csci.runtime.frames import FrameError, read_frame, write_frame
 
 _CHILD_ERRORS: Final[frozenset[HostErrorCode]] = frozenset({"engine", "mismatch", "stack_overflow", "unsupported"})
 _STDERR_TAIL: Final = 2000
+_KEPT_VARIABLES: Final = (
+    *("PATH", "SYSTEMROOT", "TEMP", "TMP", "LD_LIBRARY_PATH"),  # Python needs them to start
+    *("PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"),  # the engine asks Windows for the kind of processor
+)
 
 # Isolated mode ignores the caller's environment, current directory and per-user packages, so hand over the import path
 # explicitly. That keeps `pip install --user` working without trusting PYTHONPATH.
@@ -93,8 +97,7 @@ class CompileCache:
 
 def _environment() -> dict[str, str]:
     """A minimal environment: no tokens, no proxies, no user configuration."""
-    keep = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "LD_LIBRARY_PATH")  # what Python itself needs to start
-    return {name: os.environ[name] for name in keep if name in os.environ}
+    return {name: os.environ[name] for name in _KEPT_VARIABLES if name in os.environ}
 
 
 def _command() -> list[str]:
