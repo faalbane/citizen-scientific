@@ -15,7 +15,7 @@ from csci.runtime import abi, engine
 
 # Outcome digest of the probe on every conforming machine. If this ever changes, results change, and RUNTIME_ID must
 # change with it.
-GOLDEN_PROBE_OUTCOME: Final = "sha256:517069253fee0ccffa0582040a1e6979391bd766a7db9285fff2d7105d050007"
+GOLDEN_PROBE_OUTCOME: Final = "sha256:f18d01bffaa1862e358d67c63e839145252852662c020d5aa0e9955e06f859e1"
 
 _WARM_UP_MODULE: Final = """
 (module
@@ -25,15 +25,15 @@ _WARM_UP_MODULE: Final = """
   (import "wasi_snapshot_preview1" "path_open"
     (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (memory (export "memory") 1)
-  (data (i32.const 0) "\\10\\00\\00\\00\\02\\00\\00\\00")
-  (data (i32.const 16) "ok")
-  (data (i32.const 32) "in/missing")
+  (data (i32.const 1024) "\\10\\04\\00\\00\\02\\00\\00\\00")
+  (data (i32.const 1040) "ok")
+  (data (i32.const 1056) "in/missing")
   (func (export "_start")
-    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
-    (drop (call $random (i32.const 64) (i32.const 8)))
-    (drop (call $clock (i32.const 0) (i64.const 0) (i32.const 64)))
-    (drop (call $open (i32.const 3) (i32.const 0) (i32.const 32) (i32.const 10) (i32.const 0)
-      (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 64)))
+    (drop (call $write (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 1032)))
+    (drop (call $random (i32.const 1088) (i32.const 8)))
+    (drop (call $clock (i32.const 0) (i64.const 0) (i32.const 1088)))
+    (drop (call $open (i32.const 3) (i32.const 0) (i32.const 1056) (i32.const 10) (i32.const 0)
+      (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 1088)))
     unreachable))
 """
 

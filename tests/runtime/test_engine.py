@@ -132,6 +132,16 @@ def test_output_limit_covers_streams_files_and_tmp() -> None:
     assert run_wasm(HELLO, output_bytes=2).outcome.status == "ok"
 
 
+def test_writing_through_a_null_pointer_is_a_failure() -> None:
+    write = wat(f'(module {MEMORY} (func (export "_start") (i32.store8 (i32.const 1023) (i32.const 1))))')
+    outcome = run_wasm(write).outcome
+    assert (outcome.status, outcome.reason, outcome.exit_code) == ("failed", "null_write", None)
+    beside = wat(f'(module {MEMORY} (func (export "_start") (i32.store8 (i32.const 1024) (i32.const 1))))')
+    assert run_wasm(beside).outcome.status == "ok"
+    constant = wat(f'(module {MEMORY} (data (i32.const 0) "initial data is fine") (func (export "_start")))')
+    assert run_wasm(constant).outcome.status == "ok"
+
+
 def test_wrong_inputs_are_a_host_error() -> None:
     unit = make_unit(HELLO, files={"in/a": b"right"})
     for wasm, files in [

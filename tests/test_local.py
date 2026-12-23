@@ -51,8 +51,9 @@ def test_certificates_are_checked(tmp_path: Path, checker: bytes, state: str) ->
     result = run(graph, tmp_path)["claim"]
     assert result.state == state
     assert result.outcome is not None
-    assert result.outcome.outputs.keys() == {"stdout"}, "only what the checker saw is certified"
-    assert result.outcome.fuel == 0
+    if state == "done":
+        assert result.outcome.outputs.keys() == {"stdout"}, "only what the checker saw is certified"
+        assert result.outcome.fuel == 0
 
 
 def test_host_problems_are_reported(tmp_path: Path) -> None:

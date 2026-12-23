@@ -17,11 +17,11 @@ import os
 import platform
 import struct
 import sys
+from pathlib import Path
 from typing import Final
 
-_PR_SET_PDEATHSIG, _PR_SET_NO_NEW_PRIVS, _PR_SET_SECCOMP = 1, 38, 22
-_SECCOMP_MODE_FILTER = 2
-_SIGKILL = 9
+_PR_SET_NO_NEW_PRIVS = 38
+_SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 1, 1
 _EPERM, _ENOSYS = 1, 38
 
 _SYS_LANDLOCK_CREATE_RULESET, _SYS_LANDLOCK_RESTRICT_SELF = 444, 446  # same numbers on every architecture
@@ -90,6 +90,7 @@ _ALLOWED: Final[dict[str, tuple[int | None, int | None]]] = {
 }
 _CLONE: Final = (56, 220)
 _CLONE3: Final = (435, 435)
+_SECCOMP: Final = (317, 277)
 _ARCHITECTURES: Final = {"x86_64": (0, 0xC000_003E), "aarch64": (1, 0xC000_00B7)}
 
 
@@ -177,15 +178,16 @@ def _seccomp(libc: ctypes.CDLL) -> bool:
     program = build_filter(machine)
     buffer = ctypes.create_string_buffer(program, len(program))
     descriptor = _SockFprog(len(program) // 8, ctypes.addressof(buffer))
-    if libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER, ctypes.addressof(descriptor), 0, 0) != 0:
+    # TSYNC: a filter otherwise binds only the calling thread, and every thread shares this process's memory.
+    result = libc.syscall(
+        _SECCOMP[_ARCHITECTURES[machine][0]],
+        ctypes.c_uint(_SECCOMP_SET_MODE_FILTER),
+        ctypes.c_uint(_SECCOMP_FILTER_FLAG_TSYNC),
+        ctypes.byref(descriptor),
+    )
+    if result != 0:
         raise _fail("seccomp")
     return True
-
-
-def die_with_parent() -> None:
-    """Ask the kernel to kill this process if the harness disappears, so no orphan keeps burning CPU."""
-    if sys.platform == "linux":
-        _libc().prctl(_PR_SET_PDEATHSIG, _SIGKILL, 0, 0, 0)
 
 
 def lower_priority() -> None:
@@ -224,6 +226,10 @@ def apply() -> list[str]:
     """
     if sys.platform != "linux":
         return []
+    # Landlock binds only the calling thread and the ones it starts later.
+    threads = len(list(Path("/proc/self/task").iterdir()))
+    if threads != 1:
+        raise RuntimeError(f"cannot lock down a process that already has {threads} threads")
     libc = _libc()
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         raise _fail("no_new_privs")

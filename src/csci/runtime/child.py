@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import BinaryIO
+import threading
+from typing import IO
 
-from csci.runtime import lockdown
-from csci.runtime.engine import execute, make_engine
+import wasmtime
+
+from csci.model import Unit
+from csci.runtime import engine, lockdown
 from csci.runtime.errors import HostError
 from csci.runtime.frames import read_frame, write_frame
 from csci.runtime.selftest import warm_up
@@ -19,30 +22,65 @@ from csci.runtime.selftest import warm_up
 OVERHEAD_BYTES = 1536 * 2**20
 
 
-def serve(requests: BinaryIO, replies: BinaryIO) -> None:
-    from csci.model import Unit  # noqa: PLC0415 - keeps this module's import graph obvious
+def _exit_when_abandoned(requests: IO[bytes]) -> None:
+    """End this process as soon as the harness is gone, however it went.
 
+    The harness keeps its end of our stdin open while it wants an answer. Without this, a harness killed by force
+    would leave a volunteer's core running at full load for hours.
+    """
+
+    def watch() -> None:
+        requests.read(1)
+        os._exit(1)
+
+    threading.Thread(target=watch, name="csci-lifeline", daemon=True).start()
+
+
+def _loadable(target: wasmtime.Engine, compiled: bytes) -> bool:
+    try:
+        wasmtime.Module.deserialize(target, compiled)
+    except wasmtime.WasmtimeError:
+        return False
+    return True
+
+
+def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
     header, blobs = read_frame(requests)
     unit = Unit.from_wire(header["unit"])
-    engine = make_engine()
-    warm_up(engine)  # force every lazy import and allocation while files can still be opened
+    wasm, compiled, *contents = blobs
+    # Compile on this thread only. A compiler thread pool would be started before the lockdown and stay outside it.
+    prepared = engine.make_engine(parallel_compilation=False)
+    warm_up(prepared)  # force every lazy import and allocation while files can still be opened
 
     in_transit = 3 * sum(map(len, blobs)) + 3 * unit.limits.output_bytes
     lockdown.limit_memory(unit.limits.memory_bytes, OVERHEAD_BYTES + in_transit)
     active = lockdown.apply()
+    _exit_when_abandoned(requests)  # after the lockdown, so this thread is confined too
 
+    # From here on, assume the module is hostile.
+    fresh = b""
+    if header["keep_compiled"] and not (compiled and _loadable(prepared, compiled)):
+        fresh = compiled = engine.precompile(prepared, wasm) or b""
     try:
-        execution = execute(unit, blobs[0], dict(zip(header["files"], blobs[1:], strict=True)), engine=engine)
+        files = dict(zip(header["files"], contents, strict=True))
+        execution = engine.execute(unit, wasm, files, engine=prepared, compiled=compiled or None)
     except HostError as exc:
         write_frame(replies, {"error": exc.code, "message": exc.message, "lockdown": active}, [])
         return
     names = list(execution.outputs)
-    reply = {"outcome": execution.outcome.to_wire(), "outputs": names, "lockdown": active}
-    write_frame(replies, reply, [execution.outputs[name] for name in names])
+    hints = execution.diagnostics
+    reply = {
+        "outcome": execution.outcome.to_wire(),
+        "outputs": names,
+        "lockdown": active,
+        "peak_memory_bytes": hints.peak_memory_bytes,
+        "missing_files": list(hints.missing_files),
+        "unused_inputs": list(hints.unused_inputs[:20]),
+    }
+    write_frame(replies, reply, [fresh, *(execution.outputs[name] for name in names)])
 
 
 def main() -> None:
-    lockdown.die_with_parent()
     lockdown.lower_priority()
     # Keep the reply pipe to ourselves: anything that prints must not corrupt the protocol.
     replies = os.fdopen(os.dup(1), "wb")
@@ -51,7 +89,3 @@ def main() -> None:
     replies.flush()
     # Skip interpreter teardown. It has nothing left to do that the lockdown would allow.
     os._exit(0)
-
-
-if __name__ == "__main__":
-    main()

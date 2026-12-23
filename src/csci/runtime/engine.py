@@ -9,7 +9,7 @@ from __future__ import annotations
 import ctypes
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from importlib import metadata
 from typing import Final
@@ -40,11 +40,21 @@ _LIMITER_MESSAGES: Final = ("exceeds memory limits", "exceeds table limits", "re
 
 
 @dataclass(frozen=True)
+class Diagnostics:
+    """Hints for kernel authors. Not evidence: never signed, never compared."""
+
+    peak_memory_bytes: int = 0
+    missing_files: tuple[str, ...] = ()  # paths the kernel tried to open that do not exist
+    unused_inputs: tuple[str, ...] = ()  # inputs it never opened
+
+
+@dataclass(frozen=True)
 class Execution:
     """An outcome together with the bytes its output digests refer to."""
 
     outcome: Outcome
     outputs: dict[str, bytes]
+    diagnostics: Diagnostics = field(default=Diagnostics(), compare=False)
 
 
 class _Verdict(Exception):
@@ -131,11 +141,18 @@ def _check_interface(module: wasmtime.Module) -> None:
         raise _Verdict("bad_export")
 
 
-def _run(unit: Unit, files: Mapping[str, bytes], wasm: bytes, engine: wasmtime.Engine) -> Execution:
+def _null_page(memory: wasmtime.Memory, store: wasmtime.Store) -> bytes:
+    present = bytes(memory.read(store, 0, min(abi.NULL_PAGE_BYTES, memory.data_len(store))))
+    return present.ljust(abi.NULL_PAGE_BYTES, b"\0")
+
+
+def _run(
+    unit: Unit, files: Mapping[str, bytes], load: Callable[[wasmtime.Engine], wasmtime.Module], engine: wasmtime.Engine
+) -> Execution:
     limits = unit.limits
     budget = Budget(limits.output_bytes)
     fs = FileSystem(files, budget)
-    wasi = Wasi(["kernel", *unit.args], unit.env, fs, bytes.fromhex(unit.key.removeprefix("sha256:")))
+    wasi = Wasi(["kernel", *unit.args], unit.env, fs, unit.random_seed)
 
     store = wasmtime.Store(engine)
     store.set_fuel(limits.fuel)
@@ -150,8 +167,10 @@ def _run(unit: Unit, files: Mapping[str, bytes], wasm: bytes, engine: wasmtime.E
     reason: Reason = "exit"
     exit_code: int | None = None
     fuel = 0
+    memory: wasmtime.Memory | None = None
+    null_page = b""
     try:
-        module = _compile(engine, wasm)
+        module = load(engine)
         _check_interface(module)
         linker = wasmtime.Linker(engine)
         wasi.define(linker)
@@ -161,8 +180,11 @@ def _run(unit: Unit, files: Mapping[str, bytes], wasm: bytes, engine: wasmtime.E
             if any(message in str(exc) for message in _LIMITER_MESSAGES):
                 raise _Verdict("memory_limit") from exc
             raise HostError("engine", f"instantiation failed: {exc}") from exc
-        start = instance.exports(store)["_start"]
-        assert isinstance(start, wasmtime.Func)
+        exports = instance.exports(store)
+        start, exported_memory = exports["_start"], exports["memory"]
+        assert isinstance(start, wasmtime.Func) and isinstance(exported_memory, wasmtime.Memory)
+        memory = exported_memory
+        null_page = _null_page(memory, store)
         start(store)
         exit_code, fuel = 0, limits.fuel - store.get_fuel()
     except GuestExit as exc:
@@ -188,8 +210,11 @@ def _run(unit: Unit, files: Mapping[str, bytes], wasm: bytes, engine: wasmtime.E
     except wasmtime.WasmtimeError as exc:
         raise HostError("engine", str(exc)) from exc
 
+    if exit_code == 0 and memory is not None and _null_page(memory, store) != null_page:
+        reason, exit_code = "null_write", None
+
     outputs = {"stdout": bytes(wasi.stdout), "stderr": bytes(wasi.stderr)}
-    ok = reason == "exit" and exit_code == 0
+    ok = exit_code == 0
     if ok:
         produced = dict(fs.output_files())
         if len(produced) > abi.MAX_OUTPUT_FILES:
@@ -203,14 +228,37 @@ def _run(unit: Unit, files: Mapping[str, bytes], wasm: bytes, engine: wasmtime.E
         fuel=fuel,
         outputs={name: digest_bytes(data) for name, data in sorted(outputs.items())},
     )
-    return Execution(outcome, outputs)
+    diagnostics = Diagnostics(
+        peak_memory_bytes=memory.data_len(store) if memory is not None else 0,
+        missing_files=tuple(wasi.missing_files),
+        unused_inputs=tuple(path for path, ino in fs.inputs.items() if ino not in wasi.opened_inputs),
+    )
+    return Execution(outcome, outputs, diagnostics)
 
 
-def execute(unit: Unit, wasm: bytes, files: Mapping[str, bytes], *, engine: wasmtime.Engine | None = None) -> Execution:
+def precompile(engine: wasmtime.Engine, wasm: bytes) -> bytes | None:
+    """Native code for ``wasm``, loadable by :func:`execute` on this machine, or None if the module is unusable."""
+    try:
+        return bytes(_compile(engine, wasm).serialize())
+    except (_Verdict, HostError):
+        return None  # execute() will find out again and report it properly
+
+
+def execute(
+    unit: Unit,
+    wasm: bytes,
+    files: Mapping[str, bytes],
+    *,
+    engine: wasmtime.Engine | None = None,
+    compiled: bytes | None = None,
+) -> Execution:
     """Run ``unit`` here and now.
 
     ``files`` maps every guest path in ``unit.files`` to its content. Raises :class:`HostError` when this machine
     cannot produce a verdict; every other result, including a crashing kernel, is a deterministic outcome.
+
+    ``compiled`` is native code from :func:`precompile` for the same module. It is *trusted*: only pass it inside a
+    sandbox process, and only for the kernel it was made from.
     """
     if unit.runtime != abi.RUNTIME_ID:
         raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
@@ -222,7 +270,16 @@ def execute(unit: Unit, wasm: bytes, files: Mapping[str, bytes], *, engine: wasm
     for path, data in files.items():
         if digest_bytes(data) != unit.files[path]:
             raise HostError("mismatch", f"content of {path} does not match its digest")
-    return _on_big_stack(lambda: _run(unit, files, wasm, engine or make_engine()))
+
+    def load(target: wasmtime.Engine) -> wasmtime.Module:
+        if compiled is not None:
+            try:
+                return wasmtime.Module.deserialize(target, compiled)
+            except wasmtime.WasmtimeError:
+                pass  # made for another CPU or engine build
+        return _compile(target, wasm)
+
+    return _on_big_stack(lambda: _run(unit, files, load, engine or make_engine()))
 
 
 def _on_big_stack(run: Callable[[], Execution]) -> Execution:

@@ -34,6 +34,12 @@ MAX_NAME_BYTES: Final = 255
 MAX_IOVECS: Final = 1024
 MAX_POLL_SUBSCRIPTIONS: Final = 1024
 
+# --- memory safety for scientists ----------------------------------------------------------------------
+# In WebAssembly, address 0 is ordinary writable memory. A C program that ignores a failed malloc therefore does not
+# crash: it quietly computes garbage, and since the garbage is deterministic, every honest volunteer agrees on it.
+# Toolchains keep the first kilobyte unused, so a kernel that changed it has written through a null pointer.
+NULL_PAGE_BYTES: Final = 1024
+
 # --- engine --------------------------------------------------------------------------------------------
 MAX_TABLE_ELEMENTS: Final = 1_000_000
 MAX_TABLES: Final = 16

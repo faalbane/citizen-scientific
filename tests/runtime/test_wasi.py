@@ -23,22 +23,35 @@ def test_file_system_conformance(conformance: bytes) -> None:
     assert set(execution.outputs) == {"stdout", "stderr"}, "everything the kernel deleted must be gone from its outputs"
 
 
-def test_same_unit_same_outcome_different_seed_different_random(conformance: bytes) -> None:
+def test_unchecked_malloc_is_caught(tmp_path: Path) -> None:
+    pytest.importorskip("ziglang")
+    output = tmp_path / "kernel.wasm"
+    build([Path(__file__).with_name("unchecked_malloc.c")], output)
+    enough = run_wasm(output.read_bytes(), memory_bytes=256 * 2**20)
+    assert (enough.outcome.status, enough.outputs["stdout"]) == ("ok", b"4950\n")
+    too_little = run_wasm(output.read_bytes(), memory_bytes=64 * 2**20)
+    assert too_little.outputs["stdout"] != b"4950\n", "this really would have been a wrong answer"
+    assert (too_little.outcome.status, too_little.outcome.reason) == ("failed", "null_write")
+
+
+def test_random_numbers_depend_on_the_work_and_not_on_its_limits() -> None:
     source = wat("""
     (module
       (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
       (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
       (memory (export "memory") 1)
-      (data (i32.const 0) "\\40\\00\\00\\00\\40\\00\\00\\00")
+      (data (i32.const 1024) "\\40\\04\\00\\00\\40\\00\\00\\00")
       (func (export "_start")
-        (drop (call $random (i32.const 64) (i32.const 5)))
-        (drop (call $random (i32.const 69) (i32.const 59)))
-        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))
+        (drop (call $random (i32.const 1088) (i32.const 5)))
+        (drop (call $random (i32.const 1093) (i32.const 59)))
+        (drop (call $write (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 1032)))))
     """)
     first, again, other = run_wasm(source), run_wasm(source), run_wasm(source, args=["other"])
     assert first == again
     assert len(first.outputs["stdout"]) == 64
     assert first.outputs["stdout"] != other.outputs["stdout"]
+    more_generous = run_wasm(source, fuel=10**14, memory_bytes=2**30, output_bytes=2**20)
+    assert more_generous.outcome == first.outcome, "raising a limit must not change anybody's science"
 
 
 CALL_TEMPLATE = """

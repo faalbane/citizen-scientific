@@ -94,6 +94,7 @@ _EVENT_CLOCK, _EVENT_FD_READ, _EVENT_FD_WRITE = 0, 1, 2
 _SUBCLOCK_ABSTIME: Final = 1
 
 _OFFSET_MAX: Final = (1 << 63) - 1
+_MAX_MISSING_FILES: Final = 20
 
 
 class GuestExit(Exception):
@@ -136,6 +137,9 @@ class Wasi:
     """Host state for one guest."""
 
     def __init__(self, args: Sequence[str], env: Mapping[str, str], fs: FileSystem, seed: bytes) -> None:
+        # For the author's eyes only, never part of an outcome: the usual reasons a kernel misbehaves.
+        self.missing_files: dict[str, None] = {}
+        self.opened_inputs: set[int] = set()
         self._args = [arg.encode("utf-8") + b"\0" for arg in args]
         self._env = [f"{key}={env[key]}".encode() + b"\0" for key in sorted(env)]
         self._fs = fs
@@ -572,9 +576,14 @@ class Wasi:
             raise WasiError(errno.MFILE)
         self._read(result, 4)  # fail before creating or truncating anything
         name = self._path(path, path_length)
-        entry, _ = self._fs.open_file(
-            base, name, create=bool(oflags & _OFLAGS_CREAT), exclusive=bool(oflags & _OFLAGS_EXCL)
-        )
+        try:
+            entry, _ = self._fs.open_file(
+                base, name, create=bool(oflags & _OFLAGS_CREAT), exclusive=bool(oflags & _OFLAGS_EXCL)
+            )
+        except WasiError as error:
+            if error.code == errno.NOENT and len(self.missing_files) < _MAX_MISSING_FILES:
+                self.missing_files[name.decode("utf-8")] = None
+            raise
         if isinstance(entry, Directory):
             if rights & _RIGHT_FD_WRITE or oflags & (_OFLAGS_CREAT | _OFLAGS_TRUNC):
                 raise WasiError(errno.ISDIR)
@@ -589,6 +598,7 @@ class Wasi:
             if oflags & _OFLAGS_TRUNC:
                 entry.resize(0)
             entry.opened()
+            self.opened_inputs.add(entry.ino)
             handle = _Handle(entry, rights & _ALL_RIGHTS, fdflags)
         new_fd = next(number for number in range(len(self._fds) + 1) if number not in self._fds)
         self._fds[new_fd] = handle

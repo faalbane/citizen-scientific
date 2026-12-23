@@ -7,26 +7,34 @@ only answer on another pipe. Anything it says is treated as untrusted.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
+import platform
+import secrets
 import subprocess
 import sys
 import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Final
+from pathlib import Path
+from typing import Any, Final
 
 from pydantic import ValidationError
 
 from csci.canonical import digest_bytes
 from csci.model import Outcome, Unit
 from csci.runtime import abi
-from csci.runtime.engine import Execution
+from csci.runtime.engine import Diagnostics, Execution
 from csci.runtime.errors import HostError, HostErrorCode
 from csci.runtime.frames import FrameError, read_frame, write_frame
 
 _CHILD_ERRORS: Final[frozenset[HostErrorCode]] = frozenset({"engine", "mismatch", "stack_overflow", "unsupported"})
 _STDERR_TAIL: Final = 2000
+
+# Isolated mode ignores the caller's environment, current directory and per-user packages, so hand over the import path
+# explicitly. That keeps `pip install --user` working without trusting PYTHONPATH.
+_BOOTSTRAP: Final = "import sys; sys.path[:0] = sys.argv[1:]; from csci.runtime.child import main; main()"
 
 
 @dataclass(frozen=True)
@@ -36,10 +44,61 @@ class SandboxResult:
     lockdown: tuple[str, ...] = field(default=())
 
 
+class CompileCache:
+    """Native code of large kernels, so an interpreter such as CPython is compiled once and not for every task.
+
+    Entries are produced and consumed only by sandbox processes; the harness never loads them. An entry is filed under
+    the kernel that was being run, so a hostile kernel can corrupt nobody's results but its own.
+    """
+
+    MIN_KERNEL_BYTES: Final = 2**20  # smaller kernels compile faster than they could be read back
+    MAX_ENTRY_BYTES: Final = 512 * 2**20
+
+    def __init__(self, root: Path, max_bytes: int = 2**30) -> None:
+        self._root = root
+        self._max_bytes = max_bytes
+        root.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, kernel: str) -> Path:
+        key = f"{kernel}\n{abi.RUNTIME_ID}\n{abi.ENGINE_VERSION}\n{sys.platform}\n{platform.machine()}"
+        return self._root / f"{hashlib.sha256(key.encode()).hexdigest()}.cwasm"
+
+    def get(self, kernel: str) -> bytes:
+        path = self._path(kernel)
+        try:
+            data = path.read_bytes()
+            os.utime(path)
+        except OSError:
+            return b""
+        return data
+
+    def put(self, kernel: str, compiled: bytes) -> None:
+        partial = self._root / f"{secrets.token_hex(8)}.partial"
+        try:
+            partial.write_bytes(compiled)
+            partial.replace(self._path(kernel))
+            entries = sorted(self._root.glob("*.cwasm"), key=lambda path: path.stat().st_mtime, reverse=True)
+            total = 0
+            for path in entries:
+                total += path.stat().st_size
+                if total > self._max_bytes:
+                    path.unlink(missing_ok=True)
+        except OSError:
+            pass  # a cache that cannot be written only costs time
+        finally:
+            with contextlib.suppress(OSError):
+                partial.unlink(missing_ok=True)
+
+
 def _environment() -> dict[str, str]:
     """A minimal environment: no tokens, no proxies, no user configuration."""
     keep = ("PATH", "SYSTEMROOT", "TEMP", "TMP", "LD_LIBRARY_PATH")  # what Python itself needs to start
     return {name: os.environ[name] for name in keep if name in os.environ}
+
+
+def _command() -> list[str]:
+    importable = [entry for entry in sys.path if entry and Path(entry).is_absolute()]
+    return [sys.executable, "-I", "-c", _BOOTSTRAP, *importable]
 
 
 class _Watchdog:
@@ -77,16 +136,19 @@ def run(
     *,
     wall_seconds: float,
     cancel: threading.Event | None = None,
+    cache: CompileCache | None = None,
 ) -> SandboxResult:
     """Execute ``unit`` in a fresh sandbox process, or raise :class:`HostError`."""
     if unit.runtime != abi.RUNTIME_ID:
         raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
     started = time.monotonic()
+    keep_compiled = cache is not None and len(wasm) >= CompileCache.MIN_KERNEL_BYTES
+    compiled = cache.get(unit.kernel) if cache is not None and keep_compiled else b""
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
     process = subprocess.Popen(
-        [sys.executable, "-I", "-m", "csci.runtime.child"],
+        _command(),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -100,12 +162,11 @@ def run(
     diagnostics = bytearray()
 
     def feed() -> None:
-        try:
-            paths = sorted(files)
-            write_frame(stdin, {"unit": unit.to_wire(), "files": paths}, [wasm, *(files[path] for path in paths)])
-            stdin.close()
-        except OSError:
-            pass  # the child died; reading its reply reports that properly
+        paths = sorted(files)
+        header = {"unit": unit.to_wire(), "files": paths, "keep_compiled": keep_compiled}
+        with contextlib.suppress(OSError):  # the child died; reading its reply reports that properly
+            write_frame(stdin, header, [wasm, compiled, *(files[path] for path in paths)])
+            stdin.flush()  # and keep it open: the child takes a closed stdin as the harness being gone
 
     def drain() -> None:
         while chunk := stderr.read(4096):
@@ -115,9 +176,10 @@ def run(
     helpers = [threading.Thread(target=target, daemon=True) for target in (feed, drain)]
     for helper in helpers:
         helper.start()
+    ceiling = unit.limits.output_bytes + (CompileCache.MAX_ENTRY_BYTES if keep_compiled else 0)
     try:
-        header, blobs = read_frame(stdout, max_blob_bytes=unit.limits.output_bytes)
-        execution, lockdown = _parse_reply(unit, header, blobs)
+        header, blobs = read_frame(stdout, max_blob_bytes=ceiling)
+        fresh, execution, lockdown = _parse_reply(unit, header, blobs)
     except FrameError as exc:
         process.kill()
         process.wait()
@@ -137,13 +199,20 @@ def run(
         for stream in (stdin, stdout, stderr):
             with contextlib.suppress(OSError):
                 stream.close()
+    if fresh and cache is not None:
+        cache.put(unit.kernel, fresh)
     return SandboxResult(execution, time.monotonic() - started, lockdown)
 
 
-def _parse_reply(unit: Unit, header: dict[str, object], blobs: list[bytes]) -> tuple[Execution, tuple[str, ...]]:
-    active = header.get("lockdown")
-    if not isinstance(active, list) or not all(isinstance(name, str) for name in active):
-        raise HostError("protocol", "malformed lockdown report")
+def _strings(header: dict[str, Any], name: str) -> tuple[str, ...]:
+    value = header.get(name)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise HostError("protocol", f"malformed {name} from sandbox")
+    return tuple(value)
+
+
+def _parse_reply(unit: Unit, header: dict[str, Any], blobs: list[bytes]) -> tuple[bytes, Execution, tuple[str, ...]]:
+    active = _strings(header, "lockdown")
     if "error" in header:
         code, message = header["error"], str(header.get("message"))[:_STDERR_TAIL]
         for known in _CHILD_ERRORS:
@@ -154,12 +223,21 @@ def _parse_reply(unit: Unit, header: dict[str, object], blobs: list[bytes]) -> t
         outcome = Outcome.from_wire(header.get("outcome"))
     except ValidationError as exc:
         raise HostError("protocol", "malformed outcome from sandbox") from exc
-    names = header.get("outputs")
-    if not isinstance(names, list) or len(names) != len(blobs) or set(names) != outcome.outputs.keys():
+    names = _strings(header, "outputs")
+    if len(blobs) != len(names) + 1 or len(set(names)) != len(names) or set(names) != outcome.outputs.keys():
         raise HostError("protocol", "outputs do not match the outcome")
-    outputs = dict(zip(names, blobs, strict=True))
+    fresh, *contents = blobs
+    outputs = dict(zip(names, contents, strict=True))
+    if sum(map(len, contents)) > unit.limits.output_bytes:
+        raise HostError("protocol", "outputs exceed the unit's limit")
     if any(digest_bytes(data) != outcome.outputs[name] for name, data in outputs.items()):
         raise HostError("protocol", "output bytes do not match their digests")
     if outcome.fuel > unit.limits.fuel:
         raise HostError("protocol", "outcome claims more fuel than the unit allows")
-    return Execution(outcome, outputs), tuple(active)
+    peak = header.get("peak_memory_bytes")
+    hints = Diagnostics(
+        peak_memory_bytes=peak if isinstance(peak, int) else 0,
+        missing_files=_strings(header, "missing_files"),
+        unused_inputs=_strings(header, "unused_inputs"),
+    )
+    return fresh, Execution(outcome, outputs, hints), active

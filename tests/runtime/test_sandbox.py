@@ -13,7 +13,7 @@ import pytest
 from csci.runtime import sandbox, selftest
 from csci.runtime.errors import HostError
 from csci.runtime.frames import FrameError, read_frame, write_frame
-from tests.conftest import SPIN, make_unit, run_wasm, wat
+from tests.conftest import HELLO, SPIN, make_unit, run_wasm, wat
 
 
 def test_sandbox_agrees_with_direct_execution() -> None:
@@ -55,13 +55,13 @@ def test_large_inputs_and_outputs_do_not_deadlock() -> None:
       (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
       (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
       (memory (export "memory") 200)
-      (data (i32.const 0) "\\00\\00\\01\\00\\00\\00\\80\\00")
-      (data (i32.const 64) "in/data")
+      (data (i32.const 1024) "\\00\\00\\01\\00\\00\\00\\80\\00")
+      (data (i32.const 1088) "in/data")
       (func (export "_start")
-        (drop (call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 7) (i32.const 0)
-          (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 32)))
-        (drop (call $read (i32.load (i32.const 32)) (i32.const 0) (i32.const 1) (i32.const 36)))
-        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 40)))))
+        (drop (call $open (i32.const 3) (i32.const 0) (i32.const 1088) (i32.const 7) (i32.const 0)
+          (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 1056)))
+        (drop (call $read (i32.load (i32.const 1056)) (i32.const 1024) (i32.const 1) (i32.const 1060)))
+        (drop (call $write (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 1064)))))
     """)
     files = {"in/data": data}
     result = sandbox.run(make_unit(echo, files=files), echo, files, wall_seconds=60)
@@ -127,7 +127,7 @@ def test_no_orphans_when_the_harness_dies() -> None:
 import glob, os, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 from csci.runtime import sandbox
-from tests.conftest import SPIN, make_unit
+from tests.conftest import HELLO, SPIN, make_unit
 unit = make_unit(SPIN, fuel=10**15)
 threading.Thread(target=lambda: sandbox.run(unit, SPIN, {}, wall_seconds=60), daemon=True).start()
 time.sleep(1.5)
@@ -144,6 +144,52 @@ os.kill(os.getpid(), 9)
     while any(Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes() for pid in children):
         assert time.monotonic() < deadline, "the sandbox process outlived its harness"
         time.sleep(0.05)
+
+
+def test_large_kernels_are_compiled_once(tmp_path: Path) -> None:
+    padding = b"\0" + _leb(2**20 + 7) + b"\x06filler" + bytes(2**20)  # a custom section, ignored by the engine
+    kernel = HELLO + padding
+    cache = sandbox.CompileCache(tmp_path)
+    unit = make_unit(kernel)
+    first = sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache)
+    (entry,) = tmp_path.glob("*.cwasm")
+    written = entry.read_bytes()
+    second = sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache)
+    assert first.execution == second.execution == run_wasm(kernel)
+    assert entry.read_bytes() == written
+    entry.write_bytes(b"corrupt")
+    assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache).execution == first.execution
+    assert entry.stat().st_size == len(written), "an unusable entry is replaced"
+
+
+def _leb(value: int) -> bytes:
+    out = bytearray()
+    while value > 0x7F:
+        out.append(value & 0x7F | 0x80)
+        value >>= 7
+    return bytes([*out, value])
+
+
+def test_hints_for_authors() -> None:
+    result = sandbox.run(make_unit(HELLO, files={"in/unused": b""}), HELLO, {"in/unused": b""}, wall_seconds=60)
+    hints = result.execution.diagnostics
+    assert (hints.peak_memory_bytes, hints.missing_files, hints.unused_inputs) == (65536, (), ("in/unused",))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="OS lockdown is Linux only in v0.1")
+def test_lockdown_refuses_a_process_with_other_threads() -> None:
+    """A thread started earlier would keep its privileges while sharing memory with the hostile one."""
+    script = """
+import threading, time
+from csci.runtime import lockdown
+threading.Thread(target=time.sleep, args=(5,), daemon=True).start()
+try:
+    lockdown.apply()
+except RuntimeError as error:
+    print(error)
+"""
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=60)
+    assert "already has 2 threads" in completed.stdout, completed.stderr
 
 
 class TestFrames:

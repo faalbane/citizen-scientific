@@ -55,15 +55,15 @@ def shared_engine() -> wasmtime.Engine:
     return engine.make_engine()
 
 
-# Prints "ok" and exits 0.
+# Prints "ok" and exits 0. Stays clear of the first kilobyte, the null page.
 HELLO = wat("""
 (module
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
-  (data (i32.const 0) "\\10\\00\\00\\00\\02\\00\\00\\00")
-  (data (i32.const 16) "ok")
+  (data (i32.const 1024) "\\10\\04\\00\\00\\02\\00\\00\\00")
+  (data (i32.const 1040) "ok")
   (func (export "_start")
-    (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))
+    (drop (call $write (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 1032)))))
 """)
 
 # Loops until fuel or patience runs out.

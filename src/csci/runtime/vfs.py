@@ -112,6 +112,7 @@ class FileSystem:
         self.budget = budget
         self._next_ino = ROOT_INODE
         self._created = 0
+        self.inputs: dict[str, int] = {}
         self.root = Directory(self._ino(), None, writable=False)
         for name in (b"out", b"tmp"):
             self.root.entries[name] = Directory(self._ino(), self.root, writable=True)
@@ -128,7 +129,8 @@ class FileSystem:
                 directory = child
             if name in directory.entries:
                 raise ValueError(f"input path {path!r} collides with another entry")
-            directory.entries[name] = File(self._ino(), files[path], budget=None)
+            file = directory.entries[name] = File(self._ino(), files[path], budget=None)
+            self.inputs[path] = file.ino
 
     def _ino(self) -> int:
         ino = self._next_ino

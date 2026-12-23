@@ -147,6 +147,23 @@ class Unit(Model):
         """The unit's content address: equal keys mean interchangeable results."""
         return digest_object("unit", self.to_wire())
 
+    @property
+    def core_key(self) -> str:
+        """Identity of the work, ignoring the two limits a successful kernel cannot notice: fuel and output size.
+
+        Raising a limit for the three tasks that ran out must not throw away the 997 that finished.
+        """
+        wire = self.to_wire()
+        wire["limits"] = {"memory_bytes": self.limits.memory_bytes}  # visible to the guest through memory.grow
+        return digest_object("core", wire)
+
+    @property
+    def random_seed(self) -> bytes:
+        """What the guest's random numbers derive from. Independent of every limit, so tuning one changes no results."""
+        wire = self.to_wire()
+        seed = digest_object("seed", {name: wire[name] for name in ("kernel", "args", "env", "files")})
+        return bytes.fromhex(seed.removeprefix("sha256:"))
+
 
 Reason = Literal[
     "exit",
@@ -156,6 +173,7 @@ Reason = Literal[
     "invalid_module",
     "bad_import",
     "bad_export",
+    "null_write",
     "trap:memory_out_of_bounds",
     "trap:table_out_of_bounds",
     "trap:indirect_call_to_null",
