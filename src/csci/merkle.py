@@ -9,7 +9,7 @@ history is caught by its own workers.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Final, Protocol
 
 HASH_SIZE: Final = 32
@@ -169,6 +169,3 @@ class MemoryTree:
 
     def root(self, size: int | None = None) -> bytes:
         return root_hash(self.size if size is None else size, self.read)
-
-
-ReadHash = Callable[[int, int], bytes]

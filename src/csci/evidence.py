@@ -2,7 +2,7 @@
 
 The hub keeps one append-only log. Its entries are:
 
-* ``run``: somebody submitted this computation, *before* any result existed;
+* ``run``: somebody submitted this computation. Results that come earlier in the log were known before it;
 * ``accept``: this outcome was accepted for this unit, with the signed votes behind it;
 * ``audit``: the hub later re-executed an accepted unit and got the same outcome;
 * ``retract``: an accepted outcome turned out to be wrong.

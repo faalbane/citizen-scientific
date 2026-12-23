@@ -115,14 +115,15 @@ class TransparencyLog:
         with self._publishing:
             with self._db.read() as tx:
                 note = self.checkpoint(tx)
+            data = note.encode("utf-8")
             try:
-                if self._file.read_text(encoding="utf-8") == note:
+                if self._file.read_bytes() == data:
                     return note
             except FileNotFoundError:
                 pass
             partial = self._file.with_suffix(".partial")
-            with partial.open("w", encoding="utf-8") as handle:
-                handle.write(note)
+            with partial.open("wb") as handle:
+                handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
             partial.replace(self._file)
@@ -130,20 +131,23 @@ class TransparencyLog:
 
     def _check_not_rolled_back(self) -> None:
         try:
-            note = self._file.read_text(encoding="utf-8")
+            seen = Checkpoint.verify(self._file.read_bytes(), self._hub.id)
         except FileNotFoundError:
             return
-        try:
-            seen = Checkpoint.verify(note, self._hub.id)
         except CheckpointError as exc:
-            raise LogRolledBack(f"{self._file} was not written by this hub: {exc}") from exc
+            raise LogRolledBack(
+                f"{self._file} is damaged or belongs to another hub ({exc}). It tells this hub how much of its log others "
+                "have seen, so that it never continues from an old backup. Restore it. Delete it only if you are certain "
+                "that the database is the newest there is."
+            ) from exc
         with self._db.read() as tx:
             size = self.size(tx)
-            consistent = seen.size <= size and merkle.root_hash(seen.size, self._reader(tx)) == seen.root
-        if not consistent:
-            raise LogRolledBack(
-                f"this database holds {size} log entries, but volunteers have seen a signed log of {seen.size}. "
-                "It looks like an old backup. Restore a newer one: continuing would look exactly like tampering, and "
-                "every volunteer's harness would refuse this hub. If the newer data is gone for good, create a new hub "
-                "with `csci hub init` and submit your graphs again."
-            )
+            if seen.size <= size and merkle.root_hash(seen.size, self._reader(tx)) == seen.root:
+                return
+        found = f"holds {size}" if size < seen.size else "does not begin with those"
+        raise LogRolledBack(
+            f"volunteers have seen a signed log of {seen.size} entries, but this database {found}. "
+            "It looks like an old backup. Restore a newer one: continuing would look exactly like tampering, and "
+            "every volunteer's harness would refuse this hub. If the newer data is gone for good, create a new hub "
+            "with `csci hub init` and submit your graphs again."
+        )

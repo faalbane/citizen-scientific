@@ -1,95 +1,107 @@
 """Every volunteer is a witness.
 
 The harness remembers the last signed checkpoint of each hub's log and accepts a newer one only with proof that it merely
-extends the old. A hub that rewrites its history is therefore caught by the people who work for it, and the two
-contradicting signed checkpoints are portable evidence against it.
+extends the old. A hub that rewrites its history is therefore caught by the people who work for it. The two signed checkpoints
+are portable evidence against it: whoever has them can ask the hub to prove that one log continues the other.
 """
 
 from __future__ import annotations
 
 import secrets
+import threading
 from pathlib import Path
 
+from csci.canonical import digest_bytes
 from csci.checkpoint import Checkpoint, CheckpointError
 from csci.client import HubClient, HubRefused, HubUnreachable
-from csci.evidence import EMPTY_VIEW, LogView
-from csci.identity import short_id
-from csci.merkle import verify_consistency
+from csci.evidence import LogView
+from csci.merkle import EMPTY_ROOT, verify_consistency
 
 
 class LogTampered(Exception):
-    """The hub signed two histories that cannot both be true."""
+    """The hub signed two histories and cannot show that they are one."""
+
+
+def current_checkpoint(client: HubClient) -> tuple[bytes, Checkpoint]:
+    """The hub's latest statement about its log: the signed note, and what it says."""
+    note = client.get("/v1/log/checkpoint")
+    try:
+        checkpoint = Checkpoint.verify(note, client.hub)
+    except CheckpointError as exc:
+        raise HubUnreachable(f"the hub's checkpoint is not valid: {exc}") from exc
+    if checkpoint.origin != client.hub:
+        raise HubUnreachable("the hub's checkpoint belongs to another log")
+    return note, checkpoint
+
+
+def continues(client: HubClient, older: Checkpoint, newer: Checkpoint) -> bool:
+    """Whether the hub can prove that its log grew from ``older`` to ``newer`` and that nothing in it was changed."""
+    if older.size == newer.size:
+        # The list of retractions follows from the entries, so the same log always has the same one.
+        return (older.root, older.retracted) == (newer.root, newer.retracted)
+    if older.size == 0:
+        return True
+    try:
+        proof = client.proof(f"/v1/log/consistency/{older.size}/{newer.size}")
+    except HubRefused as exc:
+        if exc.status != 400:
+            # Overloaded, or its disk is full. That is no reason to accuse anybody.
+            raise HubUnreachable(f"the hub cannot prove anything about its log right now: {exc}") from exc
+        return False  # an honest hub can always prove this
+    except (KeyError, TypeError, ValueError):
+        return False  # signed by the hub, and not a proof
+    return verify_consistency(older.size, newer.size, older.root, newer.root, proof)
 
 
 class Witness:
     def __init__(self, client: HubClient, directory: Path) -> None:
         self._client = client
-        self._directory = directory
-        self._directory.mkdir(parents=True, exist_ok=True)
-        self._hub = client.hub
-        self._file = directory / f"{short_id(self._hub)}.checkpoint"
-        self._seen = self._remembered()
+        directory.mkdir(parents=True, exist_ok=True)
+        # Named after the whole key. Somebody could find a key that begins like another hub's, and take over its file.
+        self._file = directory / f"{client.hub.removeprefix('ed25519:')}.checkpoint"
+        self._updating = threading.Lock()
+        self._note, self._seen = self._remembered()
 
-    def _remembered(self) -> Checkpoint | None:
+    def _remembered(self) -> tuple[bytes, Checkpoint]:
         try:
-            return Checkpoint.verify(self._file.read_text(encoding="utf-8"), self._hub)
-        except FileNotFoundError:
-            return None
-        except CheckpointError:
-            self._file.unlink(missing_ok=True)  # damaged on disk; start over from what the hub says now
-            return None
+            note = self._file.read_bytes()
+            return note, Checkpoint.verify(note, self._client.hub)
+        except (FileNotFoundError, CheckpointError):
+            # The first time here, or damaged on disk. Start from what is true of every log: once it was empty.
+            return b"", Checkpoint(self._client.hub, 0, EMPTY_ROOT)
 
     @property
     def view(self) -> LogView:
         """The log as last verified. Volunteers sign this into every result."""
-        if self._seen is None:
-            return EMPTY_VIEW
         return LogView(size=self._seen.size, root="sha256:" + self._seen.root.hex())
 
     def update(self) -> LogView:
         """Fetch the current checkpoint and check that it extends the one we know."""
-        note = self._client.get("/v1/log/checkpoint").decode("utf-8", "replace")
-        try:
-            current = Checkpoint.verify(note, self._hub)
-        except CheckpointError as exc:
-            raise HubUnreachable(f"the hub's checkpoint is not valid: {exc}") from exc
-        if current.origin != self._hub:
-            raise HubUnreachable("the hub's checkpoint belongs to another log")
-        seen = self._seen
-        if seen is None:
-            self._remember(note, current)
+        with self._updating:
+            note, current = current_checkpoint(self._client)
+            # An older checkpoint can simply be a delayed answer. It still has to fit into the history we know.
+            older, newer = (self._seen, current) if self._seen.size <= current.size else (current, self._seen)
+            if not continues(self._client, older, newer):
+                self._accuse(note, current)
+            if current.size > self._seen.size:
+                self._remember(note, current)
             return self.view
-        # An older checkpoint can simply be a delayed answer. It still has to fit into the history we know.
-        older, newer = (seen, current) if seen.size <= current.size else (current, seen)
-        if not self._consistent(older, newer):
-            self._accuse(note, current)
-        if current.size > seen.size:
-            self._remember(note, current)
-        return self.view
 
-    def _consistent(self, older: Checkpoint, newer: Checkpoint) -> bool:
-        if older.size == newer.size:
-            return older.root == newer.root
-        if older.size == 0:
-            return True
-        try:
-            proof = self._client.proof(f"/v1/log/consistency/{older.size}/{newer.size}")
-        except HubRefused:
-            return False  # an honest hub can always prove this
-        return verify_consistency(older.size, newer.size, older.root, newer.root, proof)
-
-    def _remember(self, note: str, checkpoint: Checkpoint) -> None:
+    def _remember(self, note: bytes, checkpoint: Checkpoint) -> None:
         partial = self._file.with_name(f"{self._file.name}.{secrets.token_hex(4)}")
-        partial.write_text(note, encoding="utf-8")
+        partial.write_bytes(note)
         partial.replace(self._file)
-        self._seen = checkpoint
+        self._note, self._seen = note, checkpoint
 
-    def _accuse(self, note: str, current: Checkpoint) -> None:
-        assert self._seen is not None
-        evidence = self._directory / f"{short_id(self._hub)}.conflict-{current.size}-{current.root.hex()[:8]}"
-        evidence.write_text(note, encoding="utf-8")
+    def _accuse(self, note: bytes, current: Checkpoint) -> None:
+        """Keep both statements where nothing overwrites them, and stop."""
+        evidence = [
+            self._file.with_name(f"{self._file.stem}.conflict-{digest_bytes(n)[7:23]}") for n in (self._note, note)
+        ]
+        for file, content in zip(evidence, (self._note, note), strict=True):
+            file.write_bytes(content)
         raise LogTampered(
-            f"This hub has rewritten its history. It signed a log of {self._seen.size} entries that its current log of "
-            f"{current.size} entries does not contain. Contributing has stopped. The two signed checkpoints that prove it "
-            f"are in {self._file} and {evidence}; please send them to the project."
+            f"This hub has lost or rewritten part of its history. It signed a log of {self._seen.size} entries and now signs "
+            f"one of {current.size}, and it cannot prove that one continues the other. Contributing has stopped. The two "
+            f"signed checkpoints are in {evidence[0]} and {evidence[1]}; please send them to the project."
         )
