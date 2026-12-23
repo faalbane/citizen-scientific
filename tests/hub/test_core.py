@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -424,7 +427,7 @@ def test_certificates_must_not_smuggle_unchecked_outputs(world: World) -> None:
     (grant,) = world.lease(mallory)
     outcome, outputs = fold(-9)(grant.unit)
     for data in outputs:
-        world.hub.uploaded(grant.lease, world.hub.blobs.put(data), len(data))
+        world.hub.uploaded(mallory.id, grant.lease, world.hub.blobs.put(data), len(data))
     with pytest.raises(HubError, match="exactly the certified outputs"):
         world.hub.vote(mallory.id, grant.lease, world.ballot(mallory, grant, outcome))
 
@@ -581,6 +584,44 @@ def test_a_flood_of_newcomers_leaves_room_for_everybody_else(world: World) -> No
     assert "new volunteers start with a few tasks" in next(iter(reply.waiting))
 
 
+def test_one_network_cannot_take_all_places_for_newcomers(world: World) -> None:
+    """Otherwise a single prankster could keep a young project from ever getting new volunteers."""
+    world.submit(simple_graph(300))
+    for index in range(8):
+        world.join(f"veteran{index}", streak=100)
+    ring = [world.join(f"ring{n}", network="one place") for n in range(8)]
+    assert sum(len(world.lease(who, 2)) for who in ring) == 2, "a quarter of the eight places"
+    assert len(world.lease(world.join("somebody else"), 2)) == 2
+
+
+def test_taking_and_returning_tasks_leaves_nothing_behind(world: World) -> None:
+    world.submit(simple_graph())
+    alice = world.join("alice")
+    for _ in range(5):
+        (grant,) = world.lease(alice)
+        world.give_up(alice, grant, "shutdown")
+    assert world.one("SELECT count(*) FROM leases") == 0
+    for _ in range(5):  # and then falls asleep every time
+        (grant,) = world.lease(alice)
+        world.pass_time(61)
+    assert world.rows("SELECT state FROM leases ORDER BY issued_at") == [("revoked",), ("expired",)]
+    with pytest.raises(NotFound):
+        world.hub.heartbeat(alice.id, "0" * 32)
+
+
+def test_a_result_for_the_lease_before_the_last_one_still_counts(world: World) -> None:
+    """A laptop sleeps, wakes up, asks for more work before its next heartbeat, and is handed the very same task again."""
+    world.submit(simple_graph())
+    alice = world.join("alice", approved=True)
+    (first,) = world.lease(alice)
+    world.pass_time(61)
+    (second,) = world.lease(alice)
+    world.answer(alice, first)
+    assert world.one("SELECT count(*) FROM votes") == 1
+    world.answer(alice, second)
+    assert world.one("SELECT count(*) FROM votes") == 1, "the same result twice is one result"
+
+
 def test_runs_share_volunteers_fairly(world: World) -> None:
     big, small = world.submit(simple_graph(200, name="big")), world.submit(simple_graph(10, name="small"))
     world.lease(world.join("alice", approved=True), 20)
@@ -696,7 +737,7 @@ def test_votes_are_checked_field_by_field(world: World) -> None:
             world.hub.vote(alice.id, first.lease, world.ballot(alice, first, result, **changes))
 
     attempt("output stdout was not uploaded")
-    world.hub.uploaded(first.lease, world.hub.blobs.put(outputs[0]), len(outputs[0]))
+    world.hub.uploaded(alice.id, first.lease, world.hub.blobs.put(outputs[0]), len(outputs[0]))
     attempt("different hub", hub=bob.id)
     attempt("different worker", worker=bob.id)
     attempt("different unit", unit=second.unit.key)
@@ -724,7 +765,7 @@ def test_one_file_under_many_names_counts_every_time(world: World) -> None:
     mallory = world.join("mallory")
     (grant,) = world.lease(mallory)
     data = b"x" * 900
-    world.hub.uploaded(grant.lease, world.hub.blobs.put(data), len(data))
+    world.hub.uploaded(mallory.id, grant.lease, world.hub.blobs.put(data), len(data))
     empty = digest_bytes(b"")
     outputs = {"stdout": empty, "stderr": empty, "out/a": digest_bytes(data), "out/b": digest_bytes(data)}
     bomb = Outcome(status="ok", reason="exit", exit_code=0, fuel=1, outputs=outputs)
@@ -750,6 +791,81 @@ def test_descriptions_have_to_fit_into_an_answer(world: World, monkeypatch: pyte
     assert len(world.lease(world.join("alice", approved=True), 2)) == 2
     monkeypatch.setattr("csci.hub.core.MAX_GRANT_CHARS", 1)
     assert len(world.lease(world.join("bob", approved=True), 2)) == 1
+
+
+def test_volunteers_are_served_while_a_large_graph_is_being_started(world: World) -> None:
+    world.submit(simple_graph(50, name="small", args=["small"]))
+    alice = world.join("alice", approved=True)
+    manifest_ready, waits = threading.Event(), []
+
+    def submit() -> None:
+        graph = simple_graph(4000, name="large", args=["large"])
+        manifest_ready.set()
+        world.submit(graph)
+
+    scientist = threading.Thread(target=submit)
+    scientist.start()
+    manifest_ready.wait(60)
+    while scientist.is_alive():
+        started = time.monotonic()
+        world.hub.heartbeat(alice.id, world.lease(alice, 1)[0].lease) if len(waits) < 50 else world.hub.tick()
+        waits.append(time.monotonic() - started)
+        time.sleep(0.005)
+    scientist.join()
+    assert world.one("SELECT count(*) FROM nodes WHERE state = 'scheduled'") == 4050
+    assert len(waits) > 10
+    assert sorted(waits)[len(waits) // 2] < 0.5, "most requests take no longer than a portion of the graph"
+
+
+def test_a_graph_that_was_only_half_started_when_the_hub_died(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("csci.hub.graphs.START_BATCH", 10)
+    portions = iter(range(3))
+    monkeypatch.setattr("csci.hub.graphs.time.sleep", lambda _: next(portions))  # and then: power cut
+    with pytest.raises(StopIteration):
+        world.submit(simple_graph(100))
+    monkeypatch.undo()
+    world.restart()
+    states = "SELECT count(*) FILTER (WHERE state = 'scheduled'), count(*) FILTER (WHERE state = 'waiting') FROM nodes"
+    assert world.rows(states) == [(40, 60)]
+    world.hub.resume()
+    assert world.rows(states) == [(100, 0)]
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
+    assert world.rows("SELECT state FROM runs") == [("succeeded",)]
+
+
+def test_a_long_chain_of_known_results_is_followed_in_portions(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    graph = Graph("chain")
+    kernel = graph.kernel("k", b"kernel")
+    last = graph.task("t0", kernel)
+    for index in range(1, 30):
+        last = graph.task(f"t{index}", kernel, files={"in/x": last.stdout})
+    first = world.submit(graph)
+    alice, bob = world.join("alice", approved=True), world.join("bob", approved=True)
+    while world.run_state(first) == "running":
+        world.work(alice)
+        world.work(bob)
+    monkeypatch.setattr("csci.hub.graphs.START_BATCH", 7)
+    assert world.run_state(world.submit(graph)) == "succeeded"
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="counts open files the Linux way")
+def test_a_hub_that_refuses_to_open_leaves_no_file_open(world: World) -> None:
+    def open_files() -> list[Path]:
+        found = []
+        for entry in list(Path("/proc/self/fd").iterdir()):
+            with contextlib.suppress(FileNotFoundError):  # the one for reading this very directory
+                found.append(entry.readlink())
+        return [path for path in found if path.is_relative_to(world.root)]
+
+    world.submit(simple_graph())
+    with world.hub.db.write() as tx:
+        tx.execute("UPDATE jobs SET unit = json_set(unit, '$.runtime', 'csci-wasm-0')")
+    assert open_files() != []
+    world.hub.close()
+    with pytest.raises(Conflict, match="was started under another runtime"):
+        world.open()
+    assert open_files() == []
 
 
 def test_ids_of_runs_can_be_part_of_a_signed_path(world: World) -> None:
@@ -864,11 +980,33 @@ def test_uploads_for_tasks_that_were_given_back_are_deleted(world: World, reason
     world.submit(simple_graph())
     alice = world.join("alice")
     (grant,) = world.lease(alice)
-    world.hub.uploaded(grant.lease, aged(world, b"half a result"), 13)
+    world.hub.uploaded(alice.id, grant.lease, aged(world, b"half a result"), 13)
     if reason is not None:
         world.give_up(alice, grant, reason)
     assert world.hub.collect_garbage() == deleted
     assert world.one("SELECT count(*) FROM uploads") == 1 - deleted
+
+
+def test_leases_are_forgotten_when_nobody_can_use_them_any_more(world: World) -> None:
+    done = world.submit(simple_graph(3))
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
+    going = world.submit(simple_graph(2, name="going", args=["going"]))
+    sleeper = world.join("sleeper", approved=True)
+    grants = world.lease(sleeper, 2)
+    assert (world.run_state(done), world.run_state(going)) == ("succeeded", "running")
+    assert world.one("SELECT count(*) FROM leases") == 8
+    world.hub.collect_garbage()
+    assert world.one("SELECT count(*) FROM leases") == 8, "a repeated request may still be on its way"
+    world.pass_time(3700)
+    world.hub.collect_garbage()
+    assert world.rows("SELECT state FROM leases") == [("expired",)] * 2
+    world.answer(sleeper, grants[0])
+    world.pass_time(24 * 3600)
+    world.hub.collect_garbage()
+    assert world.rows("SELECT state FROM leases") == [("voted",)], "its task is still waiting for somebody else"
+    with pytest.raises(NotFound, match="no such lease"):
+        world.answer(sleeper, grants[1])
 
 
 def test_who_uploaded_a_public_file_is_forgotten(world: World) -> None:

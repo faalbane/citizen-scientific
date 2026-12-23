@@ -387,8 +387,8 @@ class Api:
         allowance = self.hub.upload_allowance(identity, _lease_id(lease), digest)
         with self.hub.db.read() as tx:
             litter = tx.execute(
-                "SELECT coalesce(sum(u.size), 0) FROM leases l JOIN uploads u ON u.lease = l.id WHERE l.worker = ? "
-                "AND l.state IN ('expired', 'released', 'declined', 'error', 'revoked') "
+                "SELECT coalesce(sum(u.size), 0) FROM uploads u WHERE u.worker = ? AND NOT EXISTS "
+                "(SELECT 1 FROM leases l WHERE l.id = u.lease AND l.state IN ('active', 'voted')) "
                 "AND NOT EXISTS (SELECT 1 FROM public_blobs p WHERE p.digest = u.digest)",
                 (identity,),
             ).fetchone()[0]
@@ -397,7 +397,7 @@ class Api:
         return allowance
 
     def output_done(self, *, identity: str, digest: str, size: int, lease: str) -> None:
-        self.hub.uploaded(lease, digest, size)
+        self.hub.uploaded(identity, lease, digest, size)
 
     # --- scientists ------------------------------------------------------------------------------------
 

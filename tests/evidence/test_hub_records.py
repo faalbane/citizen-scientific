@@ -183,7 +183,7 @@ def test_no_vote_can_spoil_the_record(scene: Scene) -> None:
     grant = scene.lease(mallory)[0]
     outcome, outputs = scene.compute(grant.unit)
     for data in outputs:
-        scene.hub.uploaded(grant.lease, scene.hub.blobs.put(data), len(data))
+        scene.hub.uploaded(mallory.id, grant.lease, scene.hub.blobs.put(data), len(data))
     for changes in POISON.values():
         with pytest.raises(HubError):
             scene.hub.vote(mallory.id, grant.lease, scene.ballot(mallory, grant, outcome, **changes))
@@ -239,7 +239,7 @@ def test_a_hub_that_lost_its_memory_is_noticed_by_everybody(scene: Scene, tmp_pa
     grant = scene.lease(alice)[0]
     outcome, outputs = scene.compute(grant.unit)
     for data in outputs:
-        scene.hub.uploaded(grant.lease, scene.hub.blobs.put(data), len(data))
+        scene.hub.uploaded(alice.id, grant.lease, scene.hub.blobs.put(data), len(data))
     outcome = outcome.certified(["stdout"])
     with pytest.raises(HubError, match="a log this hub never had"):
         scene.hub.vote(alice.id, grant.lease, scene.ballot(alice, grant, outcome, log=witness.view))

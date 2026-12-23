@@ -113,12 +113,8 @@ def test_a_forged_bundle_fails_and_nothing_is_extracted(
 def test_extracting_the_results(cli: Cli, bundle: Path, tmp_path: Path) -> None:
     result = cli("verify", bundle, "--replay", "1", "--extract", tmp_path / "out")
     assert result.status == 2, "nobody has confirmed the hub's key"
-    assert sorted(
-        str(path.relative_to(tmp_path / "out")) for path in (tmp_path / "out").rglob("*") if path.is_file()
-    ) == [
-        "claim/stdout",
-        "total/stdout",
-    ]
+    files = [path.relative_to(tmp_path / "out") for path in (tmp_path / "out").rglob("*") if path.is_file()]
+    assert sorted(path.as_posix() for path in files) == ["claim/stdout", "total/stdout"]
     assert (tmp_path / "out" / "total" / "stdout").read_bytes() == b"ok"
     assert result.out.index("Wrote ") < result.out.index("NOT ESTABLISHED")
 

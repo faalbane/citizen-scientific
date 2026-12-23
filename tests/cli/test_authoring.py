@@ -57,7 +57,7 @@ def test_an_impossible_target_is_noticed_before_anything_is_computed(cli: Cli, g
     (tmp_path / "taken").write_text("")
     result = cli("run", graph, "-o", tmp_path / "taken")
     assert (result.status, result.out) == (2, "")
-    assert f"{tmp_path / 'taken'}: File exists" in result.err
+    assert f"{tmp_path / 'taken'}: " in result.err, "and then what the system says"
 
 
 def test_a_directory_is_not_a_graph(cli: Cli, graph: Path) -> None:

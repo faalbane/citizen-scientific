@@ -124,7 +124,7 @@ class World:
             outcome = outcome.certified(grant.policy.outputs)
         for data in outputs:
             assert len(data) <= self.hub.upload_allowance(who.id, grant.lease, digest_bytes(data))
-            self.hub.uploaded(grant.lease, self.hub.blobs.put(data), len(data))
+            self.hub.uploaded(who.id, grant.lease, self.hub.blobs.put(data), len(data))
         self.hub.vote(who.id, grant.lease, self.ballot(who, grant, outcome))
 
     def ballot(self, who: Identity, grant: LeaseGrant, result: Outcome, /, **changes: object) -> VoteRequest:

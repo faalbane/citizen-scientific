@@ -5,18 +5,13 @@ Every public method is one transaction. If the process dies, a change has happen
 
 from __future__ import annotations
 
-import random
 import secrets
 import shutil
 import sqlite3
-import time
-from collections.abc import Callable
-from pathlib import Path
 from typing import Final
 
 from csci import __version__
 from csci.canonical import digest_bytes
-from csci.hub.config import HubConfig
 from csci.hub.db import row_or_none
 from csci.hub.decisions import Claim, Decisions, Review
 from csci.hub.state import (
@@ -43,10 +38,11 @@ MAX_GRANT_CHARS: Final = 2**22  # no more tasks in one answer once their descrip
 RECENTLY_SEEN_SECONDS: Final = 600
 IDLE_POLLS_PER_SECOND: Final = 20  # what volunteers who find nothing to do may cost this hub together
 MAX_NEW_WORKERS_PER_NETWORK: Final = 100  # per day
-MAX_NEWCOMER_LEASES_PER_NETWORK: Final = 16
+MAX_NEWCOMER_LEASES_PER_NETWORK: Final = 16  # and never more than a quarter of the places there are
 MAX_PATIENCE_SECONDS: Final = 4 * 3600
 CLOCK_JUMP_SECONDS: Final = 30.0
 UNREFERENCED_BLOB_SECONDS: Final = 24 * 3600
+OLD_LEASE_SECONDS: Final = 3600
 _EMPTY_BLOB: Final = digest_bytes(b"")
 
 # A volunteer may not take a task it voted on, holds, turned down, or repeatedly failed to run.
@@ -62,21 +58,15 @@ _MAY_TAKE: Final = f"""
 class Hub(Decisions):
     """One hub."""
 
-    def __init__(
-        self,
-        root: Path,
-        config: HubConfig | None = None,
-        *,
-        clock: Callable[[], float] = time.time,
-        rng: random.Random | None = None,
-        durable: bool = True,
-    ) -> None:
-        super().__init__(root, config, clock=clock, rng=rng, durable=durable)
+    _ticked_at: float
+    _active_volunteers: int
+
+    def _prepare(self, tx: sqlite3.Connection) -> None:
+        super()._prepare(tx)
+        self._refuse_foreign_runtime(tx)
+        self._renew_leases(tx)
+        self._active_volunteers = self._count_active(tx)
         self._ticked_at = self.now()
-        with self.db.write() as tx:
-            self._refuse_foreign_runtime(tx)
-            self._renew_leases(tx)
-            self._active_volunteers = self._count_active(tx)
 
     @staticmethod
     def _refuse_foreign_runtime(tx: sqlite3.Connection) -> None:
@@ -196,7 +186,8 @@ class Hub(Decisions):
             bind,
         ).fetchone()[0]
         places = max(4 * self.config.referee_cores, established) if established else most * 1000
-        return min(limit, MAX_NEWCOMER_LEASES_PER_NETWORK - here, places - everywhere)
+        share = min(MAX_NEWCOMER_LEASES_PER_NETWORK, max(1, places // 4))
+        return min(limit, share - here, places - everywhere)
 
     def _grant_work(
         self, tx: sqlite3.Connection, worker: str, network: str, memory: int, room: int
@@ -262,10 +253,11 @@ class Hub(Decisions):
 
     def _grant(self, tx: sqlite3.Connection, job: int, pool: int, worker: str, network: str) -> LeaseGrant:
         now, lease = self.now(), secrets.token_hex(16)
-        # An expired lease can come back to life, but nobody may hold the same task twice: the second could never vote.
-        tx.execute(
-            "UPDATE leases SET state = 'revoked' WHERE job = ? AND worker = ? AND state = 'expired'", (job, worker)
-        )
+        # An expired lease can come back to life, but nobody may hold the same task twice: the second could never vote. The
+        # last one may still deliver a result; whatever was before that is forgotten.
+        earlier = "job = ? AND worker = ? AND state"
+        tx.execute(f"DELETE FROM leases WHERE {earlier} = 'revoked'", (job, worker))
+        tx.execute(f"UPDATE leases SET state = 'revoked' WHERE {earlier} = 'expired'", (job, worker))
         tx.execute(
             "INSERT INTO leases (id, job, worker, network, state, pool, issued_at, expires_at) "
             "VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
@@ -307,6 +299,12 @@ class Hub(Decisions):
         if job["state"] not in ("open", "review"):
             raise Gone(f"this task is already {job['state']}")
 
+    @staticmethod
+    def _may_deliver(lease: sqlite3.Row) -> None:
+        """A result is welcome as long as its task is undecided, also under a lease that was replaced by a newer one."""
+        if lease["state"] not in ("active", "expired", "revoked"):
+            raise Gone(f"this lease is {lease['state']}")
+
     def heartbeat(self, worker: str, lease: str) -> None:
         """Keep a lease alive, or raise :class:`Gone` if its result is no longer wanted.
 
@@ -336,13 +334,16 @@ class Hub(Decisions):
             if row["state"] not in ("active", "expired"):
                 return
             state = {
-                "shutdown": "released",
-                "cancelled": "released",
+                "shutdown": "forgotten",  # the same volunteer may take the task again, any number of times
+                "cancelled": "forgotten",
                 "declined": "declined",
                 "timeout": "declined",
             }.get(request.reason, "error")
-            detail = clean(f"{request.reason}: {request.detail}")
-            tx.execute("UPDATE leases SET state = ?, detail = ? WHERE id = ?", (state, detail, lease))
+            if state == "forgotten":
+                tx.execute("DELETE FROM leases WHERE id = ?", (lease,))
+            else:
+                detail = clean(f"{request.reason}: {request.detail}")
+                tx.execute("UPDATE leases SET state = ?, detail = ? WHERE id = ?", (state, detail, lease))
             if state == "error":
                 # A computer that fails instantly would otherwise always be first in line for the next task.
                 errors = tx.execute("SELECT errors FROM workers WHERE id = ?", (worker,)).fetchone()["errors"] + 1
@@ -367,8 +368,7 @@ class Hub(Decisions):
         with self.db.read() as tx:
             row, job = self._lease(tx, worker, lease)
             self._still_undecided(job)
-            if row["state"] not in ("active", "expired"):
-                raise Gone(f"this lease is {row['state']}")
+            self._may_deliver(row)
             used, files = tx.execute(
                 "SELECT coalesce(sum(size), 0), count(*) FROM uploads WHERE lease = ? AND digest != ?", (lease, digest)
             ).fetchone()
@@ -376,9 +376,12 @@ class Hub(Decisions):
                 raise HubError("too many files uploaded for one task")
             return int(max(unit_of(job).limits.output_bytes - used, 0))
 
-    def uploaded(self, lease: str, digest: str, size: int) -> None:
+    def uploaded(self, worker: str, lease: str, digest: str, size: int) -> None:
         with self.db.write() as tx:
-            tx.execute("INSERT OR REPLACE INTO uploads (lease, digest, size) VALUES (?, ?, ?)", (lease, digest, size))
+            tx.execute(
+                "INSERT OR REPLACE INTO uploads (lease, digest, size, worker) VALUES (?, ?, ?, ?)",
+                (lease, digest, size, worker),
+            )
 
     def vote(self, worker: str, lease: str, request: VoteRequest) -> None:
         """Record a volunteer's signed result."""
@@ -394,12 +397,11 @@ class Hub(Decisions):
                 return  # a retry after a lost response
             # Once a result is public, repeating it proves nothing and must earn nothing.
             self._still_undecided(job)
-            if row["state"] not in ("active", "expired", "revoked"):
-                raise Gone(f"this lease is {row['state']}")
+            self._may_deliver(row)
             self._check_vote(tx, worker, lease, job, request)
             tx.execute(
-                "INSERT INTO votes (job, worker, network, lease, outcome_key, outcome, vote, verdict, lapsed, received_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                "INSERT INTO votes (job, worker, network, lease, outcome_key, outcome, vote, verdict, lapsed, pool, "
+                "received_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
                 (
                     job["id"],
                     worker,
@@ -409,6 +411,7 @@ class Hub(Decisions):
                     outcome.to_canonical().decode("utf-8"),
                     request.vote.to_canonical().decode("utf-8"),
                     row["state"] != "active",
+                    row["pool"],
                     now,
                 ),
             )
@@ -516,7 +519,8 @@ class Hub(Decisions):
         """Jobs somebody already worked on, but that no volunteer who is still around may take."""
         rows = tx.execute(
             "SELECT j.id FROM jobs j WHERE j.state = 'open' AND j.wanted > 0 AND j.changed_at < :quiet "
-            "AND EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.state IN ('voted', 'error', 'declined')) "
+            "AND (EXISTS (SELECT 1 FROM votes v WHERE v.job = j.id) "
+            "  OR EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.state IN ('error', 'declined'))) "
             "AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.state = 'active') "
             "AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.status = 'active' AND w.seen_at > :recent "
             "  AND (w.approved OR :open) AND w.memory_bytes >= j.memory_bytes "
@@ -537,6 +541,7 @@ class Hub(Decisions):
     def collect_garbage(self) -> int:
         """Delete blobs nobody refers to: outputs of rejected votes, abandoned uploads. Returns how many."""
         deleted, cutoff = 0, self.now() - UNREFERENCED_BLOB_SECONDS
+        self._forget_old_leases()
         with self.db.write() as tx:  # who sent a file no longer matters once it is public
             tx.execute("DELETE FROM uploads WHERE digest IN (SELECT digest FROM public_blobs)")
             tx.execute("DELETE FROM supplies WHERE digest IN (SELECT digest FROM public_blobs)")
@@ -547,20 +552,43 @@ class Hub(Decisions):
                 continue
             if recent:
                 continue
+            with self.db.read() as tx:
+                if self._is_needed(tx, digest):
+                    continue
             with self.db.write() as tx:  # exclusive, so nothing can start referring to the blob meanwhile
-                needed = tx.execute(
-                    "SELECT EXISTS (SELECT 1 FROM public_blobs WHERE digest = :digest) OR EXISTS "
-                    "(SELECT 1 FROM uploads u JOIN leases l ON l.id = u.lease JOIN jobs j ON j.id = l.job "
-                    " WHERE u.digest = :digest AND j.state IN ('open', 'review') "
-                    " AND l.state IN ('active', 'expired', 'voted'))",
-                    {"digest": digest},
-                ).fetchone()[0]
-                if not needed:
+                if not self._is_needed(tx, digest):
                     self.blobs.delete(digest)
                     tx.execute("DELETE FROM uploads WHERE digest = ?", (digest,))
                     tx.execute("DELETE FROM supplies WHERE digest = ?", (digest,))
                     deleted += 1
         return deleted
+
+    @staticmethod
+    def _is_needed(tx: sqlite3.Connection, digest: str) -> bool:
+        query = (
+            "SELECT EXISTS (SELECT 1 FROM public_blobs WHERE digest = :digest) OR EXISTS "
+            "(SELECT 1 FROM uploads u JOIN leases l ON l.id = u.lease JOIN jobs j ON j.id = l.job "
+            " WHERE u.digest = :digest AND j.state IN ('open', 'review') AND l.state IN ('active', 'expired', 'voted'))"
+        )
+        return bool(tx.execute(query, {"digest": digest}).fetchone()[0])
+
+    def _forget_old_leases(self) -> None:
+        """Votes are kept for good. Leases have no purpose once their task is settled, or when nobody can use them any more.
+
+        For a while, a late or repeated request still gets a proper answer.
+        """
+        over = (
+            "SELECT l.id FROM leases l JOIN jobs j ON j.id = l.job WHERE l.state != 'active' AND "
+            "((j.state IN ('accepted', 'failed', 'cancelled') AND l.expires_at < :late) "
+            " OR (l.state IN ('expired', 'revoked') AND l.issued_at < :too_old))"
+        )
+        now = self.now()
+        bind = {"late": now - OLD_LEASE_SECONDS, "too_old": now - self.config.max_lease_seconds}
+        with self.db.read() as tx:  # a look at all of them may take a while, and must not hold up anybody
+            old = [(row["id"],) for row in tx.execute(over, bind)]
+        for start in range(0, len(old), 1000):
+            with self.db.write() as tx:
+                tx.executemany("DELETE FROM leases WHERE id = ? AND state != 'active'", old[start : start + 1000])
 
 
 __all__ = [

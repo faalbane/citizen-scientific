@@ -77,16 +77,24 @@ class HubState:
         self.root = root
         self.config = config or HubConfig.load(root / "hub.toml")
         self.identity = Identity.load(root / "hub.pem")
-        self.db = Database(root / "hub.db", durable=durable)
         self.blobs = BlobStore(root / "blobs", durable=durable)
-        self.log = TransparencyLog(self.db, self.identity, root / "checkpoint")
         self.now = clock
         self._random = rng or random.SystemRandom()
-        with self.db.write() as tx:
-            tx.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('network_key', ?)", (secrets.token_hex(32),))
-            key = tx.execute("SELECT value FROM meta WHERE key = 'network_key'").fetchone()[0]
-            self._network_key = bytes.fromhex(key)
-            self._publish_blob(tx, self.blobs.put(b""))  # every empty stdout and stderr
+        self.db = Database(root / "hub.db", durable=durable)
+        try:
+            self.log = TransparencyLog(self.db, self.identity, root / "checkpoint")
+            with self.db.write() as tx:
+                self._prepare(tx)
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _prepare(self, tx: sqlite3.Connection) -> None:
+        """What has to be in order before anything else happens. Raises if this hub must not be opened."""
+        tx.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('network_key', ?)", (secrets.token_hex(32),))
+        key = tx.execute("SELECT value FROM meta WHERE key = 'network_key'").fetchone()[0]
+        self._network_key = bytes.fromhex(key)
+        self._publish_blob(tx, self.blobs.put(b""))  # every empty stdout and stderr
 
     @staticmethod
     def create(root: Path, name: str, trusted_proxies: Sequence[str] = ()) -> Identity:

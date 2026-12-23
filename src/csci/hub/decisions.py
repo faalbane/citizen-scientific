@@ -38,8 +38,8 @@ ReviewKind = Literal["check", "audit", "dispute", "background"]
 Lane = Literal["check", "execute"]
 
 _VOTES: Final = (
-    "SELECT v.*, w.approved, w.streak, l.pool FROM votes v JOIN workers w ON w.id = v.worker "
-    "JOIN leases l ON l.id = v.lease WHERE v.job = ? AND v.verdict IN ('pending', 'refuted') ORDER BY v.id"
+    "SELECT v.*, w.approved, w.streak FROM votes v JOIN workers w ON w.id = v.worker "
+    "WHERE v.job = ? AND v.verdict IN ('pending', 'refuted') ORDER BY v.id"
 )
 
 

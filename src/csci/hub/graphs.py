@@ -7,6 +7,7 @@ is iterative, because graphs may be tens of thousands of tasks deep.
 from __future__ import annotations
 
 import sqlite3
+import time
 from collections import deque
 from collections.abc import Iterable
 from typing import Final
@@ -15,10 +16,11 @@ from csci.dag import GraphError, MissingOutput, Plan, plan, resolve, satisfies
 from csci.evidence import RunEntry, Submission
 from csci.hub.db import row_or_none
 from csci.hub.state import Conflict, Forbidden, HubError, HubState, NotFound, outcome_of, unit_of
-from csci.model import CertificatePolicy, Manifest, Node, Outcome, QuorumPolicy, Unit, policy_digest
+from csci.model import MAX_NODES, CertificatePolicy, Manifest, Node, Outcome, QuorumPolicy, Unit, policy_digest
 from csci.runtime.abi import RUNTIME_ID
 
 MAX_NODE_CHARS: Final = 2**21
+START_BATCH: Final = 200
 
 
 class Graphs(HubState):
@@ -62,9 +64,13 @@ class Graphs(HubState):
         if not entry.is_valid():
             raise Forbidden("the submission is not signed for this manifest and this hub")
         graph = self._acceptable(manifest, submitter)
-        specs = [self._described(graph.nodes[node]) for node in graph.order]
         stored = self.blobs.put(manifest.to_canonical())
-        position = {node: index for index, node in enumerate(graph.order)}
+        position, nodes = {}, []
+        for index, name in enumerate(graph.order):
+            node = graph.nodes[name]
+            position[name] = index
+            nodes.append((index, name, self._described(node), graph.height[name], len(node.dependencies())))
+        edges = [(position[parent], position[child]) for parent in graph.order for child in graph.children[parent]]
         with self.db.write() as tx:
             sequence = tx.execute("SELECT coalesce(max(seq), 0) + 1 FROM runs").fetchone()[0]
             run = f"{manifest.name[:40].replace('.', '-')}-{sequence}"  # paths that get signed contain no dots
@@ -75,33 +81,36 @@ class Graphs(HubState):
             tx.execute(
                 "INSERT INTO runs (id, seq, name, title, manifest, submitter, state, log_index, total, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)",
-                (run, sequence, manifest.name, manifest.title, stored, submitter, index, len(graph.order), now),
+                (run, sequence, manifest.name, manifest.title, stored, submitter, index, len(nodes), now),
             )
             tx.executemany(
                 "INSERT INTO nodes (run, seq, id, spec, height, waiting, state) VALUES (?, ?, ?, ?, ?, ?, 'waiting')",
-                (
-                    (
-                        run,
-                        position[node],
-                        node,
-                        spec,
-                        graph.height[node],
-                        len(graph.nodes[node].dependencies()),
-                    )
-                    for node, spec in zip(graph.order, specs, strict=True)
-                ),
+                ((run, *node) for node in nodes),
             )
-            tx.executemany(
-                "INSERT INTO edges (run, parent, child) VALUES (?, ?, ?)",
-                (
-                    (run, position[parent], position[child])
-                    for parent in graph.order
-                    for child in graph.children[parent]
-                ),
-            )
-            roots = [position[node] for node in graph.order if not graph.nodes[node].dependencies()]
-            self._schedule(tx, run, roots)
+            tx.executemany("INSERT INTO edges (run, parent, child) VALUES (?, ?, ?)", ((run, *edge) for edge in edges))
+        self._start(run)
         return run
+
+    def resume(self) -> None:
+        """Finish starting computations, if this process was stopped in the middle of that."""
+        with self.db.read() as tx:
+            running = [row["id"] for row in tx.execute("SELECT id FROM runs WHERE state = 'running' ORDER BY seq")]
+        for run in running:
+            self._start(run)
+
+    def _start(self, run: str) -> None:
+        """Hand out every task whose inputs are known.
+
+        A few hundred at a time. For tens of thousands it takes many seconds, and nobody else could write meanwhile.
+        """
+        ready = "SELECT seq FROM nodes WHERE run = ? AND state = 'waiting' AND waiting = 0 ORDER BY seq LIMIT ?"
+        while True:
+            with self.db.write() as tx:
+                batch = [row["seq"] for row in tx.execute(ready, (run, START_BATCH))]
+                if not batch:
+                    return
+                self._schedule(tx, run, batch, at_most=START_BATCH)
+            time.sleep(0.001)  # a lock is not handed on by itself: whoever let go of it would get it right back
 
     @staticmethod
     def _described(node: Node) -> str:
@@ -155,10 +164,15 @@ class Graphs(HubState):
                     )
         return graph
 
-    def _schedule(self, tx: sqlite3.Connection, run: str, ready: Iterable[int]) -> None:
-        """Turn nodes whose inputs are known into jobs. Results that are already known complete at once."""
+    def _schedule(self, tx: sqlite3.Connection, run: str, ready: Iterable[int], *, at_most: int = MAX_NODES) -> None:
+        """Turn nodes whose inputs are known into jobs. Results that are already known complete at once.
+
+        Such a chain of known results can be long. After ``at_most`` nodes, the rest stays ready for :meth:`_start`.
+        """
         queue = deque(ready)
-        while queue:
+        for _ in range(at_most):
+            if not queue:
+                break
             seq = queue.popleft()
             row = tx.execute("SELECT * FROM nodes WHERE run = ? AND seq = ?", (run, seq)).fetchone()
             if row["state"] != "waiting":

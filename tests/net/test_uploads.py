@@ -104,7 +104,7 @@ def test_nobody_uploads_for_somebody_else_or_too_late(wire: Wire, alice: Identit
     assert (answer.status, answer.error, refused.asked) == (404, "no such lease", False)
     world.give_up(alice, grant, "shutdown")
     refused = begin(wire, alice, grant, b"junk")
-    assert (refused.answer().status, refused.asked) == (410, False)
+    assert (refused.answer().status, refused.asked) == (404, False)
 
 
 def test_nothing_is_stored_for_a_task_that_is_decided(wire: Wire, alice: Identity, grant: LeaseGrant) -> None:
@@ -272,9 +272,8 @@ def test_coming_second_is_no_offence(
         world.work(world.join(name, approved=True))
     result = output_of(grant.unit)
     with world.hub.db.write() as tx:  # what remains if alice had uploaded just before
-        tx.execute(
-            "INSERT INTO uploads (lease, digest, size) VALUES (?, ?, ?)", (grant.lease, digest_bytes(result), 10**6)
-        )
+        row = (grant.lease, digest_bytes(result), 10**6, alice.id)
+        tx.execute("INSERT INTO uploads (lease, digest, size, worker) VALUES (?, ?, ?, ?)", row)
     assert world.one("SELECT state FROM leases WHERE id = ?", grant.lease) == "revoked"
     world.submit(simple_graph(1, name="more", args=["more"], limits=Limits(output_bytes=LIMIT)))
     (another,) = world.lease(alice)

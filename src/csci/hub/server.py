@@ -42,6 +42,7 @@ class Service:
         self.app = create_app(hub, self.health)
 
     def start(self) -> None:
+        self.hub.resume()
         self._thread.start()
         self.referee.start()
 

@@ -89,6 +89,7 @@ CREATE TABLE nodes (
 CREATE UNIQUE INDEX nodes_by_id ON nodes (run, id);
 CREATE INDEX nodes_by_job ON nodes (job) WHERE job IS NOT NULL;
 CREATE INDEX nodes_by_state ON nodes (run, state);
+CREATE INDEX nodes_ready ON nodes (run, seq) WHERE state = 'waiting' AND waiting = 0;
 
 CREATE TABLE edges (
     run    TEXT NOT NULL,
@@ -134,7 +135,7 @@ CREATE TABLE leases (
     job        INTEGER NOT NULL REFERENCES jobs (id),
     worker     TEXT NOT NULL REFERENCES workers (id),
     network    TEXT NOT NULL,
-    state      TEXT NOT NULL,             -- active | expired | voted | released | declined | error | revoked
+    state      TEXT NOT NULL,             -- active | expired | voted | declined | error | revoked
     detail     TEXT,
     pool       INTEGER NOT NULL,          -- how many tasks this one was drawn from
     issued_at  REAL NOT NULL,
@@ -145,12 +146,14 @@ CREATE INDEX leases_active ON leases (expires_at) WHERE state = 'active';
 CREATE INDEX leases_by_worker ON leases (worker, state);
 
 CREATE TABLE uploads (
-    lease  TEXT NOT NULL,
+    lease  TEXT NOT NULL,                 -- may be gone already, if the task was given back
     digest TEXT NOT NULL,
     size   INTEGER NOT NULL,
+    worker TEXT NOT NULL,
     PRIMARY KEY (lease, digest)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX uploads_by_digest ON uploads (digest);
+CREATE INDEX uploads_by_worker ON uploads (worker);
 
 -- Files that scientists sent ahead of a graph. Whoever names a file they did not send, and that is not public, is told that
 -- it is missing even if it is here. Otherwise a graph could be used to find out and publish somebody's undecided result.
@@ -171,6 +174,7 @@ CREATE TABLE votes (
     vote        TEXT NOT NULL,            -- the signed vote, canonical
     verdict     TEXT NOT NULL,            -- pending | refuted | accepted | rejected | void
     lapsed      INTEGER NOT NULL,         -- cast under a lease that had expired
+    pool        INTEGER NOT NULL,         -- how many tasks this one was drawn from
     checked     INTEGER NOT NULL DEFAULT 0,  -- certificate claims: passed the checker
     received_at REAL NOT NULL,
     UNIQUE (job, worker)
@@ -222,8 +226,12 @@ class Database:
         self._idle: list[sqlite3.Connection] = []  # for reading, while nobody does
         self._writer = self._connect()
         self._depth = 0
-        self._writer.execute("PRAGMA journal_mode = WAL")
-        self._create_or_check_schema()
+        try:
+            self._writer.execute("PRAGMA journal_mode = WAL")
+            self._create_or_check_schema()
+        except BaseException:
+            self.close()
+            raise
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._path, timeout=30, isolation_level=None, check_same_thread=False)

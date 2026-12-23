@@ -185,7 +185,7 @@ def test_abandoning_leaves_no_process_behind(tmp_path: Path) -> None:
         assert children() - before == set()
         assert [event.kind for event in events] == ["started", "failed"]
         with hub.db.read() as tx:
-            assert tx.execute("SELECT state FROM leases").fetchone()[0] == "released"
+            assert tx.execute("SELECT state FROM leases").fetchall() == [], "given back"
 
 
 HARNESS = """

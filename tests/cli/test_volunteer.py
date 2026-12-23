@@ -237,16 +237,18 @@ def test_every_event_gets_a_line_and_running_tasks_are_counted(capsys: pytest.Ca
 @pytest.mark.slow
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 @pytest.mark.parametrize(
-    ("fuel", "signals", "said", "leases"),
+    ("fuel", "signals", "said", "leases"),  # a task that was given back leaves no lease
     [
-        (4 * 10**9, ["SIGINT"], ["press Ctrl-C again to stop now", "handed in"], "voted"),
-        (10**13, ["SIGINT", "SIGINT"], ["press Ctrl-C again to stop now", "Stopping now", "not finished"], "released"),
-        (10**13, ["SIGTERM"], ["Stopping now", "not finished"], "released"),
-        (10**13, ["SIGHUP"], ["Stopping now", "not finished"], "released"),
+        (4 * 10**9, ["SIGINT"], ["press Ctrl-C again to stop now", "handed in"], ["voted"]),
+        (10**13, ["SIGINT", "SIGINT"], ["press Ctrl-C again to stop now", "Stopping now", "not finished"], []),
+        (10**13, ["SIGTERM"], ["Stopping now", "not finished"], []),
+        (10**13, ["SIGHUP"], ["Stopping now", "not finished"], []),
     ],
     ids=["drain", "abandon", "terminate", "hang-up"],
 )
-def test_stopping(tmp_path: Path, home: Path, fuel: int, signals: list[str], said: list[str], leases: str) -> None:
+def test_stopping(
+    tmp_path: Path, home: Path, fuel: int, signals: list[str], said: list[str], leases: list[str]
+) -> None:
     """A real process with a real task in its sandbox. Nothing may be left hanging, on either side."""
     Hub.create(tmp_path / "hub", "Test hub")
     graph = Graph("spin")
@@ -268,7 +270,7 @@ def test_stopping(tmp_path: Path, home: Path, fuel: int, signals: list[str], sai
             assert text in output
         assert output.rstrip().endswith("Thank you!")
         with hub.db.read() as tx:
-            assert [row["state"] for row in tx.execute("SELECT state FROM leases")] == [leases]
+            assert [row["state"] for row in tx.execute("SELECT state FROM leases")] == leases
 
 
 # --- csci doctor and csci id ----------------------------------------------------------------------------
