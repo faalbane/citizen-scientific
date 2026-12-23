@@ -26,7 +26,9 @@ signatures are refused: the seven values that libsodium's `ge25519_has_small_ord
 fourteen keys.
 
 **Signatures** are standard base64 with padding, 88 characters. Only the canonical spelling is valid: encoding the 64 bytes again
-must give the same text.
+must give the same text. A signature is refused if its first 32 bytes are one of the fourteen values above. Proper signatures never
+begin with them, and libraries disagree on those that do. The check is the one without the cofactor, `[S]B = R + [k]A`, as in
+OpenSSL, libsodium and Go.
 
 ## Work
 

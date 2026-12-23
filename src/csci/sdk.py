@@ -89,7 +89,9 @@ def _arguments(args: Iterable[object], whose: str) -> list[str]:
     """What the kernel gets as its arguments. A mistake here gives a wrong result and no error: C reads "None" as 0."""
     if isinstance(args, str):
         raise TypeError(f"the arguments of {whose} must be a list, not the text {args!r}")
-    if isinstance(args, bytes | bytearray | Set | Mapping):  # these would give numbers, any order, or half of what is there
+    if isinstance(
+        args, bytes | bytearray | Set | Mapping
+    ):  # these would give numbers, any order, or half of what is there
         raise TypeError(f"the arguments of {whose} must be a list, not {type(args).__name__}")
     texts = []
     for arg in args:  # only once: it may be a generator

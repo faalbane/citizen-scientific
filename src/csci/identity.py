@@ -42,9 +42,11 @@ def is_identity(value: str) -> bool:
     """Whether ``value`` is a well-formed id whose signatures mean something."""
     if IDENTITY_RE.match(value) is None:
         return False
-    raw = bytearray.fromhex(value.removeprefix("ed25519:"))
-    raw[31] &= 0x7F
-    return bytes(raw) not in _SMALL_ORDER_KEYS
+    return not _has_small_order(bytes.fromhex(value.removeprefix("ed25519:")))
+
+
+def _has_small_order(point: bytes) -> bool:
+    return bytes([*point[:31], point[31] & 0x7F]) in _SMALL_ORDER_KEYS
 
 
 def public_key_bytes(identity: str) -> bytes:
@@ -59,6 +61,14 @@ def short_id(identity: str) -> str:
 
 
 def verify_bytes(identity: str, message: bytes, signature: bytes) -> bool:
+    """Whether the holder of ``identity`` signed ``message``.
+
+    The first half of a signature is a point as well. Nobody who signs properly ever gets one of small order. It takes a
+    choice that also gives the private key away, and libraries disagree on whether such a signature is valid. What one
+    verifier accepts and another one refuses must not get into a public log.
+    """
+    if len(signature) != 64 or _has_small_order(signature[:32]):
+        return False
     try:
         Ed25519PublicKey.from_public_bytes(public_key_bytes(identity)).verify(signature, message)
     except (InvalidSignature, ValueError):

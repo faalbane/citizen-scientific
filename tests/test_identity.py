@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import io
 import os
 import sys
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from csci.identity import _SMALL_ORDER_KEYS, Identity, is_identity, short_id, verify_bytes, verify_object
 
@@ -29,6 +31,22 @@ def test_malformed_identities_never_verify() -> None:
     for bad in ["", "ed25519:", "ed25519:" + "0" * 63, "ed25519:" + "G" * 64, "rsa:" + "0" * 64]:
         assert not is_identity(bad)
         assert not verify_bytes(bad, b"", b"\0" * 64)
+
+
+def test_signatures_on_which_libraries_disagree_are_refused() -> None:
+    """Made with the nonce 0, which no library would use. OpenSSL and Go accept it, libsodium does not."""
+    seed, message, order = b"s" * 32, b"message", 2**252 + 27742317777372353535851937790883648493
+    signer = Identity.from_seed(seed)
+    clamped = bytearray(hashlib.sha512(seed).digest()[:32])
+    clamped[0] &= 248
+    clamped[31] = clamped[31] & 127 | 64
+    neutral = (1).to_bytes(32, "little")  # the point R that belongs to that nonce
+    k = int.from_bytes(hashlib.sha512(neutral + signer.public_bytes + message).digest(), "little")
+    odd = neutral + (k * int.from_bytes(clamped, "little") % order).to_bytes(32, "little")
+    Ed25519PublicKey.from_public_bytes(signer.public_bytes).verify(odd, message)  # OpenSSL has no objections
+    assert not verify_bytes(signer.id, message, odd)
+    assert verify_bytes(signer.id, message, signer.sign_bytes(message))
+    assert not verify_bytes(signer.id, message, signer.sign_bytes(message)[:-1])
 
 
 def test_small_order_keys_are_refused() -> None:
