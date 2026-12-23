@@ -259,7 +259,9 @@ print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 < sandbox.me
     completed = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=110, cwd=root
     )
-    explanation, within_limits = completed.stdout.splitlines()  # one line: the rest of what a compiler says helps nobody
+    explanation, within_limits = (
+        completed.stdout.splitlines()
+    )  # one line: the rest of what a compiler says helps nobody
     assert explanation.startswith("the sandbox needs more than the "), completed.stderr
     assert explanation.endswith("a higher memory limit for the task helps")
     assert within_limits == "True"

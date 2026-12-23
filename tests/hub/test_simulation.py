@@ -23,6 +23,7 @@ from csci.identity import Identity
 from csci.merkle import MemoryTree
 from csci.model import CertificatePolicy, Outcome, Unit
 from csci.protocol import LeaseGrant
+from csci.sdk import Output
 from tests.hub.world import World, outcome_with, output_of
 
 SEEDS = int(os.environ.get("CSCI_SIM_SEEDS", "40"))
@@ -34,6 +35,12 @@ def valid(unit: Unit, outcome: Outcome) -> bool:
 
 
 FUEL_LIMITS = (1_000, 2_500, 10**6)
+STATES = (b"state 0", b"state 1", b"state 2")  # of an iteration that converges after two steps
+
+
+def state_of(unit: Unit) -> int:
+    """Which of them a step begins with."""
+    return [digest_bytes(state) for state in STATES].index(unit.files["in/state"])
 
 
 def honest(unit: Unit) -> tuple[Outcome, list[bytes]]:
@@ -46,6 +53,8 @@ def honest(unit: Unit) -> tuple[Outcome, list[bytes]]:
         return failed, []
     if kind == "fail":
         return Outcome(status="failed", reason="exit", exit_code=3, fuel=fuel, outputs=streams), []
+    if kind == "step":
+        return outcome_with(STATES[min(state_of(unit) + 1, 2)], fuel=fuel)
     return outcome_with(output_of(unit), fuel=fuel, name="out/claim" if kind == "claim" else "stdout")
 
 
@@ -57,6 +66,8 @@ def expected(unit: Unit) -> Outcome:
 
 def make_lie(flavour: str) -> Callable[[Unit], tuple[Outcome, list[bytes]]]:
     def lie(unit: Unit) -> tuple[Outcome, list[bytes]]:
+        if unit.args[0] == "step":  # it has converged already, so all further steps are the same work as this one
+            return outcome_with(STATES[state_of(unit)], fuel=100)
         name = "out/claim" if unit.args[:1] == ["claim"] else "stdout"
         # So little fuel that it would also be the result under every other limit, if it were true.
         return outcome_with(flavour.encode() + output_of(unit), fuel=100, name=name)
@@ -75,6 +86,12 @@ def random_graph(rng: random.Random, name: str) -> Graph:
     graph = Graph(name)
     kernel, checker = graph.kernel("k", b"kernel"), graph.kernel("c", b"checker")
     tasks = []
+    if rng.random() < 0.3:
+        state: Output | bytes = STATES[0]
+        for index in range(rng.randint(2, 5)):
+            task = graph.task(f"step{index}", kernel, args=["step", 0], files={"in/state": state}, verify=quorum(1))
+            state = task.stdout
+            tasks.append((task, False))
     variety = rng.choice((2, 5))  # with little, much of the work is the same, but for its limits
     for index in range(rng.randint(1, 14)):
         parents = rng.sample(tasks, min(len(tasks), rng.choice([0, 0, 1, 2, 3])))
@@ -304,4 +321,4 @@ def test_policies_are_all_exercised() -> None:
         for node in random_graph(random.Random(seed), "g").manifest().nodes:
             seen.add(node.policy.mode if isinstance(node.policy, CertificatePolicy) else node.policy.quorum)
             seen |= {node.args[0], node.limits.fuel}
-    assert seen == {"certificate", 1, 2, 3, "claim", "fail", "work", *FUEL_LIMITS}
+    assert seen == {"certificate", 1, 2, 3, "claim", "fail", "step", "work", *FUEL_LIMITS, 10**12}

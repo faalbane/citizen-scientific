@@ -383,6 +383,9 @@ class Graphs(HubState):
                 if child["child"] not in downstream:
                     downstream.add(child["child"])
                     queue.append(child["child"])
+        # An iteration that seemed to have converged did the same work in every further step, so some of these tasks can depend
+        # on others of them. With the right outcome they are something else, and start over like everything downstream.
+        nodes = [seq for seq in nodes if seq not in downstream]
         abandoned = set()
         for seq in downstream:
             row = tx.execute("SELECT state, job FROM nodes WHERE run = ? AND seq = ?", (run, seq)).fetchone()

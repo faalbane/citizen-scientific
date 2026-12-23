@@ -20,6 +20,7 @@ from csci.hub.decisions import DOUBTFUL
 from csci.identity import Identity
 from csci.model import Outcome, Unit
 from csci.protocol import RegisterRequest
+from csci.sdk import Output
 from tests.hub.world import GIB, World, outcome_with, output_of, simple_graph, truth
 
 Result = tuple[Outcome, list[bytes]]
@@ -978,6 +979,36 @@ def test_retraction_entries_can_be_checked_by_anyone(tmp_path: Path) -> None:
     wrong = log[retraction.index]
     assert isinstance(wrong, AcceptEntry)
     assert retraction.outcome == truth(wrong.unit)[0] != wrong.outcome
+
+
+@pytest.mark.parametrize("steps", [2, 3, 5])
+def test_an_iteration_that_only_seemed_to_have_converged(tmp_path: Path, steps: int) -> None:
+    """Somebody claims that a step changes nothing. Then every further step is the same work, and has the same false result.
+
+    With the right one, each of them is another task again. The run waited for ever, or the retraction failed.
+    """
+
+    def lazy(unit: Unit) -> Result:
+        return outcome_with(b"state") if unit.args == ["step"] else truth(unit)
+
+    world = World(tmp_path, audit_rate=0, idle_audits=True)
+    graph = Graph("iteration")
+    kernel = graph.kernel("k", b"kernel")
+    state: Output | bytes = b"state"
+    for number in range(steps):
+        step = graph.task(f"step-{number}", kernel, args=["step"], files={"in/state": state}, verify=quorum(1))
+        state = step.stdout
+    graph.task("after", kernel, args=["after"], files={"in/state": state}, verify=quorum(1))
+    run = world.submit(graph)
+    liar = world.join("liar", streak=9)
+    world.answer(liar, world.lease(liar)[0], lazy)
+    assert world.node_states(run) == {**{f"step-{n}": "done" for n in range(steps)}, "after": "scheduled"}
+    assert world.referee(1) == 1
+    assert world.one("SELECT count(*) FROM retracted") == 1
+    assert world.node_states(run)["step-1"] == "scheduled"
+    assert world.work(world.join("honest", streak=9)) == steps
+    assert world.run_state(run) == "succeeded"
+    assert world.one("SELECT count(DISTINCT job) FROM nodes WHERE run = ?", run) == steps + 1
 
 
 def test_a_cancelled_task_whose_answer_was_published_in_the_meantime(world: World) -> None:
