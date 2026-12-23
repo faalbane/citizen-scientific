@@ -48,7 +48,8 @@ parts = [
     graph.task(f"part-{n}", sieve, args=[n * step, (n + 1) * step], verify=quorum(2))
     for n in range(10)
 ]
-graph.task("total", merge, files={f"in/{part.id}": part.stdout for part in parts}, verify=quorum(3))
+files = {f"in/{part.id}": part.stdout for part in parts}
+graph.task("total", merge, args=[f"/{path}" for path in files], files=files, verify=quorum(3))
 ```
 
 Kernels are ordinary programs that read files and write files. Write them in C (`csci kernel build` compiles them), in Rust,

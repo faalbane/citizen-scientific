@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import re
+import shutil
 import tomllib
 from pathlib import Path
 
 import pytest
 
 import csci
+from csci import kernels
+from csci.blobs import BlobStore
+from csci.loader import load_graph
+from csci.local import run_graph
 from csci.runtime import abi
 
 ROOT = Path(__file__).parents[1]
@@ -59,3 +64,44 @@ def test_the_odds_in_the_trust_model_are_right() -> None:
     for lies, percent in ((5, 77), (20, 36), (60, 5)):
         assert round(100 * 0.95**lies) == percent
         assert f"{percent} %" in text
+
+
+def code(page: str, language: str) -> str:
+    """The first block of code in ``language`` on a page."""
+    found = re.search(
+        rf"^```{language}\n(.*?)^```$", (ROOT / page).read_text(encoding="utf-8"), re.MULTILINE | re.DOTALL
+    )
+    assert found is not None
+    return found[1]
+
+
+def results_of(graph_file: Path, **params: str) -> dict[str, dict[str, bytes]]:
+    """Run a graph and return what every task wrote."""
+    graph = load_graph(graph_file, params)
+    store = BlobStore(graph_file.parent / "blobs")
+    for data in graph.blobs.values():
+        store.put(data)
+    found = {}
+    for name, result in run_graph(graph.plan(), store, jobs=2).items():
+        assert result.state == "done", (name, result.detail, result.message)
+        assert result.outcome is not None
+        found[name] = {output: store.get(digest) for output, digest in result.outcome.outputs.items()}
+    return found
+
+
+def test_the_graph_in_the_readme(tmp_path: Path) -> None:
+    for kernel in ("sieve.wasm", "merge.wasm"):
+        shutil.copy(ROOT / "examples" / "primes" / "kernels" / kernel, tmp_path)
+    # Scientists start Python in the directory of their graph. A test must not depend on where it is started.
+    (tmp_path / "graph.py").write_text(code("README.md", "python").replace('Path("', f'Path(r"{tmp_path}", "'))
+    total = results_of(tmp_path / "graph.py")["total"]["stdout"].decode()
+    assert "664579" in total and "58980" in total, "primes and twin primes below ten million"
+
+
+def test_the_first_kernel_and_graph(tmp_path: Path) -> None:
+    pytest.importorskip("ziglang")
+    (tmp_path / "sum.c").write_text(code("docs/kernels.md", "c"))
+    (tmp_path / "graph.py").write_text(code("docs/kernels.md", "python"))
+    assert kernels.build([tmp_path / "sum.c"], tmp_path / "sum.wasm") == "", "no warnings"
+    parts = results_of(tmp_path / "graph.py", limit="1e4")
+    assert sum(int(part["out/sum.txt"]) for part in parts.values()) == sum(n * n for n in range(10**4))
