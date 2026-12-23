@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import tomllib
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 import csci
 from csci import kernels
 from csci.blobs import BlobStore
+from csci.cli.parser import build_parser
 from csci.loader import load_graph
 from csci.local import run_graph
 from csci.runtime import abi
@@ -64,6 +66,32 @@ def test_the_odds_in_the_trust_model_are_right() -> None:
     for lies, percent in ((5, 77), (20, 36), (60, 5)):
         assert round(100 * 0.95**lies) == percent
         assert f"{percent} %" in text
+
+
+def commands(page: Path) -> list[str]:
+    """Every csci command a page tells people to type, in a block of its own or in a sentence."""
+    text = page.read_text(encoding="utf-8")
+    blocks = "\n".join(re.findall(r"^ *```[a-z]*\n(.*?)^ *```$", text, re.MULTILINE | re.DOTALL))
+    blocks += "\n" + "\n".join(re.findall(r"^ {4}(csci .*)$", text, re.MULTILINE))
+    inline = re.findall(r"`(csci [^`]+)`", re.sub(r"```.*?```", "", text, flags=re.DOTALL))
+    printed = re.findall(r"^\s*(?:\$ )?(?:uv run )?(csci .*)$", blocks, re.MULTILINE)
+    values = {"$(date +%F)": "today", " KEY": f" ed25519:{'ab' * 32}"}
+    found = [command.split("  #")[0] for command in [*printed, *inline]]
+    for placeholder, value in values.items():
+        found = [command.replace(placeholder, value) for command in found]
+    return found
+
+
+@pytest.mark.parametrize("page", PAGES, ids=lambda page: str(page.relative_to(ROOT)))
+def test_commands_exist(page: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for command in commands(page):
+        words = shlex.split(command)[1:]
+        try:
+            build_parser().parse_args(words)
+        except SystemExit:
+            complaint = capsys.readouterr().err
+            # A sentence may name a command without everything it needs.
+            assert "the following arguments are required" in complaint, f"{command}: {complaint}"
 
 
 def code(page: str, language: str) -> str:

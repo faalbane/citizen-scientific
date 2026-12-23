@@ -61,6 +61,17 @@ def parse_params(pairs: list[str]) -> dict[str, str]:
     return params
 
 
+def example_path(name: str) -> Path:
+    """The graph file of an example that comes with csci, such as ``primes``."""
+    here = Path(__file__).resolve().parent
+    # The package contains a copy of the examples. In a checkout, they are at the root of the repository instead.
+    for examples in (here / "_examples", here.parents[1] / "examples"):
+        graph = examples / name / "graph.py"
+        if graph.is_file():
+            return graph
+    raise LoadError(f"there is no example called {name!r}")
+
+
 def load_graph(path: Path, params: Mapping[str, str] | None = None) -> Graph:
     """Run the graph file at ``path`` and return its graph."""
     given = dict(params or {})

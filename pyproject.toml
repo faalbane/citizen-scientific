@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Folding@home for verifiable computational science: a task-DAG orchestrator and volunteer worker harness whose results anyone can check."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Citizen Scientific contributors" }]
 requires-python = ">=3.11"
 keywords = ["volunteer-computing", "distributed-computing", "reproducibility", "webassembly", "dag", "citizen-science"]
@@ -36,7 +36,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-hub = ["starlette>=0.41", "uvicorn>=0.32"]
+hub = ["starlette>=0.49.1", "uvicorn>=0.32"]
 kernels = ["ziglang==0.17.1"]
 all = ["citizen-scientific[hub,kernels]"]
 
@@ -62,8 +62,9 @@ members = ["."]
 [tool.hatch.build.targets.wheel]
 packages = ["src/csci"]
 
-[tool.hatch.build.targets.sdist]
-include = ["src", "tests", "examples", "docs", "README.md", "LICENSE", "CHANGELOG.md", "CITATION.cff"]
+# `csci demo` runs some of the examples. csci.loader.example_path finds them in a checkout and in an installed package.
+[tool.hatch.build.targets.wheel.force-include]
+examples = "csci/_examples"
 
 [tool.ruff]
 line-length = 120

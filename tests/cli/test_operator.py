@@ -1,0 +1,389 @@
+"""``csci hub ...``."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import signal
+import socket
+import sqlite3
+import sys
+import tarfile
+import time
+import urllib.request
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import csci.hub.server
+from csci.checkpoint import Checkpoint
+from csci.cli import operator
+from csci.cli.console import logging_to_stderr
+from csci.cli.errors import CliError
+from csci.hub.config import HubConfig
+from csci.hub.core import Hub
+from csci.identity import Identity
+from tests.cli.conftest import Cli, process, read_until
+from tests.hub.world import World, outcome_with, output_of, simple_graph
+
+COLLEAGUE = Identity.from_seed(b"c" * 32).id
+EVERYWHERE = "0.0.0.0"  # noqa: S104 - what an operator might type
+
+
+@pytest.fixture
+def directory(tmp_path: Path, cli: Cli) -> Path:
+    path = tmp_path / "hub"
+    assert cli("hub", "init", path, "--name", "Folding at Example University").status == 0
+    return path
+
+
+@pytest.fixture
+def busy(tmp_path: Path) -> Iterator[World]:
+    """A hub with some history, whose directory another process would have open."""
+    world = World(tmp_path / "busy", audit_rate=0)
+    world.submit(simple_graph(3))
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
+    world.hub.log.publish()
+    yield world
+    world.hub.close()
+
+
+# --- init -----------------------------------------------------------------------------------------------
+
+
+def test_creating_a_hub(cli: Cli, tmp_path: Path, home: Path) -> None:
+    result = cli("hub", "init", tmp_path / "hub", "--name", 'The "best" hub')
+    assert result.status == 0
+    assert HubConfig.load(tmp_path / "hub" / "hub.toml").name == 'The "best" hub'
+    assert Identity.load(tmp_path / "hub" / "hub.pem").id in result.out
+    for command in ("csci hub serve", "csci work http://", "csci submit GRAPH.py --hub"):
+        assert command in result.out
+    assert f"copy {tmp_path / 'hub' / 'hub.pem'} to a safe place" in result.err
+    assert "start a new hub" in result.err
+    me = Identity.load(home / "identity.pem").id
+    assert f"{me}  created this hub" in cli("hub", "status", tmp_path / "hub").out
+
+    again = cli("hub", "init", tmp_path / "hub")
+    assert (again.status, again.err) == (2, f"csci: {tmp_path / 'hub'} is not empty\n")
+
+
+def test_a_hub_behind_a_proxy(cli: Cli, tmp_path: Path) -> None:
+    networks = ("127.0.0.1", "172.30.0.0/24")
+    options = [word for network in networks for word in ("--trusted-proxy", network)]
+    assert cli("hub", "init", tmp_path / "hub", *options).status == 0
+    assert HubConfig.load(tmp_path / "hub" / "hub.toml").trusted_proxies == networks
+    typo = cli("hub", "init", tmp_path / "other", "--trusted-proxy", "caddy")
+    assert typo.status == 2
+    assert "'caddy' does not appear to be an IPv4 or IPv6 network" in typo.err
+    assert not (tmp_path / "other").exists()
+
+
+# --- serve ----------------------------------------------------------------------------------------------
+
+
+def free_port() -> int:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        return int(listener.getsockname()[1])
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_one_server_per_hub_and_an_orderly_end(cli: Cli, directory: Path) -> None:
+    port, other = free_port(), free_port()
+    for name in ("SIGTERM", "SIGINT"):  # the second round shows that the lock went with the first process
+        with process("hub", "serve", directory, "--port", port) as server:
+            output = read_until(server, "Ctrl-C stops it")
+            assert f"Volunteers  csci work http://127.0.0.1:{port}\n" in output
+            assert f"Dashboard   http://127.0.0.1:{port}/\n" in output
+            assert Identity.load(directory / "hub.pem").id in output
+            assert "Warning" not in output
+            _wait_for(port)
+            assert "Server       running" in cli("hub", "status", directory).out
+            second = cli("hub", "serve", directory, "--port", other)
+            assert second.status == 2
+            assert "already being served by another process" in second.err
+            server.send_signal(getattr(signal, name))
+            rest, _ = server.communicate(timeout=60)
+            assert rest.endswith("Stopped.\n")
+            assert "Traceback" not in rest
+            assert server.returncode == 0
+    assert "Server       not running" in cli("hub", "status", directory).out
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_the_lock_dies_with_the_process(directory: Path) -> None:
+    with process("hub", "serve", directory, "--port", free_port()) as server:
+        read_until(server, "Ctrl-C stops it")
+        with pytest.raises(CliError), operator.serving_alone(directory):
+            pass
+        server.kill()
+        server.wait()
+        with operator.serving_alone(directory):
+            pass
+
+
+def _wait_for(port: int) -> None:
+    for _ in range(600):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/hub", timeout=5) as answer:
+                assert answer.status == 200
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise AssertionError("the hub does not answer")
+
+
+def test_a_port_that_is_taken(cli: Cli, directory: Path) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+        result = cli("hub", "serve", directory, "--port", port)
+    assert (result.status, result.out) == (2, "")
+    assert result.err == f"csci: port {port} is already in use. Choose another one with --port.\n"
+
+
+def test_an_address_this_computer_does_not_have(cli: Cli, directory: Path) -> None:
+    result = cli("hub", "serve", directory, "--host", "203.0.113.7")
+    assert result.status == 2
+    assert "cannot listen on 203.0.113.7, port 8765: " in result.err
+    assert "while attempting" not in result.err
+
+
+def test_strangers_need_encryption(cli: Cli, directory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(csci.hub.server, "serve", lambda *_: None)
+    port = free_port()
+    exposed = cli("hub", "serve", directory, "--host", EVERYWHERE, "--port", port)
+    assert f"csci work http://ADDRESS-OF-THIS-COMPUTER:{port}\n" in exposed.out
+    assert "listening on 0.0.0.0 without encryption" in exposed.err
+    assert "trusted_proxies" in exposed.err
+    assert "Warning" not in cli("hub", "serve", directory, "--port", port).err
+
+    settings = directory / "hub.toml"
+    settings.write_text(settings.read_text().replace("trusted_proxies = []", 'trusted_proxies = ["172.30.0.0/24"]'))
+    assert "Warning" not in cli("hub", "serve", directory, "--host", EVERYWHERE, "--port", port).err
+
+
+def test_hubs_that_cannot_be_served_say_why(cli: Cli, directory: Path) -> None:
+    hub = Identity.load(directory / "hub.pem")
+    (directory / "checkpoint").write_text(Checkpoint(hub.id, 7, b"\7" * 32).sign(hub), encoding="utf-8")
+    rolled_back = cli("hub", "serve", directory)
+    assert (rolled_back.status, rolled_back.out) == (2, "")
+    assert "old backup" in rolled_back.err
+    (directory / "checkpoint").unlink()
+
+    settings = (directory / "hub.toml").read_text()
+    (directory / "hub.toml").write_text(settings + "\nturbo = true\n")
+    assert "turbo" in cli("hub", "serve", directory).err
+    (directory / "hub.toml").write_text(settings)
+
+    for name in ("hub.db", "hub.pem"):
+        (directory / name).rename(directory / "elsewhere")
+        for command in (["serve", directory], ["status", directory], ["backup", directory, directory / "x.tar"]):
+            incomplete = cli("hub", *command)
+            assert incomplete.status == 2
+            assert f"{directory / name} is missing. Restore the hub from a backup" in incomplete.err
+            assert not (directory / name).exists(), "a new one would look like tampering to every volunteer"
+        (directory / "elsewhere").rename(directory / name)
+    nowhere = cli("hub", "serve", directory / "nowhere")
+    assert (nowhere.status, nowhere.out) == (2, "")
+    assert "create a hub with `csci hub init`" in nowhere.err
+
+
+def test_log_messages_are_shown_and_cannot_control_the_terminal(capsys: pytest.CaptureFixture[str]) -> None:
+    logger = logging.getLogger("csci")
+    before = list(logger.handlers), logger.level, logger.propagate
+    with logging_to_stderr(logging.WARNING, "%(levelname)s %(message)s"):
+        logging.getLogger("csci.http").warning("asked for %s", "/x\x1b[2J\r\nfake line")
+        logging.getLogger("csci.http").info("not interesting")
+    assert capsys.readouterr().err == "WARNING asked for /x [2J \nfake line\n"
+    assert (list(logger.handlers), logger.level, logger.propagate) == before
+
+
+# --- people ---------------------------------------------------------------------------------------------
+
+
+def test_authorizing_and_revoking(cli: Cli, directory: Path) -> None:
+    assert cli("hub", "authorize", directory, COLLEAGUE).status == 0, "a note is optional"
+    assert COLLEAGUE in cli("hub", "authorize", directory, COLLEAGUE, "--note", "Ada, room 12").out
+    assert f"  {COLLEAGUE}  Ada, room 12\n" in cli("hub", "status", directory).out
+    assert cli("hub", "revoke", directory, COLLEAGUE).status == 0
+    assert COLLEAGUE not in cli("hub", "status", directory).out
+    again = cli("hub", "revoke", directory, COLLEAGUE)
+    assert again.status == 2
+    assert "is not authorized here" in again.err
+    typo = cli("hub", "authorize", directory, COLLEAGUE[:-1])
+    assert typo.status == 2
+    assert "is not a key" in typo.err
+
+
+def test_the_operator_can_stop_anybodys_run(cli: Cli, busy: World) -> None:
+    run = busy.submit(simple_graph(2, name="abuse", args=["abuse"]))
+    done = cli("hub", "cancel", busy.root, run)
+    assert (done.err, done.out) == ("", f"Cancelled {run}. Results that were already accepted stay public.\n")
+    assert busy.run_state(run) == "cancelled"
+    again = cli("hub", "cancel", busy.root, run)
+    assert (again.status, again.err) == (2, "csci: there is nothing left to cancel, the run has ended: cancelled\n")
+    assert cli("hub", "cancel", busy.root, "nothing-9").status == 2
+
+
+def test_volunteers_are_found_by_the_first_digits_of_their_id(cli: Cli, busy: World) -> None:
+    ids = {name: person.id.removeprefix("ed25519:") for name, person in busy.people.items()}
+    listed = cli("hub", "volunteers", busy.root)
+    for name, digits in ids.items():
+        assert re.search(rf"^{digits[:12]}  {name} +other +3 +0 ", listed.out, re.MULTILINE)
+
+    assert f"Approved alice ({ids['alice'][:12]})" in cli("hub", "approve", busy.root, ids["alice"][:5]).out
+    suspended = cli("hub", "suspend", busy.root, f"ed25519:{ids['bob'][:5]}", "--reason", "asked for it")
+    assert f"Suspended bob ({ids['bob'][:12]})" in suspended.out
+    assert "suspended: asked for it" in cli("hub", "volunteers", busy.root).out
+    assert "1 suspended" in cli("hub", "status", busy.root).out
+    assert "is suspended already: asked for it" in cli("hub", "suspend", busy.root, ids["bob"], "--reason", "x").err
+    assert "Reinstated bob" in cli("hub", "reinstate", busy.root, ids["bob"]).out
+    assert "0 suspended" in cli("hub", "status", busy.root).out
+
+
+def test_a_prefix_has_to_be_unambiguous(cli: Cli, busy: World) -> None:
+    for prefix in ("", "ed25519:", "zz", "%", "_"):
+        result = cli("hub", "approve", busy.root, prefix)
+        assert result.status == 2
+        assert "no volunteer's id starts with" in result.err
+    twins = ["ed25519:" + "ab" * 31 + end for end in ("01", "02")]
+    with busy.hub.db.write() as tx:
+        for twin in twins:
+            tx.execute(
+                "INSERT INTO workers (id, name, platform, status, network, created_at, seen_at) "
+                "VALUES (?, 'twin', 'other', 'active', '', 0, 0)",
+                (twin,),
+            )
+    result = cli("hub", "approve", busy.root, "abab")
+    assert result.status == 2
+    assert "fits several volunteers" in result.err
+    assert all(twin in result.err for twin in twins)
+    assert busy.one("SELECT approved FROM workers WHERE id = ?", twins[0]) == 0
+
+
+# --- the circuit breaker --------------------------------------------------------------------------------
+
+
+def test_siding_with_the_referee_takes_a_deliberate_yes(cli: Cli, tmp_path: Path) -> None:
+    world = World(tmp_path / "torn", max_suspensions_per_day=1, audit_rate=0)
+    world.submit(simple_graph(2))
+    for name in ("m1", "m2"):
+        world.work(world.join(name), lambda unit: outcome_with(b"shared lie about " + output_of(unit)))
+    world.referee(limit=1)  # both are suspended for it, which is as many as the hub allows itself in a day
+    for name in ("m3", "m4"):
+        world.work(world.join(name), lambda unit: outcome_with(b"another lie about " + output_of(unit)))
+    world.referee(limit=1)
+    assert world.one("SELECT count(*) FROM jobs WHERE review = 'operator'") == 1
+
+    status = cli("hub", "status", world.root)
+    assert f"csci hub trust-referee {world.root}" in status.err
+    assert "1 task will wait" in status.err
+    for answer in ("n\n", ""):
+        refused = cli("hub", "trust-referee", world.root, answer=answer)
+        assert refused.status == 2
+        assert "some kind of computer calculates differently" in refused.out
+        assert "nothing was changed" in refused.err
+    assert world.one("SELECT count(*) FROM jobs WHERE review = 'operator'") == 1
+
+    accepted = cli("hub", "trust-referee", world.root, answer="yes\n")
+    assert accepted.status == 0
+    assert "1 disputed task will be executed again" in accepted.out
+    assert world.one("SELECT count(*) FROM jobs WHERE review = 'operator'") == 0
+    assert "not waiting for this decision" in cli("hub", "trust-referee", world.root).out
+    world.hub.close()
+
+
+# --- backup ---------------------------------------------------------------------------------------------
+
+
+def restored(archive: Path, directory: Path) -> Hub:
+    with tarfile.open(archive) as tar:
+        tar.extractall(directory, filter="data")
+    return Hub(directory)
+
+
+def test_a_backup_of_a_hub_in_use_is_complete(cli: Cli, busy: World, tmp_path: Path) -> None:
+    result = cli("hub", "backup", busy.root, tmp_path / "hub.tar")
+    assert result.status == 0
+    assert "private key" in result.err
+    if sys.platform != "win32":
+        assert (tmp_path / "hub.tar").stat().st_mode & 0o777 == 0o600
+    with tarfile.open(tmp_path / "hub.tar") as tar:
+        assert {"hub.db", "hub.pem", "hub.toml", "checkpoint"} < set(tar.getnames())
+        assert all(member.mode == 0o600 and member.uid == 0 for member in tar.getmembers())
+    assert sorted(path.name for path in tmp_path.iterdir() if "hub.tar" in path.name or "backup" in path.name) == [
+        "hub.tar"
+    ]
+
+    hub = restored(tmp_path / "hub.tar", tmp_path / "restored")
+    assert hub.id == busy.hub.id
+    assert set(hub.blobs) == set(busy.hub.blobs)
+    with hub.db.read() as copy, busy.hub.db.read() as original:
+        assert hub.log.checkpoint(copy) == busy.hub.log.checkpoint(original)
+    hub.close()
+
+
+def test_what_a_plain_copy_would_lose(busy: World, tmp_path: Path) -> None:
+    """The reason why there is a command for this: the newest entries are not in hub.db itself."""
+    copy = tmp_path / "hub.db"
+    copy.write_bytes((busy.root / "hub.db").read_bytes())
+    with sqlite3.connect(copy) as database:
+        try:
+            entries = database.execute("SELECT count(*) FROM log").fetchone()[0]
+        except sqlite3.OperationalError:
+            entries = 0  # not even the tables
+    assert entries < busy.one("SELECT count(*) FROM log")
+
+
+def test_a_hub_may_go_on_while_it_is_copied(
+    cli: Cli, busy: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whatever arrives meanwhile is either in the copy or not. In any case the copy is a hub that starts."""
+    add, arrivals = tarfile.TarFile.add, iter(range(1000))
+
+    def arrive() -> None:
+        busy.submit(simple_graph(1, name=f"late-{next(arrivals)}"))
+        busy.hub.log.publish()
+
+    def add_slowly(self: tarfile.TarFile, *args: Any, **options: Any) -> None:
+        arrive()
+        add(self, *args, **options)
+        arrive()
+
+    monkeypatch.setattr(tarfile.TarFile, "add", add_slowly)
+    assert cli("hub", "backup", busy.root, tmp_path / "hub.tar").status == 0
+    monkeypatch.undo()
+    assert next(arrivals) > 10
+    hub = restored(tmp_path / "hub.tar", tmp_path / "restored")  # refuses a database older than its checkpoint
+    with hub.db.read() as tx:
+        for row in tx.execute("SELECT digest FROM public_blobs").fetchall():
+            assert row["digest"] in hub.blobs, "every file the database refers to comes with it"
+    hub.close()
+
+
+def test_backups_are_never_overwritten(cli: Cli, busy: World, tmp_path: Path) -> None:
+    target = tmp_path / "hub.tar"
+    target.write_text("precious")
+    result = cli("hub", "backup", busy.root, target)
+    assert result.status == 2
+    assert "exists already" in result.err
+    assert target.read_text() == "precious"
+    assert "is not a directory" in cli("hub", "backup", busy.root, tmp_path / "nowhere" / "x.tar").err
+    assert "does not exist" in cli("hub", "backup", tmp_path, tmp_path / "x.tar").err
+    assert not (tmp_path / "x.tar").exists()
+
+
+def test_a_failed_backup_leaves_nothing(cli: Cli, busy: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def full(_: int) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fsync", full)
+    before = set(tmp_path.iterdir())
+    result = cli("hub", "backup", busy.root, tmp_path / "hub.tar")
+    assert (result.status, result.err) == (2, "csci: No space left on device\n")
+    assert set(tmp_path.iterdir()) == before
