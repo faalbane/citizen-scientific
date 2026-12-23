@@ -1,0 +1,274 @@
+"""SQLite storage for the hub.
+
+One file, one writer at a time, readers that never block it. Everything the hub knows lives here, so killing the process
+at any instant loses nothing: a change is either committed in full, together with its log entry, or did not happen.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Final
+
+SCHEMA_VERSION: Final = 1
+
+_SCHEMA: Final = """
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Volunteers. A key pair is the whole account.
+CREATE TABLE workers (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    platform      TEXT NOT NULL,          -- coarse, e.g. linux-x86_64
+    status        TEXT NOT NULL,          -- active | suspended
+    status_reason TEXT,
+    approved      INTEGER NOT NULL DEFAULT 0,  -- vouched for by the operator
+    network       TEXT NOT NULL,          -- keyed hash of the address prefix; the address itself is never stored
+    memory_bytes  INTEGER NOT NULL DEFAULT 0,
+    accepted      INTEGER NOT NULL DEFAULT 0,
+    rejected      INTEGER NOT NULL DEFAULT 0,
+    errors        INTEGER NOT NULL DEFAULT 0,
+    fuel          INTEGER NOT NULL DEFAULT 0,  -- verified compute
+    created_at    REAL NOT NULL,
+    seen_at       REAL NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- Keys allowed to submit computations, and requests already served.
+CREATE TABLE submitters (
+    id         TEXT PRIMARY KEY,
+    note       TEXT NOT NULL,
+    created_at REAL NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE nonces (
+    identity   TEXT NOT NULL,
+    nonce      TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (identity, nonce)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX nonces_by_expiry ON nonces (expires_at);
+
+-- Computations.
+CREATE TABLE runs (
+    id          TEXT PRIMARY KEY,
+    seq         INTEGER NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    manifest    TEXT NOT NULL,            -- blob digest of the canonical manifest
+    submitter   TEXT NOT NULL,
+    state       TEXT NOT NULL,            -- running | succeeded | failed | cancelled | retracted
+    detail      TEXT,
+    log_index   INTEGER NOT NULL,
+    total       INTEGER NOT NULL,
+    created_at  REAL NOT NULL,
+    finished_at REAL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE nodes (
+    run     TEXT NOT NULL REFERENCES runs (id),
+    seq     INTEGER NOT NULL,             -- position in topological order
+    id      TEXT NOT NULL,
+    spec    TEXT NOT NULL,                -- canonical node
+    height  INTEGER NOT NULL,             -- tasks on the longest path to an end of the graph
+    waiting INTEGER NOT NULL,             -- upstream nodes not done yet
+    state   TEXT NOT NULL,                -- waiting | scheduled | done | failed | skipped | cancelled
+    detail  TEXT,
+    job     INTEGER REFERENCES jobs (id),
+    PRIMARY KEY (run, seq)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX nodes_by_id ON nodes (run, id);
+CREATE INDEX nodes_by_job ON nodes (job) WHERE job IS NOT NULL;
+CREATE INDEX nodes_by_state ON nodes (run, state);
+
+CREATE TABLE edges (
+    run    TEXT NOT NULL,
+    parent INTEGER NOT NULL,
+    child  INTEGER NOT NULL,
+    PRIMARY KEY (run, parent, child)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX edges_by_child ON edges (run, child);
+
+-- Work. One job is one unit under one verification policy, shared by every run that needs it.
+CREATE TABLE jobs (
+    id            INTEGER PRIMARY KEY,
+    unit_key      TEXT NOT NULL,
+    core_key      TEXT NOT NULL,
+    policy_key    TEXT NOT NULL,
+    unit          TEXT NOT NULL,
+    policy        TEXT NOT NULL,
+    mode          TEXT NOT NULL,          -- quorum | certificate
+    memory_bytes  INTEGER NOT NULL,
+    height        INTEGER NOT NULL,
+    state         TEXT NOT NULL,          -- open | review | accepted | failed | cancelled
+    detail        TEXT,
+    wanted        INTEGER NOT NULL,       -- leases that should be handed out now
+    votes         INTEGER NOT NULL DEFAULT 0,
+    review        TEXT,                   -- why the referee must look: check | audit | stuck
+    outcome       TEXT,
+    receipt       INTEGER,                -- log index of the acceptance
+    audited       INTEGER NOT NULL DEFAULT 0,
+    created_at    REAL NOT NULL,
+    changed_at    REAL NOT NULL,
+    UNIQUE (unit_key, policy_key)
+) STRICT;
+CREATE INDEX jobs_to_lease ON jobs (votes > 0 DESC, height DESC, id) WHERE state = 'open' AND wanted > 0;
+CREATE INDEX jobs_by_state ON jobs (state, changed_at);
+CREATE INDEX jobs_by_core ON jobs (core_key, policy_key);
+
+CREATE TABLE leases (
+    id         TEXT PRIMARY KEY,
+    job        INTEGER NOT NULL REFERENCES jobs (id),
+    worker     TEXT NOT NULL REFERENCES workers (id),
+    network    TEXT NOT NULL,
+    state      TEXT NOT NULL,             -- active | expired | voted | released | error | revoked
+    detail     TEXT,
+    issued_at  REAL NOT NULL,
+    expires_at REAL NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX leases_by_job ON leases (job, worker);
+CREATE INDEX leases_active ON leases (expires_at) WHERE state = 'active';
+CREATE INDEX leases_by_worker ON leases (worker, state);
+
+CREATE TABLE uploads (
+    lease  TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    size   INTEGER NOT NULL,
+    PRIMARY KEY (lease, digest)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX uploads_by_digest ON uploads (digest);
+
+CREATE TABLE votes (
+    id          INTEGER PRIMARY KEY,
+    job         INTEGER NOT NULL REFERENCES jobs (id),
+    worker      TEXT NOT NULL,
+    network     TEXT NOT NULL,
+    lease       TEXT NOT NULL,
+    outcome_key TEXT NOT NULL,
+    outcome     TEXT NOT NULL,
+    vote        TEXT NOT NULL,            -- the signed vote, canonical
+    verdict     TEXT NOT NULL,            -- pending | accepted | rejected | void
+    received_at REAL NOT NULL,
+    UNIQUE (job, worker)
+) STRICT;
+CREATE INDEX votes_by_worker ON votes (worker, verdict);
+
+-- Re-executions the referee still owes. Accepted jobs are audited in the background, never in the way.
+CREATE TABLE audits (
+    job       INTEGER PRIMARY KEY REFERENCES jobs (id),
+    reason    TEXT NOT NULL,
+    queued_at REAL NOT NULL
+) STRICT;
+
+-- What may be downloaded. Everything else in the blob store is somebody's undecided claim.
+CREATE TABLE public_blobs (
+    digest TEXT PRIMARY KEY,
+    size   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+-- The transparency log.
+CREATE TABLE log (
+    idx   INTEGER PRIMARY KEY,
+    kind  TEXT NOT NULL,
+    entry TEXT NOT NULL                   -- canonical entry
+) STRICT;
+
+CREATE TABLE log_hashes (
+    level INTEGER NOT NULL,
+    idx   INTEGER NOT NULL,
+    hash  BLOB NOT NULL,
+    PRIMARY KEY (level, idx)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE retracted (
+    idx INTEGER PRIMARY KEY               -- log index of a receipt that no longer stands
+) STRICT;
+"""
+
+
+class Database:
+    """Connections to one hub database."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.RLock()
+        self._local = threading.local()
+        self._readers: list[sqlite3.Connection] = []
+        self._writer = self._connect()
+        self._depth = 0
+        self._writer.execute("PRAGMA journal_mode = WAL")
+        self._create_or_check_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self._path, timeout=30, isolation_level=None, check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        # FULL: a signed checkpoint must never be served and then forgotten in a power cut. Volunteers would rightly
+        # take the shorter log for rewritten history.
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA foreign_keys = ON")
+        return connection
+
+    def _create_or_check_schema(self) -> None:
+        with self.write() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                for statement in _SCHEMA.split(";\n"):
+                    if statement.strip():
+                        db.execute(statement)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version != SCHEMA_VERSION:
+                raise RuntimeError(f"{self._path} has schema version {version}, this csci needs {SCHEMA_VERSION}")
+
+    @contextmanager
+    def write(self) -> Iterator[sqlite3.Connection]:
+        """An exclusive transaction: committed when the block ends, rolled back if it raises. May be nested."""
+        with self._lock:
+            if self._depth:
+                yield self._writer
+                return
+            self._writer.execute("BEGIN IMMEDIATE")
+            self._depth = 1
+            try:
+                yield self._writer
+            except BaseException:
+                self._writer.execute("ROLLBACK")
+                raise
+            else:
+                self._writer.execute("COMMIT")
+            finally:
+                self._depth = 0
+
+    @contextmanager
+    def read(self) -> Iterator[sqlite3.Connection]:
+        """A consistent snapshot that does not wait for writers."""
+        connection: sqlite3.Connection | None = getattr(self._local, "connection", None)
+        if connection is None:
+            connection = self._connect()
+            connection.execute("PRAGMA query_only = ON")
+            self._local.connection = connection
+            with self._lock:
+                self._readers.append(connection)
+        if connection.in_transaction:
+            yield connection
+            return
+        connection.execute("BEGIN")
+        try:
+            yield connection
+        finally:
+            connection.execute("COMMIT")
+
+    def close(self) -> None:
+        with self._lock:
+            for connection in [*self._readers, self._writer]:
+                connection.close()
+            self._readers.clear()
+
+
+def row_or_none(cursor: sqlite3.Cursor) -> sqlite3.Row | None:
+    row: Any = cursor.fetchone()
+    return row if isinstance(row, sqlite3.Row) else None
