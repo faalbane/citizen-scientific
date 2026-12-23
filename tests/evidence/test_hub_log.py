@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -85,6 +86,9 @@ def test_a_change_that_fails_leaves_no_trace_in_the_log(db: Database, log: Trans
     assert log.publish() == before
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="cannot replace a file that is being read; hubs run on Linux and macOS"
+)
 def test_readers_never_see_two_different_logs(db: Database, log: TransparencyLog, tmp_path: Path) -> None:
     """One thread appends and retracts while others keep asking. They hold every answer against the ones before."""
     readers, finished = 3, []
