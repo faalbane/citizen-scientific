@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: If csci helped your research, please cite it, and please thank the volunteers. `csci results` writes a list of them.
+title: Citizen Scientific
+abstract: Volunteer computing whose results anyone can check.
+type: software
+authors:
+  - name: Citizen Scientific contributors
+version: 0.1.0
+date-released: "2026-12-23"
+license: MIT
+keywords:
+  - volunteer computing
+  - reproducibility
+  - WebAssembly

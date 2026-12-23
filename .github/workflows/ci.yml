@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Python kernels need CPython compiled to WebAssembly. The download is pinned by digest in csci.python.
+  CSCI_CACHE_DIR: ${{ github.workspace }}/.csci-cache
+
+jobs:
+  style:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+
+  # The central claim of this project is that every computer gets the same bits. The golden digests in the tests are the
+  # same on every line of this matrix, so each line is a check of that claim on a different processor or system.
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, python: "3.11" }
+          - { os: ubuntu-24.04, python: "3.13" }
+          - { os: ubuntu-24.04-arm, python: "3.13" }
+          - { os: macos-15, python: "3.13" }
+          # Hubs run on Linux and macOS. On Windows, check what a volunteer and a scientist need.
+          - { os: windows-2025, python: "3.13", tests: tests/runtime tests/examples tests/net tests/evidence tests/test_blobs.py tests/test_dag.py tests/test_kernels.py tests/test_local.py }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - run: uv run csci doctor
+      - run: uv run pytest ${{ matrix.tests }}
+
+  # What people actually install: the wheel, first as a volunteer without any extras, then with a hub.
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv build
+      - name: Volunteer without extras
+        run: |
+          uv venv volunteer
+          uv pip install --python volunteer dist/*.whl
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/volunteer/bin/csci" doctor
+      - name: Demo from the wheel
+        run: |
+          uv venv operator
+          uv pip install --python operator "$(ls dist/*.whl)[hub]"
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/operator/bin/csci" demo
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/

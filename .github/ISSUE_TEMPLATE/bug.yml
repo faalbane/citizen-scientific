@@ -1,0 +1,23 @@
+name: Something does not work
+description: Including results that differ between computers, which is always a bug
+body:
+  - type: markdown
+    attributes:
+      value: "Security problems: please use *Security → Report a vulnerability* instead of an issue."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we see it ourselves?
+      description: Commands, or a small graph and kernel
+    validations: { required: true }
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `csci doctor`
+      render: text
+    validations: { required: true }

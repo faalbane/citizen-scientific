@@ -1,0 +1,35 @@
+# A public hub behind Caddy, which obtains and renews the TLS certificate by itself.
+#
+#   1. Point a domain at this machine and put it into Caddyfile.
+#   2. docker compose run --rm hub hub init /data/hub --name "My project"
+#   3. In the volume, set trusted_proxies = ["172.30.0.0/24"] in hub.toml: otherwise every volunteer appears to come from
+#      Caddy's address, and the hub takes them all for one household.
+#   4. docker compose up -d
+#
+# See docs/operating-a-hub.md, above all the part about backups.
+services:
+  hub:
+    build: ..
+    command: hub serve /data/hub --host 0.0.0.0
+    volumes: ["hub:/data"]
+    restart: unless-stopped
+    networks: [front]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8765/healthz', timeout=5)"]
+      interval: 60s
+      start_period: 20s
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
+    restart: unless-stopped
+    networks: [front]
+
+networks:
+  front:
+    ipam:
+      config: [{ subnet: 172.30.0.0/24 }]
+
+volumes:
+  hub:
+  caddy:

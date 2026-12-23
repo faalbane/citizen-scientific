@@ -1,1 +1,152 @@
 # Citizen Scientific
+
+**Folding@home for verifiable computational science.**
+
+Scientists describe a computation as a graph of small programs. Volunteers run them on their own computers, in a sandbox.
+Every result comes with evidence that anybody can check, without trusting the volunteers or the project that organised
+them.
+
+The command is `csci`. This is version 0.1: it works end to end and is tested hard, but it is young. The protocol will
+change before 1.0.
+
+## See it work
+
+You need Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). From a checkout of this repository:
+
+```bash
+uv run csci demo
+```
+
+In about a minute, on your computer alone, this starts a hub and four volunteers, one of whom cheats. They count the primes
+below ten million and fold a small protein. You see the cheat being caught, the results next to the known answers, and what
+happens to somebody who edits the evidence afterwards.
+
+## Volunteer
+
+```bash
+uv run csci work https://hub.example.org
+```
+
+That is all. Your computer gets tasks, runs them at the lowest priority, and signs the results. `--cores`, `--memory` and
+`--max-task-time` set the limits. Ctrl-C finishes the current tasks and stops.
+
+Tasks are WebAssembly programs from people you do not know, so they get nothing: no files, no network, no clock, no way to
+start other programs. [What volunteering means for your computer](docs/volunteering.md).
+
+## Describe a computation
+
+```python
+from pathlib import Path
+from csci import Graph, quorum
+
+graph = Graph("twin-primes", title="Twin primes below ten million")
+sieve = graph.kernel("sieve", Path("sieve.wasm"))
+merge = graph.kernel("merge", Path("merge.wasm"))
+
+step = 1_000_000
+parts = [
+    graph.task(f"part-{n}", sieve, args=[n * step, (n + 1) * step], verify=quorum(2))
+    for n in range(10)
+]
+graph.task("total", merge, files={f"in/{part.id}": part.stdout for part in parts}, verify=quorum(3))
+```
+
+Kernels are ordinary programs that read files and write files. Write them in C (`csci kernel build` compiles them), in Rust,
+Go or anything else that targets `wasm32-wasip1`, or as [plain Python scripts](examples/pi-digits).
+
+```bash
+csci run graph.py                                        # on your own machine, no hub needed
+csci submit graph.py --hub https://hub.example.org       # hand it to volunteers
+csci results twin-primes-1 --hub https://hub.example.org -o results/
+```
+
+## Check a computation
+
+```bash
+csci export twin-primes-1 --hub https://hub.example.org -o twin-primes.zip
+csci verify twin-primes.zip --replay all
+```
+
+The file holds the programs, the inputs, the signed results and the relevant part of the hub's public log. `csci verify`
+walks through the whole graph, and says exactly what it established:
+
+```
+PROVEN HERE. This computer re-executed 11 of 11 tasks and got exactly the recorded results.
+This does not depend on the hub or the volunteers being honest. It does depend on this computer, on the csci
+runtime, and on the kernels computing what the title claims, which csci cannot judge.
+```
+
+Put such a file next to a paper, and a reader can check the computation behind it.
+
+## How it works
+
+```mermaid
+flowchart LR
+    S[Scientist] -- graph of tasks --> H[Hub]
+    H -- task --> A[Volunteer A]
+    H -- same task --> B[Volunteer B]
+    A -- signed result --> H
+    B -- signed result --> H
+    H -- "agree: accept, audit at random<br/>differ: run it itself" --> L[(Public log)]
+    L -- bundle --> R[Anybody]
+    R -- re-run any task --> R
+```
+
+The idea underneath is that **running a task is a pure function**. The same kernel and inputs give the same output on every
+computer, down to the last bit and the number of instructions executed: Linux, macOS or Windows, Intel or ARM. csci has its
+own small runtime for that, with a virtual clock, seeded randomness, an in-memory file system and canonical floating-point
+results.
+
+So there is no fuzzy comparison of results. Two volunteers either agree completely or one of them is wrong, and then the hub
+runs the task itself. Agreement between newcomers is checked too, and accepted results are audited at random. If a result
+turns out to be wrong later, it is publicly retracted and everything that depended on it is computed again.
+
+Some results are hard to find but easy to check. For those, one volunteer and a small checker program are enough.
+
+[The trust model](docs/trust-model.md) explains who could cheat, what happens then, and how likely it is that somebody gets
+away with it.
+
+## Examples
+
+| | What | How it is verified |
+|---|---|---|
+| [primes](examples/primes) | primes, twin primes and record gaps below any limit | quorum |
+| [folding](examples/folding) | protein folding on a lattice | checker program |
+| [ising](examples/ising) | a magnet losing its magnetism, against the exact solution | quorum |
+| [pi-digits](examples/pi-digits) | hexadecimal digits far into pi, in plain Python | quorum |
+
+All of them reproduce independently known results, and their tests check that they do.
+
+## What it cannot do yet
+
+* **No GPUs and no native code.** That is the price of bit-for-bit results. Expect C code to run one to three times slower
+  than native, and Python about four times slower than usual, without NumPy.
+* **On macOS and Windows, volunteers are protected by WebAssembly alone.** The second wall, which takes away the sandbox
+  process's rights in the operating system, exists only for Linux.
+* **One hub is one server.** It has handled graphs of 40,000 tasks and hundreds of results per second in tests, not a crowd
+  of real volunteers.
+* **Everything is public**: programs, inputs and results.
+
+## Documentation
+
+* [Volunteering](docs/volunteering.md)
+* [Writing kernels and graphs](docs/kernels.md)
+* [Running a hub](docs/operating-a-hub.md)
+* [Trust model](docs/trust-model.md)
+* [The deterministic runtime](docs/runtime.md)
+* [Protocol](docs/protocol.md)
+
+## Related work
+
+[BOINC](https://boinc.berkeley.edu) and [Folding@home](https://foldingathome.org) have run volunteer computing at an
+enormous scale for more than twenty years, with native and GPU programs. csci gives up that speed to get results that
+strangers can check. The public log borrows its design from
+[Certificate Transparency](https://certificate.transparency.dev), and the sandbox stands on
+[wasmtime](https://wasmtime.dev).
+
+## Contributing
+
+Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately, as
+described in [SECURITY.md](SECURITY.md).
+
+MIT licensed.

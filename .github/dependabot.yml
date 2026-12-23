@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: uv
+    directory: /
+    schedule: { interval: weekly }
+    ignore:
+      # The engine's version is part of the runtime id, and the compiler's decides kernel digests. Both are upgraded on
+      # purpose, never as routine maintenance. See docs/runtime.md.
+      - dependency-name: wasmtime
+      - dependency-name: ziglang

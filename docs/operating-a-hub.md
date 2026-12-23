@@ -1,0 +1,88 @@
+# Running a hub
+
+A hub is one process, one directory and one public address. A small virtual server is enough to start with.
+
+## Setting up
+
+```bash
+pip install 'citizen-scientific[hub]'          # from a checkout: pip install '.[hub]'
+csci hub init /srv/csci --name "Lattice folding at Example University"
+csci hub serve /srv/csci
+```
+
+`init` creates the directory with the hub's key, `hub.pem`, and its settings, `hub.toml`, and allows your own key to submit
+computations. To allow a colleague's: `csci id` on their computer, then `csci hub authorize /srv/csci KEY` on yours.
+
+**Copy `hub.pem` to a safe place now.** It is the hub's identity. Volunteers remember it, and without it you have to start over.
+
+## Going public
+
+The hub listens on `127.0.0.1:8765`. Put a web server with TLS in front of it. With [Caddy](https://caddyserver.com):
+
+```
+hub.example.org {
+	reverse_proxy 127.0.0.1:8765
+}
+```
+
+Then tell the hub to believe what the proxy says about callers' addresses, in `hub.toml`:
+
+```toml
+trusted_proxies = ["127.0.0.1/32"]
+```
+
+Without this, every volunteer seems to come from the proxy's address, the hub takes them all for one household, and has to
+check every result itself. [`deploy/`](../deploy) has a Docker Compose file that does all of it.
+
+## The referee
+
+The hub's own computer settles disagreements, audits results and runs certificate checkers, in the same sandbox as volunteers.
+Tasks that are too big for it are refused when a graph is submitted. In `hub.toml`:
+
+* `referee_cores`: one core keeps up with the audits of about forty volunteer cores;
+* `referee_memory_bytes`, `max_fuel`: the largest task you accept;
+* `audit_rate`: the share of established volunteers' results that is executed again;
+* `idle_audits`: whether to use spare time for more. Turn it off if you pay by the processor second.
+
+A new hub has only newcomers, whose results all need checking. If you know some of your volunteers, speed things up with
+`csci hub approve /srv/csci ID`.
+
+## Watching it
+
+`GET /healthz` answers 200 if results are being decided and 503 with the reason if not. Point your monitoring at it.
+`csci hub status` and the dashboard show the rest.
+
+If the hub overrules more than `max_suspensions_per_day` volunteers in a day, it stops judging and says that it needs you. Look
+at `csci hub volunteers`: do the suspended ones share a kind of system? Then you have probably found a bug that breaks
+reproducibility. Please report it, and do not proceed. If they look like one person with many accounts,
+`csci hub trust-referee` tells the hub to carry on.
+
+`csci hub suspend` and `reinstate` override the hub's own judgement about a volunteer.
+
+## Backups
+
+```bash
+csci hub backup /srv/csci /backups/csci-$(date +%F).tar
+```
+
+Do this every day. Copying the directory by hand while the hub runs is not enough, because the newest entries would be missing.
+
+**Restoring an old backup is a last resort.** Every volunteer remembers the hub's log and refuses a hub whose log got shorter,
+because that is what tampering looks like. The hub notices this itself and will not start on such a database, as long as the file
+`checkpoint` survived. If newer data is lost for good, set up a new hub and submit your graphs again. Exported bundles of old
+results stay valid.
+
+## Disk space
+
+Results stay for as long as the hub does. Rejected uploads are deleted after a day. When less than `min_free_bytes` are left, the
+hub stops handing out work, which is easy to repair, instead of losing data, which is not.
+
+## Upgrading
+
+A new version of csci can come with a new runtime id. The changelog says so. Then:
+
+1. let running computations finish, or cancel them;
+2. back up, upgrade and restart the hub;
+3. tell volunteers to upgrade. Older harnesses are turned away with the version they need.
+
+Results from before stay in the log and stay valid. `csci verify` needs the version that produced them to run them again.

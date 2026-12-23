@@ -1,0 +1,9 @@
+name: An idea or a question
+description: A computation you would like to run, a missing feature, something the documentation leaves open
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to do?
+      description: The problem matters more than the solution
+    validations: { required: true }

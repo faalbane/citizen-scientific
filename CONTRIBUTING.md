@@ -1,0 +1,55 @@
+# Contributing
+
+Bug reports, questions, examples and documentation are as welcome as code. For anything larger than a fix, please open an
+issue first, so that nobody works in vain.
+
+## Setting up
+
+```bash
+uv sync
+uv run pytest
+```
+
+That installs everything, including the C compiler for kernels, and runs all tests in about two minutes. Before you send
+a change:
+
+```bash
+uv run ruff check . && uv run ruff format . && uv run mypy
+```
+
+`CSCI_SIM_SEEDS=2000 uv run pytest tests/hub/test_simulation.py` runs a longer campaign of random hubs full of cheats. Do
+that after touching `src/csci/hub`.
+
+## Finding your way
+
+| | |
+|---|---|
+| `runtime/` | runs one unit, deterministically and locked down |
+| `model.py`, `evidence.py`, `canonical.py` | what is hashed and signed |
+| `dag.py`, `sdk.py`, `local.py` | graphs, how to write them, running them without a hub |
+| `hub/decisions.py` | when a result is believed; start here to understand the hub |
+| `hub/graphs.py`, `hub/core.py` | progress through a graph; volunteers and their leases |
+| `hub/referee.py`, `hub/log.py` | the hub checking for itself; the public log |
+| `worker/` | the volunteer's harness |
+| `verify.py`, `bundle.py` | checking a finished computation |
+
+## What we care about
+
+* **Say what is true.** An interface that overstates what was verified is a bug, even if every line works.
+* **Say why.** Comments explain reasons, not mechanics.
+* **Prove it.** A fix comes with a test that fails without it. For rules of the hub, extend the simulation's invariants.
+* **Keep the volunteer's side small.** Every dependency of the base package runs on strangers' computers.
+
+## Changing the runtime
+
+Every unit names the runtime it was made for, and its results are compared bit for bit. So any change to what a kernel can
+observe, to an engine setting, or to the version of wasmtime needs a new `RUNTIME_ID` in `runtime/abi.py`, even if no test
+moves. Hubs and volunteers then have to upgrade together, so such changes are collected for a release.
+
+Digests in tests marked *golden* may only change together with the runtime id, or with the kernel they belong to. If one
+differs on your computer and you changed nothing, you have found something important: please report it.
+
+## Releasing
+
+1. Update `version` in `pyproject.toml`, `__version__` in `src/csci/__init__.py`, `CHANGELOG.md` and `CITATION.cff`.
+2. Push a tag such as `v0.1.1`. The release workflow tests, builds and publishes it.

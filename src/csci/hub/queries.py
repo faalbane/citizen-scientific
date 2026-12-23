@@ -7,6 +7,8 @@ implementation can represent.
 from __future__ import annotations
 
 import sqlite3
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Final
 
 from csci.canonical import parse_json
@@ -87,11 +89,26 @@ def _known_run(tx: sqlite3.Connection, run: str) -> sqlite3.Row:
     return row
 
 
+@lru_cache(maxsize=256)
+def _about(manifest_file: Path) -> Json:
+    """The descriptive part of a manifest. Cached, because a large manifest takes a second to read and never changes."""
+    manifest = Manifest.from_json(manifest_file.read_bytes())
+    return {
+        "description": manifest.description,
+        "url": manifest.url,
+        "contact": manifest.contact,
+        "license": manifest.license,
+        "kernels": {
+            name: {"digest": info.digest, "source": info.source} for name, info in sorted(manifest.kernels.items())
+        },
+    }
+
+
 def run(hub: Hub, run_id: str) -> Json:
     """One computation: progress, who contributed, and where its results are."""
     with hub.db.read() as tx:
         row = _known_run(tx, run_id)
-        manifest = Manifest.from_json(hub.blobs.get(row["manifest"]))
+        about = _about(hub.blobs.path(row["manifest"]))
         states = {
             item["state"]: item["n"]
             for item in tx.execute("SELECT state, count(*) AS n FROM nodes WHERE run = ? GROUP BY state", (run_id,))
@@ -112,15 +129,9 @@ def run(hub: Hub, run_id: str) -> Json:
         ]
         return {
             **_run_row(row),
-            "description": manifest.description,
-            "url": manifest.url,
-            "contact": manifest.contact,
-            "license": manifest.license,
+            **about,
             "manifest": row["manifest"],
             "log_index": row["log_index"],
-            "kernels": {
-                name: {"digest": info.digest, "source": info.source} for name, info in sorted(manifest.kernels.items())
-            },
             "states": states,
             "evidence": dict(evidence),
             "results": results,
