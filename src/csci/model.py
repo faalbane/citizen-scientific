@@ -21,6 +21,7 @@ MAX_ARG_CHARS: Final = 65_536
 MAX_FILES: Final = 10_000
 MAX_GUEST_PATH: Final = 1024
 MAX_FUEL: Final = 10**15
+MAX_MEMORY_BYTES: Final = 4 * 2**30  # all that a 32-bit address can name
 
 _SEGMENT = r"[A-Za-z0-9._+@=-]{1,255}"
 _PATH_RE: Final = re.compile(rf"\A{_SEGMENT}(/{_SEGMENT})*\Z")
@@ -124,7 +125,7 @@ class Limits(Model):
     """
 
     fuel: int = Field(default=1_000_000_000_000, ge=1, le=MAX_FUEL)
-    memory_bytes: int = Field(default=512 * 2**20, ge=65_536, le=4 * 2**30)
+    memory_bytes: int = Field(default=512 * 2**20, ge=65_536, le=MAX_MEMORY_BYTES)
     output_bytes: int = Field(default=16 * 2**20, ge=0, le=2**30)
 
 

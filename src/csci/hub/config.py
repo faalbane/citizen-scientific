@@ -11,7 +11,7 @@ from typing import Annotated, Final, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from csci.canonical import canonical_json
-from csci.model import MAX_FUEL, Line
+from csci.model import MAX_FUEL, MAX_MEMORY_BYTES, Line
 
 GIB: Final = 2**30
 
@@ -58,6 +58,11 @@ class HubConfig(BaseModel):
         for item in value:
             ip_network(item)
         return value
+
+    @field_validator("referee_memory_bytes")
+    @classmethod
+    def _no_more_than_a_task_can_use(cls, value: int) -> int:
+        return min(value, MAX_MEMORY_BYTES)
 
     @property
     def proxy_networks(self) -> list[IPv4Network | IPv6Network]:
@@ -128,11 +133,12 @@ referee_cores = 1
 referee_memory_bytes = {referee_memory_bytes}
 max_fuel = 10000000000000
 
-# Once this machine has overruled this many volunteers in a day, it stops overruling anybody and asks you. Many "liars" at
-# once are more likely a compiler bug on one kind of processor. Only volunteers who have had results accepted count.
+# Once this machine has overruled this many volunteers with accepted results in a day, it stops overruling such volunteers and
+# asks you. Many "liars" at once are more likely a compiler bug on one kind of processor. Newcomers do not count, and
+# everybody on one network counts as one, unless you approved them.
 max_overruled_per_day = 10
 
-# Stop handing out work when the disk has less free space than this.
+# Stop accepting computations and handing out work when the disk has less free space than this.
 min_free_bytes = 1073741824
 
 # If a reverse proxy sits in front of this hub, list its address here (for example ["127.0.0.1/32"] or a Docker

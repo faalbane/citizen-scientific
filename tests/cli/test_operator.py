@@ -92,6 +92,19 @@ def test_a_computer_that_became_too_small(cli: Cli, directory: Path, monkeypatch
     assert "Lower referee_memory_bytes or referee_cores in hub.toml." in result.err
 
 
+def test_a_server_that_may_use_more_than_any_task_can(
+    cli: Cli, directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served: list[Path] = []
+    monkeypatch.setattr(csci.hub.server, "serve", lambda where, *_: served.append(where))
+    settings = directory / "hub.toml"
+    settings.write_text(
+        re.sub(r"(?m)^referee_memory_bytes = .*", f"referee_memory_bytes = {2**34}", settings.read_text())
+    )
+    assert cli("hub", "serve", directory, "--port", free_port()).status == 0
+    assert served == [directory]
+
+
 def test_a_hub_behind_a_proxy(cli: Cli, tmp_path: Path) -> None:
     networks = ("127.0.0.1", "172.30.0.0/24")
     options = [word for network in networks for word in ("--trusted-proxy", network)]

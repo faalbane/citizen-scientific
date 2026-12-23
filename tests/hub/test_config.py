@@ -55,6 +55,13 @@ def test_an_empty_file_is_not_a_choice_of_defaults(tmp_path: Path, text: str) ->
         HubConfig.load(file)
 
 
+def test_a_large_server(tmp_path: Path) -> None:
+    """No task can use more than 4 GiB. Whoever allowed 8 got a hub that said it was open, and stopped."""
+    file = tmp_path / "hub.toml"
+    file.write_text(f"referee_memory_bytes = {8 * 2**30}", encoding="utf-8")
+    assert HubConfig.load(file).referee_memory_bytes == 4 * 2**30
+
+
 def test_a_settings_file_in_another_encoding(tmp_path: Path) -> None:
     file = tmp_path / "hub.toml"
     file.write_bytes('name = "Universität"'.encode("latin-1"))
