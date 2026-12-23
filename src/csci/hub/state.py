@@ -25,6 +25,7 @@ from csci.identity import Identity
 from csci.model import CertificatePolicy, Outcome, Policy, QuorumPolicy, Unit
 from csci.protocol import HubInfo
 from csci.runtime.abi import RUNTIME_ID
+from csci.text import made_plain
 
 MEGA: Final = 10**6
 _POLICY: Final[TypeAdapter[QuorumPolicy | CertificatePolicy]] = TypeAdapter(Policy)
@@ -199,4 +200,4 @@ def outcome_of(row: sqlite3.Row) -> Outcome:
 
 def clean(text: str) -> str:
     """Text from strangers, made safe to show in a terminal."""
-    return "".join(char if char.isprintable() else " " for char in text)[:500].strip()
+    return made_plain(text, 500)

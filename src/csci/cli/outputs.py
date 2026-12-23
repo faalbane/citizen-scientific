@@ -14,10 +14,12 @@ from csci.cli.console import Console
 from csci.cli.errors import CliError
 from csci.cli.values import format_size, plural
 from csci.model import NodeId, OutputName
+from csci.text import is_plain
 
 MAX_SHOWN_BYTES: Final = 4096
 MAX_SHOWN_FILES: Final = 20
 STREAMS: Final = ("stdout", "stderr")
+_LAYOUT: Final = str.maketrans("", "", "\n\r\t")
 
 _NODE_ID: Final[TypeAdapter[str]] = TypeAdapter(NodeId)
 _OUTPUT_NAME: Final[TypeAdapter[str]] = TypeAdapter(OutputName)
@@ -80,4 +82,4 @@ def as_text(data: bytes) -> str | None:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    return text if all(char.isprintable() or char in "\n\r\t" for char in text) else None
+    return text if is_plain(text.translate(_LAYOUT)) else None

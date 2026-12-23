@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Sequence
+import json
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from csci import quorum
-from csci.canonical import digest_bytes
+from csci.canonical import canonical_json, digest_bytes
 from csci.checkpoint import NONE_RETRACTED
 from csci.evidence import EMPTY_VIEW, LogView, Vote
 from csci.identity import Identity, is_identity
@@ -26,6 +29,7 @@ from tests.evidence.forge import (
     Parts,
     chain,
     factoring,
+    pack,
     u32,
 )
 
@@ -295,8 +299,106 @@ def test_disagreement_is_mentioned(bench: Bench) -> None:
     parts = with_votes(HONEST, lambda forge, *about: [forge.vote(CAROL, *about, outcome=NOTHING)])
     report = bench.verify(parts, replay=0)
     assert (report.verdict, report.disputed) == ("consistent", 1)
-    assert "Another volunteer returned something else, and the hub overruled that." in report.summary()
+    assert "A volunteer signed something else, and the hub overruled that." in report.summary()
     assert bench.verify(parts).disputed == 0, "recomputed at once, which settles it"
+
+
+def test_a_hub_that_overruled_everybody(bench: Bench) -> None:
+    """Nobody but the hub stands for this result, and two volunteers against it. That matters even more."""
+    parts = with_votes(
+        lambda *_: [], lambda forge, *about: [forge.vote(who, *about, outcome=NOTHING) for who in (ALICE, BOB)]
+    )
+    report = bench.verify(parts, replay=0)
+    assert (report.verdict, report.count("hub_only"), report.disputed) == ("unproven", 1, 1)
+    assert "A volunteer signed something else, and the hub overruled that." in report.summary()
+
+
+# --- documents that say the same in other words, or leave something out -------------------------------------
+
+
+def omissions(value: Any, path: str = "") -> Iterator[tuple[str, Any]]:
+    """Every way to leave out one field, at any depth."""
+    if isinstance(value, dict):
+        for key in value:
+            yield f"{path}.{key}", {name: item for name, item in value.items() if name != key}
+        for key, item in value.items():
+            yield from ((where, {**value, key: changed}) for where, changed in omissions(item, f"{path}.{key}"))
+    if isinstance(value, list):
+        for number, item in enumerate(value):
+            for where, changed in omissions(item, f"{path}[{number}]"):
+                yield where, [*value[:number], changed, *value[number + 1 :]]
+
+
+@pytest.mark.parametrize("name", ["bundle.json", "manifest.json", "entries/0.json", "entries/1.json"])
+def test_no_document_may_leave_anything_out(bench: Bench, tmp_path: Path, name: str) -> None:
+    """Missing fields were filled in, so a bundle could hide which policy a task had and still be called proven."""
+    members = Forge().run(factoring()).members()
+    tried = 0
+    for where, document in omissions(json.loads(dict(members)[name])):
+        changed = [(item, canonical_json(document) if item == name else data) for item, data in members]
+        assert bench.verify(pack(tmp_path / "x.zip", changed), replay=0).verdict == "failed", where
+        tried += 1
+    assert tried >= 5
+
+
+@pytest.mark.parametrize("name", ["bundle.json", "manifest.json", "entries/0.json", "entries/1.json"])
+def test_every_document_is_spelled_as_it_was_signed(bench: Bench, tmp_path: Path, name: str) -> None:
+    members = Forge().run(chain(2)).members()
+    honest = json.loads(dict(members)[name])
+    for spelling in (
+        json.dumps(honest),
+        json.dumps(honest, indent=1),
+        json.dumps(dict(reversed(honest.items())), separators=(",", ":")),
+        canonical_json(honest).decode() + "\n",
+        canonical_json(honest).decode().replace("sha256", "sha\\u0032" + "56", 1),
+        canonical_json(honest).decode().replace(":0", ":-0", 1),
+    ):
+        if spelling.encode() == dict(members)[name]:
+            continue  # nothing in this document can be spelled like that
+        changed = [(item, spelling.encode() if item == name else data) for item, data in members]
+        report = bench.verify(pack(tmp_path / "x.zip", changed))
+        assert report.problems[0].startswith(f"{name} is malformed: "), spelling[:80]
+
+
+BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def sloppy(signature: str) -> str:
+    """The same bytes in another spelling: some bits of the last letter are not used."""
+    letters = signature.rstrip("=")
+    spelled = letters[:-1] + BASE64[BASE64.index(letters[-1]) + 1] + signature[len(letters) :]
+    assert spelled != signature
+    assert base64.b64decode(spelled) == base64.b64decode(signature)
+    return spelled
+
+
+def test_signatures_have_one_spelling(bench: Bench) -> None:
+    """Others who check the log may read base64 more strictly. Then they would refuse what we accept."""
+
+    def misspelled(forge: Forge, *about: Any) -> list[Vote]:
+        votes = [forge.vote(who, *about) for who in (ALICE, BOB)]
+        return [votes[0], votes[1].model_copy(update={"signature": sloppy(votes[1].signature)})]
+
+    assert "a signature on task t0 is not valid" in bench.verify(with_votes(misspelled)).problems[0]
+
+
+def test_nothing_unchecked_on_the_checkpoint(bench: Bench) -> None:
+    parts = Forge().run(chain(1))
+    text, _, signature = parts.checkpoint.partition("\n\n")
+    name, _, blob = signature.rstrip("\n").rpartition(" ")
+    stranger = "\u2014 reviewed-by-a-famous-university " + base64.b64encode(bytes(68)).decode()
+    for lines in (f"{signature}{stranger}\n", f"{stranger}\n{signature}", signature + signature):
+        assert "another signature" in bench.verify(replace(parts, checkpoint=f"{text}\n\n{lines}")).problems[0]
+    odd = f"{text}\n\n{name} {sloppy(blob)}\n"
+    assert "another signature" in bench.verify(replace(parts, checkpoint=odd)).problems[0]
+
+
+@pytest.mark.parametrize("index", [-1, 4, 999])
+def test_retractions_of_what_is_not_in_the_log(bench: Bench, index: int) -> None:
+    forge = Forge()
+    forge.run(chain(1))
+    forge.retracted.append(index)
+    assert bench.verify(forge.run(chain(1))).problems == ["the hub retracted something that is not in its log"]
 
 
 def test_volunteers_may_know_different_parts_of_one_log(bench: Bench) -> None:

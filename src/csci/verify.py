@@ -85,7 +85,7 @@ class Report:
     problems: list[str] = field(default_factory=list)  # safe to print, although strangers have a say in the wording
     results: list[FinalOutput] = field(default_factory=list)
     predating: int = 0
-    disputed: int = 0  # results that rest on signatures although another volunteer returned something else
+    disputed: int = 0  # results of others that rest on trust although a volunteer returned something else
     online: bool = False
 
     @property
@@ -147,13 +147,13 @@ class Report:
                 "least one of its signers was honest and had a working computer, but nobody can tell from here who holds the "
                 "signing keys."
             )
-        if self.disputed:
-            lines.append(
-                f"Disputed: {_plural(self.disputed, 'result')} of these. Another volunteer returned something else, and the "
-                "hub overruled that."
-            )
         if hub_only := self.count("hub_only"):
             lines.append(f"Resting on the word of the hub alone: {_plural(hub_only, 'result')}.")
+        if self.disputed:
+            lines.append(
+                f"Disputed: {_plural(self.disputed, 'result')} of these. A volunteer signed something else, and the hub "
+                "overruled that."
+            )
         if unchecked := self.count("unchecked"):
             lines.append(f"Not checked, because this computer could not do it: {_plural(unchecked, 'result')}.")
         if self.verdict != "proven" and not self.hub_confirmed:
@@ -244,9 +244,12 @@ class Verifier:
             raise VerificationFailed(f"this bundle is from hub {index.hub}, not from {self._hub_key}")
 
         # 2. The hub's signature on the log, and the log hashes behind it.
-        checkpoint = Checkpoint.verify(bundle.read("checkpoint"), index.hub)
+        note = bundle.read("checkpoint")
+        checkpoint = Checkpoint.verify(note, index.hub)
         if checkpoint.origin != index.hub:
             raise VerificationFailed("the checkpoint belongs to another log")
+        if not Checkpoint.has_only_the_hubs_signature(note):
+            raise VerificationFailed("the checkpoint carries another signature, which nobody has checked")
         leaves = _Leaves(bundle.read("leaves"), checkpoint.size)
         if leaves.root(leaves.size) != checkpoint.root:
             raise VerificationFailed("the log hashes do not match the signed checkpoint")
@@ -256,6 +259,8 @@ class Verifier:
         # somebody who reads the whole log.
         if retracted_digest(index.retracted) != checkpoint.retracted:
             raise VerificationFailed("the list of retractions does not match the signed checkpoint")
+        if not all(0 <= number < checkpoint.size for number in index.retracted):
+            raise VerificationFailed("the hub retracted something that is not in its log")
 
         # 4. Every entry we rely on is really in the log.
         entries = {}
@@ -298,7 +303,7 @@ class Verifier:
         for node in graph.sinks:
             for name, digest in sorted(receipts[node].outcome.outputs.items()):
                 report.results.append(FinalOutput(node, name, digest, self._store.size(digest)))
-        report.disputed = sum(1 for node in self._disputed if report.levels[node] == "signed")
+        report.disputed = sum(1 for node in self._disputed if report.levels[node] in ("signed", "hub_only"))
         if set(report.levels.values()) <= INDEPENDENT:
             report.verdict = "proven"
         elif report.count("hub_only", "unchecked") or not report.hub_confirmed:

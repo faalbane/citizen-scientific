@@ -26,6 +26,7 @@ from csci.worker.witness import LogTampered, Witness
 from tests.conftest import shared_engine
 from tests.evidence.conftest import Bench
 from tests.evidence.forge import OTHER_HUB, SMALL, TRACE, Parts, chain, factoring, u32
+from tests.evidence.test_forgery import sloppy
 from tests.hub.world import World, outcome_with
 
 Result = tuple[Outcome, list[bytes]]
@@ -187,6 +188,10 @@ def test_no_vote_can_spoil_the_record(scene: Scene) -> None:
     for changes in POISON.values():
         with pytest.raises(HubError):
             scene.hub.vote(mallory.id, grant.lease, scene.ballot(mallory, grant, outcome, **changes))
+    honest = scene.ballot(mallory, grant, outcome)
+    misspelled = honest.vote.model_copy(update={"signature": sloppy(honest.vote.signature)})
+    with pytest.raises(HubError):
+        scene.hub.vote(mallory.id, grant.lease, honest.model_copy(update={"vote": misspelled}))
     # An old view is fine. She may have been offline.
     scene.hub.vote(mallory.id, grant.lease, scene.ballot(mallory, grant, outcome, log=EMPTY_VIEW))
     scene.finish(run, scene.join("alice", approved=True))

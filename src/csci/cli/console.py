@@ -20,6 +20,8 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, Final, Literal, TextIO
 
+from csci.text import blanked
+
 Style = Literal["plain", "bold", "red", "green", "yellow"]
 _CODES: Final[dict[Style, str]] = {"bold": "1", "red": "31", "green": "32", "yellow": "33"}
 
@@ -31,7 +33,7 @@ _LOG_SECONDS: Final = 10.0
 
 def clean(text: str) -> str:
     """``text`` as one line that a terminal shows and does not obey."""
-    return "".join(char if char.isprintable() else " " for char in text)
+    return blanked(text)
 
 
 class PlainFormatter(logging.Formatter):

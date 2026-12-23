@@ -20,6 +20,7 @@ from csci.model import CertificatePolicy, Node, Outcome, Unit
 from csci.runtime import sandbox
 from csci.runtime.engine import Diagnostics
 from csci.runtime.errors import HostError
+from csci.text import made_plain
 
 DEFAULT_WALL_SECONDS: Final = 24 * 3600.0
 
@@ -65,7 +66,7 @@ def describe_failure(outcome: Outcome) -> str:
 def last_words(stderr: bytes, lines: int = 5) -> str:
     """The end of a program's error output, safe to print."""
     text = stderr[-4000:].decode("utf-8", "replace").strip().splitlines()[-lines:]
-    return "\n".join("".join(char if char.isprintable() else " " for char in line)[:300] for line in text)
+    return "\n".join(made_plain(line, 300) for line in text)
 
 
 def _run_node(

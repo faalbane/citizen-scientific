@@ -11,8 +11,6 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Final
 
-from pydantic import ValidationError
-
 from csci.blobs import BlobStore
 from csci.bundle import Bundle, BundleError, BundleIndex, export_bundle
 from csci.cli.console import Console, Style
@@ -74,8 +72,8 @@ def _remembered_key(path: Path, console: Console) -> str | None:
     """The key of the bundle's hub, if this computer has come to trust that hub at some address."""
     try:
         with closing(Bundle(path)) as bundle:
-            hub = BundleIndex.from_wire(bundle.json("bundle.json")).hub
-    except (BundleError, ValidationError):
+            hub = bundle.parse("bundle.json", BundleIndex.from_wire).hub
+    except BundleError:
         return None  # the verification will say what is wrong with it
     pins = pinned_hubs().path
     known: dict[str, str] = json.loads(pins.read_text(encoding="utf-8")) if pins.exists() else {}

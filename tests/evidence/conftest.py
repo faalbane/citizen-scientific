@@ -102,8 +102,8 @@ SENTENCES: list[tuple[str, Callable[..., bool]]] = [
         lambda f, n: n == len(f.signed) > 0,
     ),
     (
-        r"Disputed: (\d+) results? of these\. Another volunteer returned something else, and the hub overruled that\.",
-        lambda f, n: n == len(f.disputed & f.signed) > 0,
+        r"Disputed: (\d+) results? of these\. A volunteer signed something else, and the hub overruled that\.",
+        lambda f, n: n == len(f.disputed & (f.signed | f.hub_only)) > 0,
     ),
     (r"Resting on the word of the hub alone: (\d+) results?\.", lambda f, n: n == len(f.hub_only) > 0),
     (

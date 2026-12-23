@@ -125,7 +125,7 @@ def test_webassembly_alone_has_to_be_accepted_explicitly(cli: Cli, world: World,
 def test_too_little_memory_is_refused(cli: Cli) -> None:
     result = cli("work", "http://127.0.0.1:1", "--memory", "100M")
     assert result.status == 2
-    assert "offer at least 512.0 MiB" in result.err
+    assert "offer at least 320.0 MiB" in result.err
 
 
 def test_the_defaults_leave_room_for_the_owner(monkeypatch: pytest.MonkeyPatch) -> None:

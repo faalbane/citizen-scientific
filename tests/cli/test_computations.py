@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -152,7 +153,7 @@ def test_a_busy_hub_gets_time(cli: Cli, world: World, graph: Path, monkeypatch: 
     monkeypatch.setattr(HubClient, "upload", crowded)
     monkeypatch.setattr(computations.time, "sleep", naps.append)
     assert cli("submit", graph, "--yes").status == 0
-    assert naps == [1, 1]
+    assert [nap for nap in naps if nap >= 1] == [1, 1], "shorter ones are the hub's"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
@@ -168,6 +169,9 @@ def test_interrupting_a_large_upload(cli: Cli, world: World, graph: Path, monkey
     monkeypatch.setattr(HubClient, "upload", endless)
     result = cli("submit", graph, "--yes")
     assert (result.status, result.err.splitlines()[-1]) == (130, "Interrupted.")
+    deadline = time.monotonic() + 30
+    while not stopped and time.monotonic() < deadline:  # the thread that sends it may need another moment
+        time.sleep(0.01)
     assert stopped and all(stopped)
     assert world.rows("SELECT * FROM runs") == []
 

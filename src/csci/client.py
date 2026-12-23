@@ -27,6 +27,7 @@ from csci.canonical import CanonicalError, digest_bytes, digest_hex, parse_json
 from csci.identity import Identity, short_id
 from csci.model import Model
 from csci.protocol import HubInfo
+from csci.text import is_plain, made_plain
 from csci.transport import H_HUB_SIGNATURE, H_NONCE, Question, body_hash, new_nonce, sign_request, verify_response
 
 MAX_ANSWER_BYTES: Final = 256 * 2**20
@@ -108,7 +109,7 @@ def normalise_url(url: str, *, allow_http: bool = False) -> str:
         url = ("http://" if _is_local(urlsplit(f"//{url}").hostname or "") else "https://") + url
     parts = urlsplit(url)
     host, port = parts.hostname or "", parts.port  # .port raises ValueError if it is not a port
-    plain = host.isprintable() and " " not in host and "@" not in parts.netloc
+    plain = is_plain(host) and " " not in host and "@" not in parts.netloc
     if parts.scheme not in ("http", "https") or not host or not plain or parts.query or parts.fragment:
         raise ValueError(f"{url!r} is not a hub address")
     if parts.path.strip("/"):
@@ -361,7 +362,7 @@ def _arriving(response: httpx.Response, cancel: threading.Event | None = None) -
 
 def printable(text: str, limit: int = 500) -> str:
     """Text from somebody else, made safe to show in a terminal."""
-    return "".join(char if char.isprintable() else " " for char in text)[:limit].strip()
+    return made_plain(text, limit)
 
 
 def known_hubs(directory: Path) -> KnownHubs:

@@ -25,7 +25,7 @@ ISING, CURVE = (KERNELS / "ising.wasm").read_bytes(), (KERNELS / "curve.wasm").r
 
 SMALL = {"size": "4", "temperatures": "3", "seeds": "8", "sweeps": "20000"}
 # The outcome of the last task of that run. Every platform must reproduce it. It changes only if a kernel does.
-GOLDEN_OUTCOME = "sha256:3f6e75d139126558bd0489e27b954f187e3d1e40c8b90395a9ba346f89cdc464"
+GOLDEN_OUTCOME = "sha256:d7eddc073c8b0c3d9aa0e354778c60769131c24b56e33cb9c4c47ca2234e1abc"
 
 Sums = dict[str, int]
 

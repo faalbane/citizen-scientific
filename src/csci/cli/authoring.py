@@ -98,7 +98,7 @@ def run(args: argparse.Namespace, console: Console) -> int:
     graph, plan = load(args)
     if args.output is not None:
         args.output.mkdir(parents=True, exist_ok=True)  # if this is impossible, better to know before computing
-    jobs = args.jobs or _default_jobs(plan, graph)
+    jobs = args.jobs or _default_jobs(plan, lambda digest: len(graph.blobs[digest]))
     tell = console.note if args.json else console.say
     tell(f"{plan.manifest.title}: {plural(len(plan.order), 'task')}, {jobs} at a time")
     started = time.monotonic()
@@ -122,10 +122,9 @@ def run(args: argparse.Namespace, console: Console) -> int:
     return FINE if all(result.state == "done" for result in results.values()) else BAD
 
 
-def _default_jobs(plan: Plan, graph: Graph) -> int:
+def _default_jobs(plan: Plan, size: Callable[[str], int]) -> int:
     """One task per core, but no more than fit into memory together should each use all it may."""
-    kernels = {name: len(graph.blobs[kernel.digest]) for name, kernel in plan.manifest.kernels.items()}
-    largest = max(memory_needed(node.limits, kernels[node.kernel]) for node in plan.nodes.values())
+    largest = max(memory_needed(node.limits, size(node.kernel)) for node in plan.nodes.values())
     return max(1, min(usable_cores(), total_memory() // largest))
 
 

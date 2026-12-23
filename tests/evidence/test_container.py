@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import random
 import shutil
 import stat
@@ -10,6 +11,7 @@ import struct
 import tracemalloc
 import warnings
 import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Callable
 from contextlib import closing
@@ -18,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from csci.blobs import BlobStore
-from csci.bundle import Bundle, BundleError, export_bundle
+from csci.bundle import Bundle, BundleError, _end_of_archive, _Member, export_bundle, write_archive
 from csci.canonical import digest_bytes, digest_hex
 from csci.verify import verify_bundle
 from tests.evidence.conftest import Bench
@@ -38,8 +40,9 @@ def path(tmp_path: Path) -> Path:
 
 
 def member(name: str, **fields: object) -> zipfile.ZipInfo:
-    info = zipfile.ZipInfo(name)
+    info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
     info.compress_type = zipfile.ZIP_DEFLATED
+    info.create_system, info.external_attr = 3, 0o644 << 16
     for field, value in fields.items():
         setattr(info, field, value)
     return info
@@ -121,6 +124,50 @@ def hide_between(data: bytes) -> bytes:
     return data[:start] + hidden + data[start : end + 16] + moved + data[end + 20 :]
 
 
+def rebuilt(name: str, change: Callable[[bytes], tuple[int, int, int, bytes]]) -> Callable[[bytes], bytes]:
+    """The archive with other content for one member: method, checksum, declared size and the bytes in the file.
+
+    Everything around it is as it should be, so that only the content can give it away.
+    """
+
+    def edit(data: bytes) -> bytes:
+        out, directory = bytearray(), bytearray()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            infos = archive.infolist()
+            for info in infos:
+                start = info.header_offset + 30 + len(info.filename)
+                packed = data[start : start + info.compress_size]
+                method, crc, size = info.compress_type, info.CRC, info.file_size
+                if info.filename == name:
+                    method, crc, size, packed = change(archive.read(info))
+                header, entry = _Member(info.filename, method, crc, len(packed), size).surroundings(len(out))
+                out += header + packed
+                directory += entry
+        return bytes(out + directory + _end_of_archive(len(infos), len(directory), len(out)))
+
+    return edit
+
+
+def deflated(data: bytes, last: bool = True) -> bytes:
+    packer = zlib.compressobj(wbits=-15)
+    return packer.compress(data) + packer.flush(zlib.Z_FINISH if last else zlib.Z_FULL_FLUSH)
+
+
+def two_directories(forged: bytes) -> Callable[[bytes], bytes]:
+    """The record for large archives leads to the honest directory, and the one for small archives to a forged one."""
+
+    def edit(honest: bytes) -> bytes:
+        directory = honest.index(b"PK\1\2")
+        count, size = struct.unpack("<HI", honest[-12:-6])
+        large = struct.pack("<4sQ2H2L4Q", b"PK\6\6", 44, 45, 45, 0, 0, count, count, size, directory)
+        large += struct.pack("<4sLQL", b"PK\6\7", 0, directory + size, 1)
+        # The forged archive goes in between, and its own end record comes last.
+        moved = struct.pack("<I", directory + size + struct.unpack("<I", forged[-6:-2])[0])
+        return honest[: directory + size] + forged[:-22] + large + forged[-22:-6] + moved + b"\0\0"
+
+    return edit
+
+
 LARGE = struct.pack("<I", 2**32 - 16)
 AMBIGUOUS: dict[str, Callable[[bytes], bytes]] = {
     "data after the end": lambda data: data + b"more",
@@ -136,6 +183,42 @@ AMBIGUOUS: dict[str, Callable[[bytes], bytes]] = {
     "a checksum that its own header does not confirm": with_field("leaves", 16, b"\x01"),
     "a symbolic link": with_field("manifest.json", 38, struct.pack("<I", (stat.S_IFLNK | 0o777) << 16)),
     "a device": with_field("manifest.json", 38, struct.pack("<I", (stat.S_IFBLK | 0o777) << 16)),
+    "another time": with_field("manifest.json", 12, b"\x01"),
+    "another disk": with_field("manifest.json", 34, b"\x01"),
+    "another system": with_field("manifest.json", 5, b"\x00"),
+    "another number of members": lambda data: data[:-14] + b"\x01\x00" + data[-12:],
+    "another number of disks": lambda data: data[:-18] + b"\x01" + data[-17:],
+    "a second directory": lambda data: two_directories(data)(data),
+    # Java reads as much as is there. Others say that something is wrong, and unpack it nevertheless.
+    "more in a stored member than it says": rebuilt(
+        "checkpoint", lambda data: (0, zlib.crc32(data), len(data), data + b"erratum: ...")
+    ),
+    "less in a stored member than it says": rebuilt(
+        "checkpoint", lambda data: (0, zlib.crc32(data), len(data), data[:-1])
+    ),
+    "bytes behind the compressed content": rebuilt(
+        "checkpoint", lambda data: (8, zlib.crc32(data), len(data), deflated(data) + b"erratum: ...")
+    ),
+    "a second compressed content": rebuilt(
+        "checkpoint", lambda data: (8, zlib.crc32(data), len(data), deflated(data) + deflated(b"erratum: ..."))
+    ),
+    "more compressed content than it says": rebuilt(
+        "checkpoint", lambda data: (8, zlib.crc32(data), len(data), deflated(data + b"erratum: ..."))
+    ),
+}
+DAMAGED: dict[str, Callable[[bytes], bytes]] = {
+    "less compressed content than it says": rebuilt(
+        "checkpoint", lambda data: (8, zlib.crc32(data), len(data), deflated(data[:-1]))
+    ),
+    "compressed content without an end": rebuilt(
+        "checkpoint", lambda data: (8, zlib.crc32(data), len(data), deflated(data, last=False))
+    ),
+    "another checksum": rebuilt("checkpoint", lambda data: (8, zlib.crc32(data) ^ 1, len(data), deflated(data))),
+    "another checksum of a stored member": rebuilt(
+        "checkpoint", lambda data: (0, zlib.crc32(data) ^ 1, len(data), data)
+    ),
+    "nothing at all": rebuilt("checkpoint", lambda data: (8, zlib.crc32(data), len(data), b"")),
+    "no compressed content": rebuilt("checkpoint", lambda data: (8, zlib.crc32(data), len(data), b"\xff" * 9)),
 }
 
 
@@ -146,6 +229,29 @@ def test_archives_that_other_programs_read_differently(bench: Bench, parts: Part
     assert REPACKED in bench.verify(path).problems[0]
     path.write_bytes(honest)
     assert verify_bundle(path).verdict == "proven", "the test itself broke nothing else"
+
+
+@pytest.mark.parametrize("trick", DAMAGED)
+def test_content_that_is_not_what_the_archive_says(bench: Bench, parts: Parts, path: Path, trick: str) -> None:
+    path.write_bytes(DAMAGED[trick](parts.write(path).read_bytes()))
+    assert bench.verify(path).problems[0].startswith(("checkpoint is damaged", "this file was changed"))
+
+
+def test_members_that_are_not_compressed(bench: Bench, parts: Parts, path: Path) -> None:
+    """Nobody gains anything from refusing them."""
+    data = parts.write(path).read_bytes()
+    for name, _ in parts.members():
+        data = rebuilt(name, lambda content: (0, zlib.crc32(content), len(content), content))(data)
+    path.write_bytes(data)
+    assert verify_bundle(path).verdict == "proven"
+
+
+def test_sizes_that_do_not_fit_into_their_fields(bench: Bench, parts: Parts, path: Path) -> None:
+    members = [(member("leaves", extra=struct.pack("<2H2Q", 1, 16, 2**40, 2**40)), b"")]
+    data = pack(path, [*members, *(item for item in parts.members() if item[0] != "leaves")]).read_bytes()
+    entry = data.index(b"PK\1\2")
+    path.write_bytes(data[: entry + 20] + b"\xff" * 8 + data[entry + 28 :])
+    assert REPACKED in bench.verify(path).problems[0]
 
 
 @pytest.mark.parametrize(
@@ -221,7 +327,7 @@ def test_a_bomb_that_says_it_is_small(parts: Parts, path: Path) -> None:
     with closing(Bundle(path)) as bundle:
         tracemalloc.start()
         try:
-            with pytest.raises(BundleError, match="leaves is damaged: Bad CRC-32"):
+            with pytest.raises(BundleError, match="changed or packed again"):
                 bundle.read("leaves")
             assert tracemalloc.get_traced_memory()[1] < 10**6
         finally:
@@ -248,10 +354,13 @@ def test_a_full_disk_is_nobodys_fault(parts: Parts, path: Path, monkeypatch: pyt
 def test_bundles_beyond_two_gigabytes(bench: Bench, path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Such archives need an extra field for the position of a member. Tested with a smaller limit instead."""
     parts = Forge().run(chain(6))
-    monkeypatch.setattr("zipfile.ZIP64_LIMIT", 2 * max(len(data) for _, data in parts.members()))
+    limit = 2 * max(len(data) for _, data in parts.members())
+    monkeypatch.setattr("zipfile.ZIP64_LIMIT", limit)
+    monkeypatch.setattr("csci.bundle._ZIP64_LIMIT", limit)
     with zipfile.ZipFile(parts.write(path)) as archive:
         assert any(info.extra for info in archive.infolist())
     assert bench.verify(parts).verdict == "proven"
+    assert archive_by_csci(parts.members()) == path.read_bytes()
 
 
 # --- documents ----------------------------------------------------------------------------------------------
@@ -361,7 +470,9 @@ def test_random_damage(path: Path, parts: Parts) -> None:
         verdicts[report.verdict] += 1
         assert all(problem.isprintable() for problem in report.problems)
         assert report.verdict == "failed" or content_of(path) == truth
-    assert verdicts.keys() == {"failed", "consistent"}, "some damage is harmless, such as to a time stamp"
+        if report.verdict != "failed":
+            assert path.read_bytes() == honest, "not one byte may change"
+    assert verdicts["failed"] > 550
 
 
 # --- writing ------------------------------------------------------------------------------------------------
@@ -382,6 +493,25 @@ def served(forge: Forge, parts: Parts, **changes: object) -> Served:
     summary = {"state": "succeeded", "log_index": parts.index["run"], "manifest": digest_bytes(manifest)}
     summary |= {name: value for name, value in changes.items() if "/" not in name}  # type: ignore[misc]
     return Served(forge, {**answers, RUN: summary})
+
+
+def archive_by_csci(members: Members) -> bytes:
+    file = io.BytesIO()
+    write_archive(file, members)
+    return file.getvalue()
+
+
+def test_archives_are_what_other_programs_would_have_written(path: Path, parts: Parts) -> None:
+    for members in ([], parts.members()):
+        assert archive_by_csci(members) == pack(path, members).read_bytes()
+
+
+def test_archives_with_very_many_members(path: Path) -> None:
+    """More than 65,535 need two additional records at the end."""
+    members = [(f"entries/{number}.json", b"") for number in range(70_000)]
+    assert archive_by_csci(members) == pack(path, members).read_bytes()
+    with closing(Bundle(path)) as bundle:
+        assert len(bundle.entry_indexes) == 70_000
 
 
 def test_an_exported_bundle_can_be_verified(bench: Bench, tmp_path: Path, path: Path) -> None:
@@ -431,7 +561,7 @@ def test_a_failed_export_leaves_nothing_behind(tmp_path: Path, path: Path, monke
     forge = Forge()
     hub = served(forge, forge.run(chain(1)))
     path.write_bytes(b"an older bundle")
-    monkeypatch.setattr("zipfile.ZipFile.writestr", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+    monkeypatch.setattr("csci.bundle.write_archive", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
     with pytest.raises(OSError, match="full"):
         export_bundle(hub, "chain", path, BlobStore(tmp_path / "scratch"))
     assert [file.name for file in tmp_path.iterdir() if file.is_file()] == [path.name]

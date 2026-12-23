@@ -18,18 +18,14 @@ checked, and no other program may find something else in the file than csci does
 from __future__ import annotations
 
 import errno
-import os
 import re
 import shutil
-import stat
 import struct
 import zipfile
 import zlib
-from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
-from functools import partial
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import IO, Any, Final, Literal, TypeVar
+from typing import IO, Any, Final, Literal, NamedTuple, TypeVar
 
 from pydantic import ConfigDict, Field, ValidationError
 
@@ -41,20 +37,82 @@ from csci.evidence import AcceptEntry, parse_log_entry
 from csci.model import MAX_NODES, CertificatePolicy, Digest, IdentityId, Manifest, Model, NodeId
 from csci.worker.witness import current_checkpoint
 
-T = TypeVar("T")
+M = TypeVar("M", bound=Model)
 
 MAX_BLOB_BYTES: Final = 2**30
 MAX_LEAVES_BYTES: Final = 256 * 2**20  # eight million log entries
 MAX_JSON_BYTES: Final = 64 * 2**20  # as much as a hub accepts for a whole computation
+_PIECE: Final = 2**20
 _MEMBER_RE: Final = re.compile(
     r"\A(?:bundle\.json|manifest\.json|checkpoint|leaves|entries/(?:0|[1-9][0-9]{0,14})\.json|blobs/[0-9a-f]{64})\Z"
 )
-_EPOCH: Final = (1980, 1, 1, 0, 0, 0)
-# In front of every member, followed by its name: magic, version, flags, method, time, date, CRC, compressed size, size,
-# length of the name, length of the extra fields.
-_HEADER: Final = struct.Struct("<4s5H3I2H")
-_END_BYTES: Final = 22  # the record at the end of a zip file without a comment
-_ZIP64_OFFSET: Final = b"\x01\x00\x08\x00"  # the one extra field csci needs: where a member beyond 2 GiB begins
+
+# --- the archive ----------------------------------------------------------------------------------------
+# A zip file says most things twice and tolerates a lot, so two programs can find different things in the same one. Only one
+# way to write a bundle is allowed, down to the last byte outside the compressed content.
+
+_MEMBER: Final = struct.Struct("<4s2B4H3L2H")  # in front of every member, followed by its name
+_ENTRY: Final = struct.Struct("<4s4B4H3L5H2L")  # for every member in the directory at the end, followed by its name
+_FAR: Final = struct.Struct("<2HQ")  # behind that name, if the member begins beyond two gigabytes
+_END64, _LOCATOR64 = struct.Struct("<4sQ2H2L4Q"), struct.Struct("<4sLQL")  # for large bundles
+_END: Final = struct.Struct("<4s4H2LH")
+_NEW_YEAR_1980: Final = (0, 1 << 5 | 1)  # time and date, always the same
+_REGULAR_FILE: Final = (3, 0o644 << 16)  # a Unix file, whichever system this is
+_MAX_16, _MAX_32 = 2**16 - 1, 2**32 - 1
+_ZIP64_LIMIT: Final = 2**31 - 1
+_REPACKED: Final = (
+    "this file was changed or packed again after `csci export` wrote it, and other programs might find something else in it "
+    "than csci does. Please get the original"
+)
+
+
+class _Member(NamedTuple):
+    name: str
+    method: int
+    crc: int
+    packed: int  # bytes in the file
+    size: int
+
+    def is_usual(self) -> bool:
+        stored = self.method == zipfile.ZIP_STORED and self.packed == self.size
+        return (stored or self.method == zipfile.ZIP_DEFLATED) and max(self.packed, self.size) <= _ZIP64_LIMIT
+
+    def surroundings(self, position: int) -> tuple[bytes, bytes]:
+        """What stands in front of this member if it begins at ``position``, and what about it in the directory."""
+        name, far = self.name.encode("ascii"), position > _ZIP64_LIMIT
+        about = (0, self.method, *_NEW_YEAR_1980, self.crc, self.packed, self.size, len(name))
+        extra, version = (_FAR.pack(1, 8, position), 45) if far else (b"", 20)
+        system, attributes = _REGULAR_FILE
+        offset = _MAX_32 if far else position
+        entry = _ENTRY.pack(b"PK\1\2", version, system, version, 0, *about, len(extra), 0, 0, 0, attributes, offset)
+        return _MEMBER.pack(b"PK\3\4", 20, 0, *about, 0) + name, entry + name + extra
+
+
+def _end_of_archive(count: int, size: int, start: int) -> bytes:
+    """What follows a directory of ``count`` members and ``size`` bytes that begins at ``start``."""
+    large = b""
+    if count > _MAX_16 or size > _ZIP64_LIMIT or start > _ZIP64_LIMIT:
+        large = _END64.pack(b"PK\6\6", _END64.size - 12, 45, 45, 0, 0, count, count, size, start)
+        large += _LOCATOR64.pack(b"PK\6\7", 0, start + size, 1)
+        count, size, start = min(count, _MAX_16), min(size, _MAX_32), min(start, _MAX_32)
+    return large + _END.pack(b"PK\5\6", 0, 0, count, count, size, start, 0)
+
+
+def write_archive(file: IO[bytes], members: Iterable[tuple[str, bytes]]) -> None:
+    position, count, directory = 0, 0, bytearray()
+    for count, (name, content) in enumerate(members, 1):  # noqa: B007 - needed afterwards
+        packer = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        packed = packer.compress(content) + packer.flush()
+        member = _Member(name, zipfile.ZIP_DEFLATED, zlib.crc32(content), len(packed), len(content))
+        header, entry = member.surroundings(position)
+        file.write(header)
+        file.write(packed)
+        directory += entry
+        position += len(header) + len(packed)
+    file.write(directory + _end_of_archive(count, len(directory), position))
+
+
+# --- what is in it --------------------------------------------------------------------------------------
 
 
 class BundleError(Exception):
@@ -121,58 +179,49 @@ class Bundle:
     def __init__(self, path: Path) -> None:
         self._file = path.open("rb")
         try:
-            self._zip = self._opened()
-            self._members = self._listed()
+            self._members, self._positions = self._listed()
         except BundleError:
             self._file.close()
             raise
 
     def close(self) -> None:
-        self._zip.close()
         self._file.close()
 
-    def _opened(self) -> zipfile.ZipFile:
+    def _listed(self) -> tuple[dict[str, _Member], dict[str, int]]:
+        """The members by name, and where their content begins, provided that every program would find exactly these."""
         try:
-            return zipfile.ZipFile(self._file)
+            with zipfile.ZipFile(self._file) as archive:
+                infos = archive.infolist()
         except (zipfile.BadZipFile, NotImplementedError, OSError, ValueError, OverflowError) as exc:
             raise BundleError(f"this file is not a bundle: {exc}") from exc
-
-    def _listed(self) -> dict[str, zipfile.ZipInfo]:
-        """The members by name, provided that every program that can read zip files would find exactly these.
-
-        We look up members in the list at the end of the file. Others read from the beginning, and could find something
-        there that is not on the list. Members written back to back, as by :func:`export_bundle`, leave no room for that.
-        """
-        infos = self._zip.infolist()
+        members: dict[str, _Member] = {}
         for info in infos:
-            if _MEMBER_RE.match(info.orig_filename) is None:
-                raise BundleError(f"unexpected file {info.orig_filename[:100]!r} in the bundle")
-        members = {info.orig_filename: info for info in infos}
+            name = info.orig_filename
+            if _MEMBER_RE.match(name) is None:
+                raise BundleError(f"unexpected file {name[:100]!r} in the bundle")
+            members[name] = _Member(name, info.compress_type, info.CRC, info.compress_size, info.file_size)
         if len(members) != len(infos):
             raise BundleError("the bundle contains the same file twice")
-        position, intact = 0, True
-        for info in sorted(infos, key=lambda info: info.header_offset):
-            intact = intact and info.header_offset == position and _is_plain(info) and self._has_header(info)
-            position += _HEADER.size + len(info.orig_filename) + info.compress_size
-        self._file.seek(-_END_BYTES, os.SEEK_END)
-        end = self._file.read()
-        if not intact or position != self._zip.start_dir or end[:4] != b"PK\x05\x06" or end[-2:] != b"\0\0":
-            raise BundleError(
-                "this file was changed or packed again after `csci export` wrote it, and other programs might find "
-                "something else in it than csci does. Please get the original"
-            )
-        return members
 
-    def _has_header(self, info: zipfile.ZipInfo) -> bool:
-        """Whether what stands in front of a member is what the list at the end says about it."""
-        name = info.orig_filename.encode("ascii")
-        self._file.seek(info.header_offset)
-        header = self._file.read(_HEADER.size + len(name))
-        if len(header) < _HEADER.size or not header.endswith(name):
-            return False
-        magic, _, flags, method, _, _, *sizes = _HEADER.unpack(header[: _HEADER.size])
-        expected = [info.CRC, info.compress_size, info.file_size, len(name), 0]
-        return (magic, flags, method) == (b"PK\x03\x04", 0, info.compress_type) and sizes == expected
+        # Whatever the zip module made of the file: if writing down again what it found gives the same bytes, it is right.
+        position, positions, directory = 0, {}, bytearray()
+        for name, member in members.items():
+            if not member.is_usual():
+                raise BundleError(_REPACKED)
+            header, entry = member.surroundings(position)
+            if self._bytes_at(position, len(header)) != header:
+                raise BundleError(_REPACKED)
+            positions[name] = position + len(header)
+            position = positions[name] + member.packed
+            directory += entry
+        rest = bytes(directory) + _end_of_archive(len(members), len(directory), position)
+        if self._bytes_at(position, len(rest) + 1) != rest:
+            raise BundleError(_REPACKED)
+        return members, positions
+
+    def _bytes_at(self, position: int, count: int) -> bytes:
+        self._file.seek(position)
+        return self._file.read(count)
 
     # --- contents --------------------------------------------------------------------------------------
 
@@ -189,61 +238,76 @@ class Bundle:
         if stray := sorted(self._members.keys() - expected):
             raise BundleError(f"the bundle contains {stray[0]}, which has nothing to do with this computation")
 
-    @contextmanager
-    def _open(self, name: str, limit: int) -> Iterator[tuple[IO[bytes], int]]:
-        """A member, and the most it can contain: the zip module never returns more than a member declares."""
-        info = self._members.get(name)
-        if info is None:
+    def _content(self, name: str, limit: int) -> Iterator[bytes]:
+        """A member in pieces. In the end, nothing may be left over, neither of the content nor of the bytes in the file."""
+        member = self._members.get(name)
+        if member is None:
             raise BundleError(f"the bundle is incomplete: {name} is missing")
-        if info.file_size > limit:
+        if member.size > limit:
             raise BundleError(f"{name} is unreasonably large")
-        try:
-            with self._zip.open(info) as member:
-                yield member, info.file_size
-        except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
-            raise BundleError(f"{name} is damaged: {exc}") from exc
+        size = crc = 0
+        for piece in self._unpacked(member):
+            size, crc = size + len(piece), zlib.crc32(piece, crc)
+            if size > member.size:
+                raise BundleError(_REPACKED)
+            yield piece
+        if (size, crc) != (member.size, member.crc):
+            raise BundleError(f"{name} is damaged")
+
+    def _unpacked(self, member: _Member) -> Iterator[bytes]:
+        """At most a megabyte at a time, and one byte more in total than there should be."""
+        self._file.seek(self._positions[member.name])
+        packed, left, missing = b"", member.packed, member.size + 1
+        if member.method == zipfile.ZIP_STORED:
+            while piece := self._file.read(min(left, _PIECE)):
+                left -= len(piece)
+                yield piece
+            return
+        stream = zlib.decompressobj(-zlib.MAX_WBITS)
+        while not stream.eof and missing > 0:
+            if not packed:
+                packed = self._file.read(min(left, _PIECE))
+                left -= len(packed)
+            try:
+                piece = stream.decompress(packed, min(missing, _PIECE))
+            except zlib.error as exc:
+                raise BundleError(f"{member.name} is damaged: {exc}") from exc
+            if not piece and len(stream.unconsumed_tail) == len(packed) and not stream.eof:
+                raise BundleError(f"{member.name} is damaged: it ends too early")
+            packed, missing = stream.unconsumed_tail, missing - len(piece)
+            yield piece
+        if left or packed or stream.unused_data:
+            raise BundleError(_REPACKED)
 
     def read(self, name: str) -> bytes:
-        with self._open(name, MAX_LEAVES_BYTES if name == "leaves" else MAX_JSON_BYTES) as (member, size):
-            return member.read(size + 1)
+        return b"".join(self._content(name, MAX_LEAVES_BYTES if name == "leaves" else MAX_JSON_BYTES))
 
-    def json(self, name: str) -> Any:
+    def parse(self, name: str, build: Callable[[Any], M]) -> M:
+        """What ``build``, the constructor of a model, makes of a JSON file, which must be written as it was signed."""
+        data = self.read(name)
         try:
-            return parse_json(self.read(name).decode("utf-8"))
+            document = build(parse_json(data.decode("utf-8")))
+            as_signed = document.to_canonical()
         except (CanonicalError, UnicodeDecodeError) as exc:
             raise BundleError(f"{name} is malformed: {exc}") from exc
-
-    def parse(self, name: str, build: Callable[[Any], T]) -> T:
-        """What ``build``, the constructor of a model, makes of a JSON file."""
-        try:
-            return build(self.json(name))
         except ValidationError as exc:
             raise BundleError(f"{name} is malformed: {first_problem(exc)}") from exc
+        if data != as_signed:
+            raise BundleError(f"{name} is malformed: it says something else, or in another way, than what was signed")
+        return document
 
     def unpack_blobs(self, store: BlobStore) -> None:
         """Copy every blob into ``store``, which checks each against its name."""
         names = [name for name in self._members if name.startswith("blobs/")]
-        needed, free = sum(self._members[name].file_size for name in names), shutil.disk_usage(store.root).free
+        needed, free = sum(self._members[name].size for name in names), shutil.disk_usage(store.root).free
         if needed > free:
             # Says nothing about the bundle, so it is not a BundleError.
             raise OSError(
                 errno.ENOSPC, f"checking this bundle takes {needed} bytes, and {free} are free", str(store.root)
             )
         for name in names:
-            with self._open(name, MAX_BLOB_BYTES) as (member, size):
-                digest = "sha256:" + name.removeprefix("blobs/")
-                store.put_stream(iter(partial(member.read, 1 << 20), b""), digest, size)
-
-
-def _is_plain(info: zipfile.ZipInfo) -> bool:
-    """Whether a member is a regular file: no link, no password, no comment, no second name in an extra field."""
-    return (
-        info.flag_bits == 0
-        and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-        and stat.S_IFMT(info.external_attr >> 16) in (0, stat.S_IFREG)
-        and not info.comment
-        and (not info.extra or (len(info.extra) == 12 and info.extra.startswith(_ZIP64_OFFSET)))
-    )
+            digest = "sha256:" + name.removeprefix("blobs/")
+            store.put_stream(self._content(name, MAX_BLOB_BYTES), digest, self._members[name].size)
 
 
 def needed_blobs(graph: Plan, receipts: Mapping[str, AcceptEntry]) -> set[str]:
@@ -274,12 +338,14 @@ def export_bundle(
         raise BundleError(f"the hub's answers do not make sense: {printable(reason)}") from exc
     unfinished = output.with_name(output.name + ".partial")
     try:
-        with zipfile.ZipFile(unfinished, "w") as archive:
-            for name, content in members.items():
-                info = zipfile.ZipInfo(name, _EPOCH)
-                info.compress_type = zipfile.ZIP_DEFLATED
-                info.create_system, info.external_attr = 3, 0o644 << 16  # a Unix file, whichever system this is
-                archive.writestr(info, content if isinstance(content, bytes) else scratch.get(content))
+        with unfinished.open("wb") as file:
+            write_archive(
+                file,
+                (
+                    (name, content if isinstance(content, bytes) else scratch.get(content))
+                    for name, content in members.items()
+                ),
+            )
         unfinished.replace(output)
     finally:
         unfinished.unlink(missing_ok=True)

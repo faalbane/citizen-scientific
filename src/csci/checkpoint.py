@@ -25,6 +25,7 @@ from typing import Final
 from csci.canonical import digest_object, is_digest
 from csci.identity import Identity, public_key_bytes, verify_bytes
 from csci.merkle import EMPTY_ROOT, HASH_SIZE
+from csci.text import is_plain
 
 _ED25519: Final = b"\x01"
 _SIG_PREFIX: Final = "\u2014 "  # em dash, space: fixed by the signed-note format
@@ -54,7 +55,7 @@ def _is_name(name: str) -> bool:
 
 
 def _check_origin(origin: str) -> None:
-    if not _is_name(origin) or not origin.isprintable():
+    if not _is_name(origin) or not is_plain(origin):
         raise CheckpointError(f"invalid log origin {origin[:100]!r}: must be non-empty, without spaces or '+'")
 
 
@@ -123,6 +124,13 @@ class Checkpoint:
         if size == "0" and (root, retracted) != (EMPTY_ROOT, NONE_RETRACTED):
             raise CheckpointError("an empty log has a fixed root and no retractions")
         return cls(origin, int(size), root, retracted)
+
+    @staticmethod
+    def has_only_the_hubs_signature(note: bytes) -> bool:
+        """Whether nothing else follows the text of a note that :meth:`verify` accepted, and even that is spelled as usual."""
+        last = note.decode("utf-8").partition("\n\n")[2].removesuffix("\n")
+        spelling = last.rpartition(" ")[2]
+        return "\n" not in last and base64.b64encode(_decode(spelling, "signature")).decode("ascii") == spelling
 
     def _check_signatures(self, hub_id: str, body: str, lines: list[str]) -> None:
         """Exactly one signature matters. Others may be there, from independent witnesses, but must be well-formed."""

@@ -303,7 +303,10 @@ def test_a_sandbox_that_the_system_kills(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def _groups_share_the_processor() -> bool:
     try:
-        return Path("/proc/sys/kernel/sched_autogroup_enabled").read_text(encoding="ascii").strip() == "1"
+        return (
+            sys.platform == "linux"
+            and Path("/proc/sys/kernel/sched_autogroup_enabled").read_text(encoding="ascii").strip() == "1"
+        )
     except OSError:
         return False
 

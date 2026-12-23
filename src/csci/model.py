@@ -14,6 +14,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 
 from csci.canonical import DIGEST_RE, canonical_json, digest_object, parse_json
 from csci.identity import is_identity
+from csci.text import is_plain
 
 MAX_ARGS: Final = 1024
 MAX_ARG_CHARS: Final = 65_536
@@ -299,19 +300,19 @@ _NODE_ID_RE: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 def _one_line(value: str) -> str:
     # Shown in other people's terminals and browsers, so no control characters, escape sequences or bidi tricks.
-    if not value.isprintable():
+    if not is_plain(value):
         raise ValueError("must be a single line of printable characters")
     return value
 
 
 def _paragraphs(value: str) -> str:
-    if not all(char == "\n" or char.isprintable() for char in value):
+    if not is_plain(value.replace("\n", "")):
         raise ValueError("must contain only printable characters and line breaks")
     return value
 
 
 def _web_url(value: str) -> str:
-    if not value.startswith(("https://", "http://")) or not value.isprintable() or " " in value:
+    if not value.startswith(("https://", "http://")) or not is_plain(value) or " " in value:
         raise ValueError("must be an http(s) URL")
     return value
 

@@ -67,10 +67,16 @@ def verify_bytes(identity: str, message: bytes, signature: bytes) -> bool:
 
 
 def verify_object(identity: str, kind: str, value: Any, signature_b64: str) -> bool:
-    """Check a base64 signature over a domain-separated canonical object."""
+    """Check a base64 signature over a domain-separated canonical object.
+
+    Several spellings of base64 mean the same bytes. Only the usual one is a signature here, or others who check the log
+    would come to another conclusion.
+    """
     try:
         signature = base64.b64decode(signature_b64, validate=True)
     except (binascii.Error, ValueError):
+        return False
+    if base64.b64encode(signature).decode("ascii") != signature_b64:
         return False
     return verify_bytes(identity, tagged_bytes(kind, value), signature)
 

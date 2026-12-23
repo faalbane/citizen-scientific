@@ -269,10 +269,12 @@ def test_the_warning_reaches_the_author(cli: Cli, tmp_path: Path) -> None:
 def test_tasks_side_by_side_fit_into_memory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(authoring, "usable_cores", lambda: 16)
     monkeypatch.setattr(authoring, "total_memory", lambda: 16 * 2**30)
-    assert authoring._default_jobs(small_graph(["a"], limits=Limits(memory_bytes=2**20))) == 16
-    assert authoring._default_jobs(small_graph(["a"], limits=Limits(memory_bytes=4 * 2**30))) == 3
+    small, large = (small_graph(["a"], limits=Limits(memory_bytes=memory)) for memory in (2**20, 4 * 2**30))
+    assert authoring._default_jobs(small, lambda _: 2**20) == 16
+    assert authoring._default_jobs(large, lambda _: 2**20) == 3
+    assert authoring._default_jobs(small, lambda _: 60 * 2**20) == 14, "a large kernel takes memory to compile"
     monkeypatch.setattr(authoring, "total_memory", lambda: 2**30)
-    assert authoring._default_jobs(small_graph(["a"], limits=Limits(memory_bytes=4 * 2**30))) == 1
+    assert authoring._default_jobs(large, lambda _: 2**20) == 1
 
 
 # --- interruption ---------------------------------------------------------------------------------------
