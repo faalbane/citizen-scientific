@@ -252,16 +252,16 @@ try:
     sandbox.run(unit, kernel, {}, wall_seconds=100)
     print("compiled")
 except HostError as error:
-    print(error.message.partition("(")[0])
+    print(error.message)
 print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 < sandbox.memory_needed(unit.limits, len(kernel)))
 """
     root = Path(__file__).parents[2]
     completed = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=110, cwd=root
     )
-    explanation, within_limits = completed.stdout.splitlines()
+    explanation, within_limits = completed.stdout.splitlines()  # one line: the rest of what a compiler says helps nobody
     assert explanation.startswith("the sandbox needs more than the "), completed.stderr
-    assert "a higher memory limit for the task helps" in explanation
+    assert explanation.endswith("a higher memory limit for the task helps")
     assert within_limits == "True"
 
 
