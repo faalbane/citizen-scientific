@@ -45,8 +45,8 @@ jobs:
           - { os: ubuntu-24.04, python: "3.13" }
           - { os: ubuntu-24.04-arm, python: "3.13" }
           - { os: macos-15, python: "3.13" }
-          # Hubs run on Linux and macOS. On Windows, check what a volunteer and a scientist need.
-          - { os: windows-2025, python: "3.13", tests: tests/runtime tests/examples tests/net tests/evidence tests/test_blobs.py tests/test_dag.py tests/test_kernels.py tests/test_local.py }
+          - { os: windows-2025, python: "3.11" }
+          - { os: windows-2025, python: "3.13" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +56,9 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run csci doctor
-      - run: uv run pytest ${{ matrix.tests }}
+      - name: Download CPython for the tests of Python kernels, which have no access to the network
+        run: uv run python -c "from csci import Graph; from csci.python import PythonKernel; PythonKernel(Graph('cache'))"
+      - run: uv run pytest
 
   # What people actually install: the wheel, first as a volunteer without any extras, then with a hub.
   package:

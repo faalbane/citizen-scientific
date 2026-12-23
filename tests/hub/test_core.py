@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -884,7 +885,7 @@ def test_a_long_chain_of_known_results_is_followed_in_portions(world: World, mon
     assert world.run_state(world.submit(graph)) == "succeeded"
 
 
-@pytest.mark.skipif(not Path("/proc/self/fd").exists(), reason="counts open files the Linux way")
+@pytest.mark.skipif(sys.platform != "linux", reason="counts open files the Linux way")
 def test_a_hub_that_refuses_to_open_leaves_no_file_open(world: World) -> None:
     def open_files() -> list[Path]:
         found = []

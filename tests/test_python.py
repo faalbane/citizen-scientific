@@ -67,8 +67,12 @@ def interpreter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         return
     try:
         PythonKernel(Graph("probe"))
-    except InterpreterError:
-        pytest.skip("no Python interpreter in the cache, and CSCI_TEST_PYTHON_WASI_ZIP does not name a copy")
+    except InterpreterError as missing:
+        if os.environ.get("CI"):  # nobody would notice that these tests do not run
+            raise
+        pytest.skip(
+            f"no Python interpreter in the cache, and CSCI_TEST_PYTHON_WASI_ZIP does not name a copy: {missing}"
+        )
 
 
 def execute_all(graph: Graph, monkeypatch: pytest.MonkeyPatch) -> dict[str, Execution]:

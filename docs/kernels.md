@@ -38,6 +38,7 @@ In Python, a kernel is a script: see `csci.python` and the [pi-digits example](.
 from pathlib import Path
 from csci import Graph, quorum
 
+
 def graph(limit: int = 1_000_000, parts: int = 10) -> Graph:
     g = Graph("squares", title=f"Sum of squares below {limit:,}")
     kernel = g.kernel("sum", Path(__file__).with_name("sum.wasm"))

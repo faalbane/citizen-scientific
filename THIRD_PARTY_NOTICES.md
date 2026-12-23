@@ -6,12 +6,13 @@ files ending in `.wasm`, also contain parts of the C library and the compiler ru
 | Component | License |
 |---|---|
 | [wasi-libc](https://github.com/WebAssembly/wasi-libc) | Apache 2.0 with LLVM exceptions, Apache 2.0, or MIT; used here under MIT |
-| [musl](https://musl.libc.org), inside wasi-libc | MIT |
+| [musl](https://musl.libc.org), inside wasi-libc, with mathematical functions by Sun Microsystems and Arm | MIT, and the notice of Sun |
 | [cloudlibc](https://github.com/NuxiNL/cloudlibc), inside wasi-libc | BSD-2-Clause |
 | dlmalloc by Doug Lea, inside wasi-libc | CC0 (public domain) |
-| [Zig](https://ziglang.org) compiler runtime | MIT |
+| [Zig](https://ziglang.org) compiler runtime, and what Zig replaces in the C library | MIT |
 
-Kernels you build with `csci kernel build` contain the same parts, so ship these notices with them.
+Kernels you build with `csci kernel build` contain the same parts, so ship these notices with them. If they use more of the C
+library, look into the file [COPYRIGHT](https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT) of musl for who else has written it.
 
 The Python packages that csci depends on, and the Python interpreter that `csci.python` downloads for kernels written in Python,
 are not part of this repository and come with their own licenses.
@@ -20,6 +21,7 @@ are not part of this repository and come with their own licenses.
 
 ```
 Copyright © 2005-2020 Rich Felker, et al.
+Copyright © 2017-2018 Arm Limited
 Copyright (c) Zig contributors
 
 Permission is hereby granted, free of charge, to any person obtaining
@@ -40,6 +42,18 @@ IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+## Sun Microsystems: mathematical functions in musl
+
+```
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
 ```
 
 ## MIT license: wasi-libc

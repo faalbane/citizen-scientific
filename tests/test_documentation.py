@@ -83,6 +83,8 @@ def test_versions_agree() -> None:
     assert f"wasmtime=={abi.ENGINE_VERSION}" in project["dependencies"]
     assert f"## [{csci.__version__}]" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert f"\nversion: {csci.__version__}\n" in (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    locked = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]
+    assert [item["version"] for item in locked if item["name"] == project["name"]] == [csci.__version__], "run uv lock"
     for page in ("docs/runtime.md", "CHANGELOG.md"):
         assert abi.RUNTIME_ID in (ROOT / page).read_text(encoding="utf-8")
 

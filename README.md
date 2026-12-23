@@ -44,11 +44,10 @@ sieve = graph.kernel("sieve", Path("sieve.wasm"))
 merge = graph.kernel("merge", Path("merge.wasm"))
 
 step = 1_000_000
-parts = [
-    graph.task(f"part-{n}", sieve, args=[n * step, (n + 1) * step], verify=quorum(2))
-    for n in range(10)
-]
-files = {f"in/{part.id}": part.stdout for part in parts}
+files = {}
+for n in range(10):
+    part = graph.task(f"part-{n}", sieve, args=[n * step, (n + 1) * step], verify=quorum(2))
+    files[f"in/{part.id}"] = part.stdout
 graph.task("total", merge, args=[f"/{path}" for path in files], files=files, verify=quorum(3))
 ```
 

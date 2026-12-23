@@ -356,4 +356,5 @@ def test_the_number_of_files_and_directories_ever_created_is_limited() -> None:
           (local.set $n (i32.add (local.get $n) (i32.const 1)))
           (br_if $more (i32.eqz (local.get $code))))
         (call $exit (local.get $n))))""")
-    assert run_wasm(kernel).outcome.exit_code == MAX_CREATED_ENTRIES + 1, "the first one that was refused"
+    outcome = run_wasm(kernel, fuel=10**9).outcome  # enough for a few times as many, if they were allowed
+    assert outcome.exit_code == MAX_CREATED_ENTRIES + 1, "the first one that was refused"
