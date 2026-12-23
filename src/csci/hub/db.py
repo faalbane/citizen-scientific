@@ -109,10 +109,11 @@ CREATE TABLE jobs (
     detail        TEXT,
     wanted        INTEGER NOT NULL,       -- leases that should be handed out now
     votes         INTEGER NOT NULL DEFAULT 0,
-    review        TEXT,                   -- why the referee must look: check | audit | stuck
+    review        TEXT,                   -- why the referee should look: check | audit | stuck
     outcome       TEXT,
     receipt       INTEGER,                -- log index of the acceptance
     audited       INTEGER NOT NULL DEFAULT 0,
+    referee_errors INTEGER NOT NULL DEFAULT 0,  -- times this machine itself could not run it
     created_at    REAL NOT NULL,
     changed_at    REAL NOT NULL,
     UNIQUE (unit_key, policy_key)
@@ -128,6 +129,7 @@ CREATE TABLE leases (
     network    TEXT NOT NULL,
     state      TEXT NOT NULL,             -- active | expired | voted | released | error | revoked
     detail     TEXT,
+    pool       INTEGER NOT NULL,          -- how many tasks this one was drawn from
     issued_at  REAL NOT NULL,
     expires_at REAL NOT NULL
 ) STRICT, WITHOUT ROWID;
@@ -152,7 +154,7 @@ CREATE TABLE votes (
     outcome_key TEXT NOT NULL,
     outcome     TEXT NOT NULL,
     vote        TEXT NOT NULL,            -- the signed vote, canonical
-    verdict     TEXT NOT NULL,            -- pending | accepted | rejected | void
+    verdict     TEXT NOT NULL,            -- pending | refuted | accepted | rejected | void
     received_at REAL NOT NULL,
     UNIQUE (job, worker)
 ) STRICT;
@@ -160,10 +162,11 @@ CREATE INDEX votes_by_worker ON votes (worker, verdict);
 
 -- Re-executions the referee still owes. Accepted jobs are audited in the background, never in the way.
 CREATE TABLE audits (
-    job       INTEGER PRIMARY KEY REFERENCES jobs (id),
-    reason    TEXT NOT NULL,
-    queued_at REAL NOT NULL
+    job        INTEGER PRIMARY KEY REFERENCES jobs (id),
+    priority   REAL NOT NULL,             -- 1 or more: owed, never dropped
+    not_before REAL NOT NULL
 ) STRICT;
+CREATE INDEX audits_by_priority ON audits (priority DESC, not_before);
 
 -- What may be downloaded. Everything else in the blob store is somebody's undecided claim.
 CREATE TABLE public_blobs (
@@ -194,8 +197,9 @@ CREATE TABLE retracted (
 class Database:
     """Connections to one hub database."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, durable: bool = True) -> None:
         self._path = path
+        self._durable = durable
         self._lock = threading.RLock()
         self._local = threading.local()
         self._readers: list[sqlite3.Connection] = []
@@ -209,7 +213,7 @@ class Database:
         connection.row_factory = sqlite3.Row
         # FULL: a signed checkpoint must never be served and then forgotten in a power cut. Volunteers would rightly
         # take the shorter log for rewritten history.
-        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute(f"PRAGMA synchronous = {'FULL' if self._durable else 'OFF'}")
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
 

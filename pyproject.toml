@@ -77,7 +77,11 @@ ignore = [
   "PLR2004",  # magic values: protocol constants are named where they matter
   "S603", "S607", # subprocess: every call site uses a fixed argv, never a shell
   "S101",    # asserts state internal invariants and narrow types; input validation always raises
+  "S608",    # SQL is only ever assembled from constants in this package; every value is a bound parameter
 ]
+
+[tool.ruff.lint.pycodestyle]
+max-line-length = 130 # the formatter targets 120; long strings may run over a little
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S105", "S106", "S108", "S311", "PLC0415"]
