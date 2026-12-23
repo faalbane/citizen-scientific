@@ -18,7 +18,8 @@ from csci.blobs import BlobStore
 from csci.canonical import digest_bytes
 from csci.cli import authoring
 from csci.cli.console import Console
-from csci.cli.outputs import OutputFile, as_text, show
+from csci.cli.errors import CliError
+from csci.cli.outputs import OutputFile, as_text, save, show
 from csci.dag import Plan, resolve
 from csci.loader import example_path
 from csci.local import Check, NodeResult
@@ -52,6 +53,22 @@ def test_outputs_can_be_written_to_a_directory(cli: Cli, graph: Path, tmp_path: 
     assert (tmp_path / "deep" / "results" / "total" / "stdout").read_bytes() == b"ok"
     assert f"Wrote {tmp_path / 'deep' / 'results' / 'total' / 'stdout'}" in result.out
     assert "\n  ok\n" not in result.out
+
+
+def test_names_that_this_computer_cannot_tell_apart(tmp_path: Path) -> None:
+    """For Windows and macOS, J.txt and j.txt are one file. It held the content of one of them, and both were "written"."""
+    store = BlobStore(tmp_path / "blobs")
+    files = [
+        OutputFile("density", name, store.put(name.encode()), len(name))
+        for name in ("out/J.txt", "out/j.txt", "stdout")
+    ]
+    assert len(save(store, files, tmp_path / "linux")) == 3 or sys.platform != "linux"
+    (tmp_path / "elsewhere" / "density" / "out").mkdir(parents=True)
+    (tmp_path / "elsewhere" / "density" / "out" / "J.txt").symlink_to("j.txt")
+    with pytest.raises(
+        CliError, match=r"cannot store density/out/J.txt under that name: .*J.txt now holds something else"
+    ):
+        save(store, files, tmp_path / "elsewhere")
 
 
 def test_results_of_an_earlier_computation_are_not_mixed_up_with_new_ones(

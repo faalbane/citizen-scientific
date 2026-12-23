@@ -10,6 +10,7 @@ from typing import Final
 from pydantic import TypeAdapter, ValidationError
 
 from csci.blobs import BlobStore
+from csci.canonical import digest_bytes
 from csci.cli.console import Console
 from csci.cli.errors import CliError
 from csci.cli.values import format_size, plural, some_of
@@ -67,8 +68,15 @@ def save(store: BlobStore, files: Iterable[OutputFile], directory: Path) -> list
         target = directory / _safe_path(file)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(store.get(file.digest))
-        written.append(target)
-    return written
+        written.append((file, target))
+    # On Windows and macOS, a.txt and A.txt are the same file. On Windows, so are "a" and "a.", and "nul" is none at all.
+    for file, target in written:
+        if digest_bytes(target.read_bytes()) != file.digest:
+            raise CliError(
+                f"this computer cannot store {file.label} under that name: {target} now holds something else, probably another "
+                "output whose name is nearly the same. Do this on another system, such as Linux."
+            )
+    return [target for _, target in written]
 
 
 def _safe_path(file: OutputFile) -> Path:

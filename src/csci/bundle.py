@@ -25,22 +25,22 @@ import zipfile
 import zlib
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import IO, Any, Final, Literal, NamedTuple, TypeVar
+from typing import IO, Annotated, Any, Final, Literal, NamedTuple, TypeVar
 
-from pydantic import ConfigDict, Field, ValidationError
+from pydantic import ConfigDict, FailFast, Field, ValidationError
 
 from csci.blobs import BlobStore
 from csci.canonical import CanonicalError, digest_hex, parse_json
 from csci.client import HubClient, printable
 from csci.dag import GraphError, Plan, plan
 from csci.evidence import AcceptEntry, parse_log_entry
-from csci.model import MAX_NODES, CertificatePolicy, Digest, IdentityId, Manifest, Model, NodeId
+from csci.model import MAX_NODES, CertificatePolicy, Digest, IdentityId, Manifest, Model, NodeId, at_most
 from csci.worker.witness import current_checkpoint
 
 M = TypeVar("M", bound=Model)
 
 MAX_BLOB_BYTES: Final = 2**30
-MAX_LEAVES_BYTES: Final = 256 * 2**20  # eight million log entries
+MAX_LEAVES_BYTES: Final = 2**30  # 33 million log entries
 MAX_JSON_BYTES: Final = 64 * 2**20  # as much as a hub accepts for a whole computation
 _PIECE: Final = 2**20
 _MEMBER_RE: Final = re.compile(
@@ -123,14 +123,14 @@ class BundleIndex(Model):
     schema_: Literal["csci/bundle/v1"] = Field(default="csci/bundle/v1", alias="schema")
     hub: IdentityId
     run: int = Field(ge=0)  # log index of the run entry
-    nodes: dict[NodeId, int]  # task -> log index of its receipt
-    retracted: list[int]  # every retracted log index at the checkpoint's size
+    nodes: Annotated[dict[NodeId, int], at_most(MAX_NODES)]  # task -> log index of its receipt
+    retracted: Annotated[list[int], FailFast()]  # every retracted log index at the checkpoint's size
 
 
 class Retractions(Model):
     """The hub's list of log entries that no longer stand."""
 
-    retracted: list[int]
+    retracted: Annotated[list[int], FailFast()]
 
 
 class _Answer(Model):
@@ -151,7 +151,7 @@ class _Task(_Answer):
 
 
 class _Page(_Answer):
-    nodes: list[_Task]
+    nodes: Annotated[list[_Task], FailFast()]
     next: int | None
 
 
@@ -165,8 +165,6 @@ def _blob_name(digest: str) -> str:
 
 def first_problem(error: ValidationError) -> str:
     """The first of a model's complaints, and where it is."""
-    if error.error_count() > 100_000:
-        return "nearly everything about it is wrong"  # a list of what exactly would fill this computer's memory
     problem = error.errors(include_url=False, include_input=False)[0]
     where = ".".join(str(part) for part in problem["loc"])
     message = str(problem["msg"]).removeprefix("Value error, ")
@@ -368,7 +366,7 @@ def _collect(
         nodes=receipts,
         retracted=Retractions.from_wire(client.get_json(f"/v1/log/retracted/{checkpoint.size}")).retracted,
     )
-    leaves = client.get(f"/v1/log/leaves/{checkpoint.size}")
+    leaves = client.get(f"/v1/log/leaves/{checkpoint.size}", MAX_LEAVES_BYTES)
     entries = {number: client.get(f"/v1/log/entries/{number}") for number in {summary.log_index, *receipts.values()}}
 
     client.download(summary.manifest, scratch, MAX_JSON_BYTES)

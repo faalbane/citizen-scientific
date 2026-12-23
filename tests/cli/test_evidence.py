@@ -129,6 +129,13 @@ def test_extracting_the_results(cli: Cli, bundle: Path, tmp_path: Path) -> None:
     assert result.out.index("Wrote ") < result.out.index("NOT ESTABLISHED")
 
 
+def test_results_of_another_computation_next_to_the_extracted_ones(cli: Cli, bundle: Path, tmp_path: Path) -> None:
+    (tmp_path / "out" / "chunk-7").mkdir(parents=True)
+    (tmp_path / "out" / "chunk-7" / "stdout").write_text("from another bundle")
+    result = cli("verify", bundle, "--replay", "all", "--extract", tmp_path / "out")
+    assert f"Warning: {tmp_path / 'out'} still holds results of an earlier computation: chunk-7." in result.err
+
+
 def test_the_verdict_is_given_even_if_the_results_cannot_be_written(
     cli: Cli, bundle: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

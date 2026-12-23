@@ -282,6 +282,7 @@ HONEST: Votes = lambda forge, *about: [forge.vote(who, *about) for who in (ALICE
         ({"hub": OTHER_HUB.id}, "is about something else"),
         ({"outcome": NOTHING, "worker": BOB.id}, "is not valid"),
         ({"outcome": NOTHING, "log": LogView(size=1, root=ODD_ROOT)}, "signed for a different log"),
+        ({}, "is listed as one against the result it is for"),
     ],
 )
 def test_invented_disagreement(bench: Bench, dissent: dict[str, Any], complaint: str) -> None:

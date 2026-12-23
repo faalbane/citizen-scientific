@@ -410,6 +410,24 @@ def test_false_claims_cannot_kill_a_task(world: World) -> None:
     assert world.run_state(run) == "succeeded", "the hub runs the kernel itself"
 
 
+def test_a_checker_that_errs_once_costs_an_honest_volunteer_nothing(world: World) -> None:
+    """It samples, and refuses the right result under one challenge in many. Somebody else returns the same one, and it is
+    accepted. The first volunteer was struck for that, and after three such tasks they were suspended.
+    """
+    world.truth = fold(-9)
+    run = world.submit(certificate_graph())
+    first, second = world.join("first"), world.join("second", approved=True)
+    world.work(first, fold(-9))
+    world.referee(check=lambda *_: False)
+    world.work(second, fold(-9))
+    world.referee()
+    assert world.run_state(run) == "succeeded"
+    (receipt,) = receipts(world)
+    assert {vote.attestation.worker for vote in receipt.votes} == {first.id, second.id}
+    assert receipt.dissent == []
+    assert (about(world, first, "accepted"), about(world, first, "rejected")) == (1, 0)
+
+
 def test_a_claim_that_crashes_its_checker_cannot_kill_a_task(world: World) -> None:
     """Checkers read what strangers wrote. If one overflows its stack over a claim, that says nothing about the task."""
     run = world.submit(certificate_graph())
@@ -887,11 +905,6 @@ def test_votes_are_checked_field_by_field(world: World) -> None:
     attempt("more fuel", outcome.model_copy(update={"fuel": first.unit.limits.fuel + 1}))
     attempt(
         "must list stdout and stderr", outcome.model_copy(update={"outputs": {"stdout": outcome.outputs["stdout"]}})
-    )
-    many = {f"out/{n}": outcome.outputs["stdout"] for n in range(1000)}
-    attempt(
-        "too many outputs",
-        outcome.model_copy(update={"outputs": {**many, **many, **{f"out/x{n}": other for n in range(50)}}}),
     )
     forged = world.ballot(alice, first, outcome)
     forged = forged.model_copy(update={"vote": forged.vote.model_copy(update={"signature": "A" * 86 + "=="})})

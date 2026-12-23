@@ -10,16 +10,18 @@ import re
 from collections.abc import Iterable
 from typing import Annotated, Any, Final, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 from csci.canonical import DIGEST_RE, canonical_json, digest_object, parse_json
 from csci.identity import is_identity
+from csci.runtime.abi import MAX_OUTPUT_FILES, MAX_OUTPUT_NAME
 from csci.text import is_plain
 
 MAX_ARGS: Final = 1024
 MAX_ARG_CHARS: Final = 65_536
 MAX_FILES: Final = 10_000
 MAX_GUEST_PATH: Final = 1024
+MAX_OUTPUTS: Final = MAX_OUTPUT_FILES + 2  # stdout and stderr
 MAX_FUEL: Final = 10**15
 MAX_MEMORY_BYTES: Final = 4 * 2**30  # all that a 32-bit address can name
 
@@ -61,8 +63,10 @@ def _output_name(name: str) -> str:
     if name in {"stdout", "stderr"}:
         return name
     _guest_path(name)
-    if not name.startswith("out/"):
-        raise ValueError(f"output name {name!r} must be stdout, stderr or start with out/")
+    if not name.startswith("out/") or len(name) > MAX_OUTPUT_NAME:
+        raise ValueError(
+            f"output name {name[:80]!r} must be stdout, stderr or start with out/, and have at most {MAX_OUTPUT_NAME} characters"
+        )
     return name
 
 
@@ -87,6 +91,21 @@ def check_no_path_conflicts(paths: Iterable[str]) -> None:
             parent = parent.rsplit("/", 1)[0]
             if parent in known:
                 raise ValueError(f"{parent!r} is a file, so it cannot also contain {path!r}")
+
+
+def at_most(count: int) -> BeforeValidator:
+    """Refuse an object with too many members before looking at any of them.
+
+    ``max_length`` counts them afterwards. If all of them are wrong, there are as many complaints by then, which take a hundred
+    times the memory of what somebody sent.
+    """
+
+    def check(value: object) -> object:
+        if isinstance(value, dict) and len(value) > count:
+            raise ValueError(f"there are {len(value)}, and at most {count} are allowed")
+        return value
+
+    return BeforeValidator(check)
 
 
 Digest = Annotated[str, Field(pattern=DIGEST_RE)]
@@ -135,8 +154,8 @@ class Unit(Model):
     runtime: str = Field(min_length=1, max_length=128)
     kernel: Digest
     args: list[Arg] = Field(default_factory=list, max_length=MAX_ARGS)
-    env: dict[EnvName, Arg] = Field(default_factory=dict, max_length=MAX_ARGS)
-    files: dict[InputPath, Digest] = Field(default_factory=dict, max_length=MAX_FILES)
+    env: Annotated[dict[EnvName, Arg], at_most(MAX_ARGS)] = Field(default_factory=dict, max_length=MAX_ARGS)
+    files: Annotated[dict[InputPath, Digest], at_most(MAX_FILES)] = Field(default_factory=dict, max_length=MAX_FILES)
     limits: Limits = Field(default_factory=Limits)
 
     @model_validator(mode="after")
@@ -199,7 +218,7 @@ class Outcome(Model):
     reason: Reason
     exit_code: int | None = Field(ge=0, le=2**32 - 1)
     fuel: int = Field(ge=0, le=MAX_FUEL)
-    outputs: dict[OutputName, Digest]
+    outputs: Annotated[dict[OutputName, Digest], at_most(MAX_OUTPUTS)]
 
     @model_validator(mode="after")
     def _status_matches_reason(self) -> Self:
@@ -343,8 +362,10 @@ class Node(Model):
     id: NodeId
     kernel: Digest
     args: list[Arg] = Field(default_factory=list, max_length=MAX_ARGS)
-    env: dict[EnvName, Arg] = Field(default_factory=dict, max_length=MAX_ARGS)
-    files: dict[InputPath, BlobRef | OutputRef] = Field(default_factory=dict, max_length=MAX_FILES)
+    env: Annotated[dict[EnvName, Arg], at_most(MAX_ARGS)] = Field(default_factory=dict, max_length=MAX_ARGS)
+    files: Annotated[dict[InputPath, BlobRef | OutputRef], at_most(MAX_FILES)] = Field(
+        default_factory=dict, max_length=MAX_FILES
+    )
     limits: Limits = Field(default_factory=Limits)
     policy: Policy = Field(default_factory=QuorumPolicy)
 
@@ -381,7 +402,7 @@ class Manifest(Model):
     url: Url | None = None
     contact: Line | None = None
     license: Line | None = None
-    kernels: dict[NodeId, KernelInfo] = Field(min_length=1, max_length=1000)
+    kernels: Annotated[dict[NodeId, KernelInfo], at_most(1000)] = Field(min_length=1, max_length=1000)
     nodes: list[Node] = Field(min_length=1, max_length=MAX_NODES, fail_fast=True)
 
     @property

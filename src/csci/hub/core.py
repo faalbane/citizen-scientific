@@ -30,9 +30,9 @@ from csci.hub.state import (
     policy_of,
     unit_of,
 )
-from csci.model import CertificatePolicy
+from csci.model import MAX_OUTPUTS, CertificatePolicy
 from csci.protocol import LeaseGrant, LeaseReply, LeaseRequest, RegisterRequest, ReleaseRequest, VoteRequest
-from csci.runtime.abi import MAX_OUTPUT_FILES, RUNTIME_ID
+from csci.runtime.abi import RUNTIME_ID
 
 ERROR_WORKERS: Final = 3  # computers that failed to run a task before the referee takes over
 MAX_ERRORS_PER_WORKER: Final = 2  # attempts at one task by a computer that keeps failing to run it
@@ -436,7 +436,7 @@ class Hub(Decisions):
             used, files = tx.execute(
                 "SELECT coalesce(sum(size), 0), count(*) FROM uploads WHERE lease = ? AND digest != ?", (lease, digest)
             ).fetchone()
-            if files >= MAX_OUTPUT_FILES + 2:
+            if files >= MAX_OUTPUTS:
                 raise HubError("too many files uploaded for one task")
             return int(max(unit_of(job).limits.output_bytes - used, 0))
 
@@ -508,8 +508,6 @@ class Hub(Decisions):
             raise Conflict("the attestation refers to a log this hub never had")
         if outcome.fuel > unit.limits.fuel:
             raise HubError("the outcome claims more fuel than the task allows")
-        if len(outcome.outputs) > MAX_OUTPUT_FILES + 2:
-            raise HubError("the outcome lists too many outputs")
         if isinstance(policy, CertificatePolicy):
             if outcome.certified(policy.outputs) != outcome:
                 raise HubError("a certificate result must contain exactly the certified outputs")

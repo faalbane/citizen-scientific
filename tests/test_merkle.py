@@ -13,6 +13,7 @@ from csci.merkle import (
     inclusion_proof,
     leaf_hash,
     node_hash,
+    parents,
     verify_consistency,
     verify_inclusion,
 )
@@ -57,6 +58,17 @@ def test_certificate_transparency_vectors() -> None:
     for data, root in zip(CT_INPUTS, CT_ROOTS, strict=True):
         log.append(bytes.fromhex(data))
         assert log.root().hex() == root
+
+
+def test_whole_levels_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """This is how a bundle's log is computed. The other way needs 1.7 GB for eight million entries."""
+    log = tree(300)
+    monkeypatch.setattr("csci.merkle.PORTION", 7)
+    for size in (0, 1, 2, 3, 13, 14, 15, 28, 29, 299, 300):
+        level = b"".join(log.read(0, index) for index in range(size))
+        for height in range(1, 10):
+            level = parents(level)
+            assert level == b"".join(log.read(height, index) for index in range(size >> height))
 
 
 def test_every_proof_for_small_trees() -> None:

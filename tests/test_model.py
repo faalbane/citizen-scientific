@@ -3,9 +3,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from csci.bundle import BundleIndex
 from csci.canonical import digest_bytes
+from csci.dag import checker_unit
+from csci.identity import Identity
 from csci.model import (
     MAX_FILES,
+    MAX_NODES,
+    MAX_OUTPUTS,
     BlobRef,
     CertificatePolicy,
     Checker,
@@ -16,6 +21,7 @@ from csci.model import (
     Unit,
     policy_digest,
 )
+from csci.protocol import LeaseReply
 from csci.runtime import abi
 
 D = digest_bytes(b"")
@@ -23,6 +29,40 @@ D = digest_bytes(b"")
 
 def unit(**changes: object) -> Unit:
     return Unit.from_wire({"runtime": abi.RUNTIME_ID, "kernel": D, **changes})
+
+
+def test_too_many_members_are_one_mistake_and_not_a_million() -> None:
+    """A complaint about each of them took a hundred times the memory of what somebody had sent, on hubs as well."""
+    nonsense = {f"n{number}": [] for number in range(MAX_NODES + 1)}
+    index = {"schema": "csci/bundle/v1", "hub": Identity.from_seed(b"h" * 32).id, "run": 0, "retracted": []}
+    outcome = {"status": "ok", "reason": "exit", "exit_code": 0, "fuel": 0}
+    for model, document in (
+        (Unit, {"runtime": abi.RUNTIME_ID, "kernel": D, "files": nonsense}),
+        (Unit, {"runtime": abi.RUNTIME_ID, "kernel": D, "env": nonsense}),
+        (Outcome, {**outcome, "outputs": nonsense}),
+        (LeaseReply, {"leases": [], "retry_after": 0, "drained": True, "waiting": nonsense}),
+        (BundleIndex, {**index, "nodes": nonsense}),
+        (BundleIndex, {**index, "nodes": {}, "retracted": [[]] * 1000}),
+    ):
+        with pytest.raises(ValidationError) as caught:
+            model.from_wire(document)
+        assert caught.value.error_count() == 1, model
+    outputs = {f"out/{number}": D for number in range(MAX_OUTPUTS)}
+    assert len(Outcome.from_wire({**outcome, "outputs": outputs}).outputs) == 1026
+    with pytest.raises(ValidationError, match="there are 1027, and at most 1026 are allowed"):
+        Outcome.from_wire({**outcome, "outputs": outputs | {"stdout": D}})
+
+
+def test_names_of_outputs_leave_room_for_the_checkers_prefix() -> None:
+    """With a longer one, a certificate policy could never be checked: `csci verify` ended without a verdict."""
+    checker = Checker(kernel=D)
+    longest = "out/" + "/".join(["p" * 248] * 4)
+    assert len(longest) == 999
+    policy = CertificatePolicy(checker=checker, outputs=[longest + "p"])
+    done = Outcome(status="ok", reason="exit", exit_code=0, fuel=1, outputs=dict.fromkeys(policy.outputs, D))
+    assert checker_unit(unit(), policy, done, "0" * 64).files == {f"claim/{longest}p": D}
+    with pytest.raises(ValidationError, match="at most 1000 characters"):
+        CertificatePolicy(checker=checker, outputs=[longest + "pp"])
 
 
 def test_unit_key_is_a_pure_function_of_content() -> None:

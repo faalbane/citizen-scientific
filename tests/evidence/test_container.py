@@ -339,7 +339,11 @@ def test_saying_no_to_a_million_mistakes_takes_no_time(bench: Bench, parts: Part
     nodes = b",".join(b'"!%d":0' % number for number in range(100_001))
     document = dict(parts.members())["bundle.json"].replace(b'"nodes":{', b'"nodes":{' + nodes + b",")
     report = bench.verify(with_document(parts, path, "bundle.json", document))
-    assert report.problems == ["bundle.json is malformed: nearly everything about it is wrong"]
+    there = 100_001 + len(parts.manifest["nodes"])
+    assert report.problems == [f"bundle.json is malformed: nodes: there are {there}, and at most 50000 are allowed"]
+    document = dict(parts.members())["bundle.json"].replace(b'"retracted":[', b'"retracted":[' + b"[]," * 10**6 + b"0")
+    report = bench.verify(with_document(parts, path, "bundle.json", document))
+    assert report.problems == ["bundle.json is malformed: retracted.0: Input should be a valid integer"]
 
 
 def test_a_full_disk_is_nobodys_fault(parts: Parts, path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

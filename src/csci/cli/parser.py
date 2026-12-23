@@ -372,7 +372,8 @@ file leaves something open.
         "--replay",
         type=parse_replay,
         metavar="all|N",
-        help="re-execute all tasks, or N random ones (default: as many as take about a minute)",
+        help="re-execute all tasks, or N of them (default: those that only the hub vouches for or that a volunteer disputed, "
+        "and as many others as take about a minute)",
     )
     parser.add_argument("--online", metavar="URL", help="also ask the hub whether it has retracted anything since")
     parser.add_argument(

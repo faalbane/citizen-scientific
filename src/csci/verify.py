@@ -177,17 +177,18 @@ class _Leaves:
         if len(data) != size * merkle.HASH_SIZE:
             raise VerificationFailed("the log hashes do not match the signed checkpoint")
         self.size = size
-        level = [data[start : start + merkle.HASH_SIZE] for start in range(0, len(data), merkle.HASH_SIZE)]
-        self._levels = [level]
-        while len(level) > 1:
-            level = [merkle.node_hash(level[i], level[i + 1]) for i in range(0, len(level) - 1, 2)]
-            self._levels.append(level)
+        self._levels = [data]
+        while len(self._levels[-1]) > merkle.HASH_SIZE:
+            self._levels.append(merkle.parents(self._levels[-1]))
 
     def leaf(self, index: int) -> bytes:
-        return self._levels[0][index]
+        return self._read(0, index)
+
+    def _read(self, level: int, index: int) -> bytes:
+        return self._levels[level][index * merkle.HASH_SIZE : (index + 1) * merkle.HASH_SIZE]
 
     def root(self, size: int) -> bytes:
-        return merkle.root_hash(size, lambda level, index: self._levels[level][index])
+        return merkle.root_hash(size, self._read)
 
     def show(self, view: LogView) -> bool:
         """Whether this log looked like ``view`` when it had that size."""
@@ -368,7 +369,9 @@ class Verifier:
                 )
         if any(vote.attestation.outcome != receipt.outcome.digest for vote in receipt.votes):
             raise VerificationFailed(f"a vote on task {node} is for a different result")
-        if any(vote.attestation.outcome != receipt.outcome.digest for vote in receipt.dissent):
+        if any(vote.attestation.outcome == receipt.outcome.digest for vote in receipt.dissent):
+            raise VerificationFailed(f"a vote on task {node} is listed as one against the result it is for")
+        if receipt.dissent:
             self._disputed.add(node)
         required = receipt.policy.quorum if isinstance(receipt.policy, QuorumPolicy) else 1
         return "signed" if len(receipt.votes) >= required else "hub_only"

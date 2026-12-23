@@ -229,11 +229,11 @@ def test_the_largest_possible_result_fits() -> None:
     from csci.model import Outcome
     from csci.runtime.abi import MAX_OUTPUT_FILES, MAX_OUTPUT_NAME
 
-    names = [f"out/{index:0{MAX_OUTPUT_NAME}d}"[: MAX_OUTPUT_NAME + 4] for index in range(MAX_OUTPUT_FILES)]
-    segments = ["/".join([name[start : start + 200] for start in range(0, len(name), 200)]) for name in names]
-    outputs = {name[: MAX_OUTPUT_NAME + 4]: DIGEST for name in segments} | {"stdout": DIGEST, "stderr": DIGEST}
+    long = "/".join(["out", *["x" * 198] * 5])
+    names = [f"{long[: MAX_OUTPUT_NAME - 4]}{index:04d}" for index in range(MAX_OUTPUT_FILES)]
+    outputs = dict.fromkeys(names, DIGEST) | {"stdout": DIGEST, "stderr": DIGEST}
     outcome = Outcome(status="ok", reason="exit", exit_code=0, fuel=10**15, outputs=outputs)
-    assert len(outcome.to_canonical()) + 4096 < app.RESULT_BODY
+    assert MAX_OUTPUT_FILES * MAX_OUTPUT_NAME < len(outcome.to_canonical()) + 4096 < app.RESULT_BODY
 
 
 def test_strangers_cannot_fill_the_memory_together(wire: Wire, monkeypatch: pytest.MonkeyPatch) -> None:

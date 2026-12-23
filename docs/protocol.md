@@ -50,13 +50,14 @@ under `claim/`, such as `claim/out/fold.txt` or `claim/stdout`, and the environm
 digits by whoever runs it. It accepts by succeeding.
 
 A **manifest** is `{schema: "csci/manifest/v1", runtime, name, title, description, url, contact, license, kernels, nodes}`. A node is
-`{id, kernel, args, env, files, limits, policy}`, where each file is `{blob: digest}` or `{node, output}`. A node becomes a unit once
-the outcomes of all nodes it refers to are known. Nodes must not depend on each other in a circle, and of a node with a certificate
+`{id, kernel, args, env, files, limits, policy}`, where the kernel is a digest, as in a checker, and each file is `{blob: digest}` or
+`{node, output}`. A node becomes a unit once the outcomes of all nodes it refers to are known. Nodes must not depend on each other in a circle, and of a node with a certificate
 policy, others can only read the outputs that the policy names.
 
 ### Which values are allowed
 
-Hubs and verifiers refuse everything else as malformed.
+Hubs and verifiers refuse everything else as malformed. Only `url`, `contact`, `license` and `source` may be `null`, in an outcome
+`exit_code`, and in a retraction `outcome`.
 
 | | |
 |---|---|
@@ -71,7 +72,8 @@ Hubs and verifiers refuse everything else as malformed.
 | `env` | up to 1,024. Names are up to 128 letters, digits and `_`, not beginning with a digit, and in a manifest not with `CSCI_`. Values are like arguments |
 | `files` | up to 10,000, for a checker including the claimed outputs |
 | paths of files | up to 1,024 characters: parts of 1 to 255 letters, digits, `.`, `_`, `+`, `@`, `=` and `-`, separated by `/`, but neither `.` nor `..`. The first part is not `out`, `tmp`, `dev` or `proc`, and in a manifest not `claim`. Nothing can be both a file and a directory |
-| names of outputs | `stdout`, `stderr`, or a path below `out/` |
+| names of outputs | `stdout`, `stderr`, or a path of up to 1,000 characters that begins with `out/` |
+| `outputs` of an outcome | up to 1,026 |
 | `fuel` | 1 to 10^15 |
 | `memory_bytes` | 65,536 to 2^32 |
 | `output_bytes` | 0 to 2^30 |
@@ -87,8 +89,8 @@ U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A, U+E0000 to U+E00FF, and U+F0000 to U+10F
 ## Evidence
 
 An **attestation** is `{hub, worker, unit, policy, outcome, log: {size, root}}`: the identities, the three digests, and the hub's log
-as the volunteer last verified it. The volunteer computes every digest from what it fetched and ran. A **vote** is
-`{attestation, signature}`.
+as the volunteer last verified it, with the root written like a digest (`sha256:` and hex). The volunteer computes every digest from
+what it fetched and ran. A **vote** is `{attestation, signature}`.
 
 The hub's **log** is a Merkle tree as in [RFC 6962](https://www.rfc-editor.org/rfc/rfc6962), over the prefixed form (kind
 `receipt`) of these entries:
@@ -100,7 +102,8 @@ The hub's **log** is a Merkle tree as in [RFC 6962](https://www.rfc-editor.org/r
 | `audit` | `index` of an acceptance the hub executed again with the same outcome, `audited_at` |
 | `retract` | `index` of an acceptance that was wrong, `outcome` the hub got, `reason`, `retracted_at` |
 
-`claims` is what only the hub says. It is no evidence.
+In an acceptance, `votes` are those for the accepted outcome, and `dissent` those for others. `claims` is what only the hub says. It
+is no evidence. Its `method` is `quorum`, `certificate` or `audit`.
 
 A **checkpoint** is a signed note in the format of the [C2SP](https://c2sp.org/tlog-checkpoint) transparency log ecosystem. The
 origin is the hub's identity, and one extension line commits to the retractions:
@@ -207,13 +210,14 @@ A bundle is a zip archive with these members, all of them in canonical JSON unle
 | `bundle.json` | `{schema: "csci/bundle/v1", hub, run, nodes: {id: index}, retracted}`: the hub's identity, the index of the `run` entry, the index of each task's `accept` entry, and the indexes of all retracted entries |
 | `manifest.json` | the manifest |
 | `checkpoint` | the hub's checkpoint (text), with the hub's signature and no other |
-| `leaves` | the hashes of all entries that the checkpoint covers, 32 bytes each |
+| `leaves` | the hashes of all entries that the checkpoint covers, 32 bytes each, so there can be 2^25 entries |
 | `entries/{index}.json` | the entries that `bundle.json` names, and no others |
 | `blobs/{hex digest}` | the needed files, and no others |
 
 Needed are: every kernel in the manifest's `kernels`, every input file of every task, whether it comes from the manifest or from
 another task, all outputs of tasks under a certificate policy, and all outputs of tasks that no other task reads from. Every task
-must have succeeded; there are no bundles of partial results.
+must have succeeded; there are no bundles of partial results. No blob and no list of hashes is larger than 1 GiB, and nothing else
+larger than 64 MiB.
 
 Whoever is told that a bundle is fine believes everything they find in it. So it holds nothing that was not checked, and no program
 may find something else in it than the verifier did. A zip file says most things twice, and programs differ in what they believe.
@@ -222,12 +226,13 @@ Hence there is only one valid way to write one, down to the last byte outside th
 - The members follow each other from the first byte on, then their directory in the same order, then the end, and nothing else.
 - Every member is stored or deflated, and what is deflated ends where its member ends. Flags and disk numbers are 0, times and dates
   say midnight on 1 January 1980, and there are no comments. It takes version 2.0 to extract, and it was made by the same version on
-  Unix (3), with the external attributes `0o644 << 16`.
-- CRC-32 and both sizes are given in front of the member as well as in the directory. No member is larger than 2^31 - 1 bytes.
+  Unix (3), with the external attributes `0o644 << 16` and the internal attributes 0.
+- CRC-32 and both sizes are given in front of the member as well as in the directory.
 - If a member begins beyond 2^31 - 1, its directory entry says offset 2^32 - 1, version 4.5 twice, and has the ZIP64 field with the
   real offset alone. There are no other extra fields.
 - If there are more than 65,535 members, or the directory begins beyond 2^31 - 1 or is larger than that, the end consists of the
-  ZIP64 record (56 bytes, version 4.5), its locator, and the usual record, in which numbers that do not fit are all ones.
+  ZIP64 record (56 bytes, made by and for version 4.5, on system 0), its locator, and the usual record, in which numbers that do not
+  fit are all ones.
   Otherwise it is the usual record alone.
 
 A verifier refuses anything else, also a JSON file that is not in canonical form, and checks in this order:
@@ -238,7 +243,9 @@ A verifier refuses anything else, also a JSON file that is not in canonical form
 4. that the submission is signed and names this manifest;
 5. every node, derived again from its checked predecessors: its receipt is for this work or for a success that certainly would
    have been the same under this node's limits, it was verified under the scientist's policy, and it is not retracted;
-6. all votes, for and against: signatures, distinct voters, and their views of the log, which must be older than the receipt;
+6. all votes, for and against: each names this hub and the unit and policy of its receipt. Its signature is valid. It shows the log
+   as it was before the receipt. No two are from the same identity, and none is from the hub's. Those under `votes` name the accepted
+   outcome, those under `dissent` another one;
 7. that exactly the needed files are there, each with the digest it is named after.
 
 Then it runs all checkers and as many tasks as it is told to. Before it says that something is wrong, it must have got the same

@@ -93,6 +93,9 @@ results stay valid.
 Results stay for as long as the hub does. Rejected uploads are deleted after a day. When less than `min_free_bytes` are left, the
 hub stops handing out work, which is easy to repair, instead of losing data, which is not.
 
+The log stays as well. It gets two entries for every audited result. Once there are more than 33 million, runs can no longer be
+exported, so start a new hub before that.
+
 ## Upgrading
 
 A new version of csci can come with a new runtime id. The changelog says so. Then:

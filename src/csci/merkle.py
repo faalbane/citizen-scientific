@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from typing import Final, Protocol
 
 HASH_SIZE: Final = 32
+PORTION: Final = 2**16
 EMPTY_ROOT: Final = hashlib.sha256(b"").digest()
 
 
@@ -22,6 +23,16 @@ def leaf_hash(data: bytes) -> bytes:
 
 def node_hash(left: bytes, right: bytes) -> bytes:
     return hashlib.sha256(b"\x01" + left + right).digest()
+
+
+def parents(hashes: bytes) -> bytes:
+    """The next level of a tree: one hash for every two, one after the other. A last one without a partner is left out."""
+    found, step = bytearray(), 2 * HASH_SIZE
+    whole = len(hashes) - len(hashes) % step
+    for start in range(0, whole, PORTION * step):  # because millions of small objects take a lot of memory
+        end = min(start + PORTION * step, whole)
+        found += b"".join([hashlib.sha256(b"\x01" + hashes[at : at + step]).digest() for at in range(start, end, step)])
+    return bytes(found)
 
 
 def _split(n: int) -> int:

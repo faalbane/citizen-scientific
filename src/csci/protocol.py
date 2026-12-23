@@ -7,7 +7,7 @@ from typing import Annotated, Final, Literal
 from pydantic import AfterValidator, Field
 
 from csci.evidence import Signature, Vote
-from csci.model import IdentityId, Line, Manifest, Model, NodeId, Outcome, Policy, Unit, _one_line
+from csci.model import IdentityId, Line, Manifest, Model, NodeId, Outcome, Policy, Unit, _one_line, at_most
 
 LeaseId = Annotated[str, Field(pattern=r"\A[0-9a-f]{32}\z")]
 WorkerName = Annotated[str, Field(min_length=1, max_length=40), AfterValidator(_one_line)]
@@ -52,7 +52,7 @@ class LeaseReply(Model):
     # At most what was asked for. Stop at the first bad one: describing every mistake in megabytes of rubbish takes gigabytes.
     leases: list[LeaseGrant] = Field(max_length=MAX_SLOTS, fail_fast=True)
     retry_after: int = Field(ge=0)  # seconds, when there was nothing to do
-    waiting: dict[Line, int] = Field(max_length=100)  # why not: reason -> number of tasks
+    waiting: Annotated[dict[Line, int], at_most(100)]  # why not: reason -> number of tasks
     drained: bool  # no computation is running at all
 
 

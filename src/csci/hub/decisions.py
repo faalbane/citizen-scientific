@@ -193,7 +193,8 @@ class Decisions(Graphs):
         """Make ``outcome`` the job's result, write the receipt, settle every vote and move the runs along."""
         key, now = outcome.digest, self.now()
         votes = tx.execute(_VOTES, (job["id"],)).fetchall()
-        supporters = [vote for vote in votes if vote["verdict"] == "pending" and vote["outcome_key"] == key]
+        # Whoever returned this was right, even if a checker that samples has refused it once.
+        supporters = [vote for vote in votes if vote["outcome_key"] == key]
         dissenters = [vote for vote in votes if vote not in supporters]
         for verdict, group in (("accepted", supporters), ("rejected", dissenters)):
             tx.executemany("UPDATE votes SET verdict = ? WHERE id = ?", [(verdict, vote["id"]) for vote in group])

@@ -33,7 +33,7 @@ dependencies = [
   "wasmtime==51.0.0",
   "cryptography>=43",
   "httpx>=0.27",
-  "pydantic>=2.9",
+  "pydantic>=2.11",
 ]
 
 [project.optional-dependencies]

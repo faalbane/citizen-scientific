@@ -48,8 +48,10 @@ class HubConfig(BaseModel):
 
     # --- resources ---
     min_free_bytes: int = Field(default=GIB, ge=0)
-    max_kernel_bytes: int = Field(default=64 * 2**20, ge=1)
-    max_blob_bytes: int = Field(default=GIB, ge=1)
+    max_kernel_bytes: int = Field(
+        default=64 * 2**20, ge=1, le=64 * 2**20
+    )  # volunteers and verifiers refuse anything larger
+    max_blob_bytes: int = Field(default=GIB, ge=1, le=GIB)
     trusted_proxies: tuple[Annotated[str, Field(max_length=64)], ...] = ()
 
     @field_validator("trusted_proxies")

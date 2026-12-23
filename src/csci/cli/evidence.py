@@ -15,7 +15,7 @@ from csci.blobs import BlobStore
 from csci.bundle import Bundle, BundleError, BundleIndex, export_bundle
 from csci.cli.console import Console, Style
 from csci.cli.errors import FINE, CliError
-from csci.cli.outputs import OutputFile, save
+from csci.cli.outputs import OutputFile, left_over, save
 from csci.cli.session import connected, hub_address, pinned_hubs
 from csci.cli.values import format_size
 from csci.client import HubClient, KnownHubs
@@ -58,8 +58,11 @@ def verify(args: argparse.Namespace, console: Console) -> int:
         _show_results(console, report)
     try:
         if target is not None and report.verdict != "failed":
-            for written in _extract(path, report, target):
+            files = _final_files(report)
+            for written in _extract(path, files, target):
                 (console.note if args.json else console.say)(f"Wrote {written}")
+            if files and (warning := left_over(target, files)):
+                console.warn(warning)
     finally:  # a full disk is no reason to keep the verdict, which may have taken hours, to ourselves
         if args.json:
             console.json(_as_json(report))
@@ -126,15 +129,19 @@ def _show_verdict(console: Console, report: Report) -> None:
         console.explain(line)
 
 
-def _extract(path: Path, report: Report, directory: Path) -> list[Path]:
-    """Write the final outputs. Their digests are the ones that were just verified, even if the file has changed since."""
-    files = [
+def _final_files(report: Report) -> list[OutputFile]:
+    files = (
         OutputFile(file.task, file.name, file.digest, file.size) for file in report.results if file.size is not None
-    ]
+    )
+    return [file for file in files if not file.is_noise]
+
+
+def _extract(path: Path, files: list[OutputFile], directory: Path) -> list[Path]:
+    """Write the final outputs. Their digests are the ones that were just verified, even if the file has changed since."""
     with tempfile.TemporaryDirectory(prefix="csci-extract-") as scratch, closing(Bundle(path)) as bundle:
         store = BlobStore(Path(scratch))
         bundle.unpack_blobs(store)
-        return save(store, [file for file in files if not file.is_noise], directory)
+        return save(store, files, directory)
 
 
 def _as_json(report: Report) -> dict[str, Any]:

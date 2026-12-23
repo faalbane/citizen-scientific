@@ -66,7 +66,7 @@ canonical one. Mathematical functions such as `sin` are part of the kernel, so t
 | `exit` | the kernel ended by itself; see `exit_code` |
 | `out_of_fuel`, `output_limit` | it hit that limit |
 | `memory_limit` | it needs more memory than allowed even to start |
-| `trap:…` | it crashed: `unreachable`, `memory_out_of_bounds`, `integer_division_by_zero` and so on |
+| `trap:…` | it crashed: `unreachable`, `memory_out_of_bounds`, `table_out_of_bounds`, `indirect_call_to_null`, `bad_signature`, `integer_overflow`, `integer_division_by_zero` or `bad_conversion_to_integer` |
 | `null_write` | it ended normally but wrote to the first 1,024 bytes of memory |
 | `invalid_module`, `bad_import`, `bad_export` | it is not a kernel as described above |
 | `missing_output` | it did not produce a file its verification policy names |
