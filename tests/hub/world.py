@@ -7,7 +7,7 @@ including every signature and every database transaction, is the real thing.
 from __future__ import annotations
 
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from csci import Graph, Limits
@@ -17,7 +17,7 @@ from csci.hub.config import HubConfig
 from csci.hub.core import Hub, Review
 from csci.identity import Identity
 from csci.model import CertificatePolicy, Manifest, Outcome, Unit, policy_digest
-from csci.protocol import LeaseGrant, LeaseRequest, RegisterRequest, ReleaseRequest, VoteReply, VoteRequest
+from csci.protocol import LeaseGrant, LeaseReply, LeaseRequest, RegisterRequest, ReleaseRequest, VoteRequest
 from csci.runtime.abi import RUNTIME_ID
 
 GIB = 2**30
@@ -62,11 +62,12 @@ class World:
         self.truth = truth
         if not (root / "hub.pem").exists():
             Hub.create(root, "Test hub")
-        self.config = HubConfig(min_free_bytes=0, **config)  # type: ignore[arg-type]
+        self.config = HubConfig(**{"min_free_bytes": 0, "idle_audits": False, **config})  # type: ignore[arg-type]
         self.hub = self.open()
         self.scientist = Identity.from_seed(b"s" * 32)
         self.hub.authorize(self.scientist.id, "tests")
-        self._people: dict[str, Identity] = {}
+        self.people: dict[str, Identity] = {}
+        self._networks: dict[str, str] = {}
 
     def open(self) -> Hub:
         return Hub(self.root, self.config, clock=self.clock, rng=self.rng, durable=False)
@@ -90,30 +91,38 @@ class World:
 
     # --- volunteers ------------------------------------------------------------------------------------
 
-    def join(self, name: str, *, network: str = "", approved: bool = False) -> Identity:
+    def join(self, name: str, *, network: str = "", approved: bool = False, streak: int = 0) -> Identity:
+        """A new volunteer, on a network of their own unless told otherwise. ``streak`` fakes an honest past."""
         identity = Identity.from_seed(digest_bytes(name.encode()).encode()[7:39])
-        self._people[name] = identity
-        self.hub.register(identity.id, RegisterRequest(name=name, platform="other"), network)
+        self.people[name] = identity
+        self._networks[identity.id] = network or f"network of {name}"
+        self.hub.register(identity.id, RegisterRequest(name=name, platform="other"), self._networks[identity.id])
         if approved:
             self.hub.approve(identity.id)
+        if streak:
+            with self.hub.db.write() as tx:
+                tx.execute("UPDATE workers SET streak = ?, accepted = ? WHERE id = ?", (streak, streak, identity.id))
         return identity
 
-    def lease(self, who: Identity, slots: int = 1, *, network: str = "", memory: int = 4 * GIB) -> list[LeaseGrant]:
+    def ask(self, who: Identity, slots: int = 1, *, memory: int = 4 * GIB) -> LeaseReply:
         request = LeaseRequest(slots=slots, memory_bytes=memory, runtime=RUNTIME_ID)
-        return self.hub.lease(who.id, request, network).leases
+        return self.hub.lease(who.id, request, self._networks[who.id])
 
-    def answer(self, who: Identity, grant: LeaseGrant, behaviour: Behaviour | None = None) -> VoteReply:
+    def lease(self, who: Identity, slots: int = 1, *, memory: int = 4 * GIB) -> list[LeaseGrant]:
+        return self.ask(who, slots, memory=memory).leases
+
+    def answer(self, who: Identity, grant: LeaseGrant, behaviour: Behaviour | None = None) -> None:
         """Compute (or make up) an outcome, upload it and vote for it."""
         outcome, outputs = (behaviour or self.truth)(grant.unit)
-        return self.answer_with(who, grant, outcome, outputs)
+        self.answer_with(who, grant, outcome, outputs)
 
-    def answer_with(self, who: Identity, grant: LeaseGrant, outcome: Outcome, outputs: list[bytes]) -> VoteReply:
+    def answer_with(self, who: Identity, grant: LeaseGrant, outcome: Outcome, outputs: list[bytes]) -> None:
         if isinstance(grant.policy, CertificatePolicy):
             outcome = outcome.certified(grant.policy.outputs)
         for data in outputs:
             assert len(data) <= self.hub.upload_allowance(who.id, grant.lease, digest_bytes(data))
             self.hub.uploaded(grant.lease, self.hub.blobs.put(data), len(data))
-        return self.hub.vote(who.id, grant.lease, self.ballot(who, grant, outcome))
+        self.hub.vote(who.id, grant.lease, self.ballot(who, grant, outcome))
 
     def ballot(self, who: Identity, grant: LeaseGrant, result: Outcome, /, **changes: object) -> VoteRequest:
         with self.hub.db.read() as tx:
@@ -130,10 +139,10 @@ class World:
         attestation = Attestation(**{**fields, **changes})  # type: ignore[arg-type]
         return VoteRequest(vote=Vote.sign(attestation, who), outcome=result)
 
-    def work(self, who: Identity, behaviour: Behaviour | None = None, *, network: str = "") -> int:
+    def work(self, who: Identity, behaviour: Behaviour | None = None) -> int:
         """Take and answer everything on offer. Returns how many tasks that was."""
         done = 0
-        while grants := self.lease(who, network=network):
+        while grants := self.lease(who):
             for grant in grants:
                 self.answer(who, grant, behaviour)
                 done += 1
@@ -149,14 +158,16 @@ class World:
     ) -> int:
         """Do up to ``limit`` things that are waiting for the referee."""
         done = 0
-        while done < limit and (review := self.hub.next_review()) is not None:
+        while done < limit:
+            review = self.hub.next_review("check") or self.hub.next_review("execute")
+            if review is None:
+                break
             done += 1
             if broken:
                 self.hub.review_failed(review, "simulated")
             elif review.kind == "check":
-                claim = review.claims[0]
-                valid = check(review, claim.outcome) if check else True
-                self.hub.claim_checked(review, claim, valid=valid, challenge="0" * 64)
+                for claim in review.claims:
+                    self.hub.claim_checked(review, claim, valid=check(review, claim.outcome) if check else True)
             else:
                 outcome, outputs = self.truth(review.unit)
                 for data in outputs:
@@ -167,8 +178,12 @@ class World:
         return done
 
     def pass_time(self, seconds: float) -> None:
-        self.clock.time += seconds
-        self.hub.tick()
+        """Let time go by with the hub running, as opposed to jumping ahead."""
+        while seconds > 0:
+            step = min(seconds, 20.0)
+            self.clock.time += step
+            seconds -= step
+            self.hub.tick()
 
     # --- looking ---------------------------------------------------------------------------------------
 
@@ -188,11 +203,11 @@ class World:
         return {row[0]: row[1] for row in self.rows("SELECT id, state FROM nodes WHERE run = ?", run)}
 
 
-def simple_graph(tasks: int = 1, *, name: str = "simple", **options: object) -> Graph:
+def simple_graph(tasks: int = 1, *, name: str = "simple", args: Sequence[object] = (), **options: object) -> Graph:
     graph = Graph(name)
     kernel = graph.kernel("k", b"kernel")
     for index in range(tasks):
-        graph.task(f"t{index}", kernel, args=[index], **options)  # type: ignore[arg-type]
+        graph.task(f"t{index}", kernel, args=[*map(str, args), index], **options)  # type: ignore[arg-type]
     return graph
 
 

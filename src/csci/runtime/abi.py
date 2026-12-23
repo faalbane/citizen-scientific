@@ -1,8 +1,11 @@
 """Constants that define the runtime ABI. Changing any value here changes results.
 
-``RUNTIME_ID`` names the exact semantics a unit was run under: the WASI behaviour implemented in this package
-*and* the engine's fuel schedule. It is part of every unit, hence part of every unit key. Two workers with
-different runtime ids never vote on the same unit, so an engine upgrade can never look like a cheating worker.
+``RUNTIME_ID`` names the exact semantics a unit was run under: the WASI behaviour implemented in this package, the
+engine's version and every engine setting. It is part of every unit, hence part of every unit key. Two workers with
+different runtime ids never vote on the same unit, so an upgrade can never look like a cheating worker.
+
+Any new engine version, any changed setting and any changed WASI behaviour needs a new id, even if no golden test moves.
+Fuel costs did change between engine releases that behaved identically otherwise.
 """
 
 from __future__ import annotations
@@ -10,7 +13,7 @@ from __future__ import annotations
 from typing import Final
 
 ENGINE_VERSION: Final = "51.0.0"
-RUNTIME_ID: Final = "csci-wasi-1+wasmtime-51"
+RUNTIME_ID: Final = f"csci-wasi-1+wasmtime-{ENGINE_VERSION}"
 
 WASM_PAGE: Final = 65536
 
@@ -29,6 +32,7 @@ RANDOM_FUEL_PER_BYTE: Final = 32
 MAX_OPEN_FILES: Final = 1024
 MAX_CREATED_ENTRIES: Final = 10_000
 MAX_OUTPUT_FILES: Final = 1024
+MAX_OUTPUT_NAME: Final = 1000  # leaves room for the prefix under which a checker sees the file
 MAX_PATH_BYTES: Final = 4096
 MAX_NAME_BYTES: Final = 255
 MAX_IOVECS: Final = 1024

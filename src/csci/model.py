@@ -262,16 +262,19 @@ class Checker(Model):
 
 
 class CertificatePolicy(Model):
-    """Accept an outcome once a cheap checker has validated it.
+    """Accept one volunteer's outcome once a cheap checker has validated it.
 
-    The right choice when the claim is about the *result*: "here is a fold with energy -9". It proves the result, not
-    that anybody searched hard, so credit is a flat amount fixed by the scientist.
+    The right choice when the claim is about the *result*: "here is a fold with energy -9". Half the computing of a quorum,
+    and anybody can check the result in no time.
+
+    It does not license a different computation. Volunteers sign that they ran *this* kernel, and random audits hold them
+    to it. Otherwise a lazy one could return a trivially valid answer for every seed, and a search would silently not
+    happen. A certificate shows that the result is right, not that nothing better exists.
     """
 
     mode: Literal["certificate"] = "certificate"
     checker: Checker
     outputs: list[OutputName] = Field(min_length=1, max_length=64)
-    credit: int = Field(default=1_000_000_000, ge=0, le=MAX_FUEL)
 
     @model_validator(mode="after")
     def _outputs_are_canonical(self) -> Self:

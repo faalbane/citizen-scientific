@@ -28,13 +28,17 @@ CREATE TABLE workers (
     platform      TEXT NOT NULL,          -- coarse, e.g. linux-x86_64
     status        TEXT NOT NULL,          -- active | suspended
     status_reason TEXT,
+    suspended_at  REAL,
+    proven_wrong  INTEGER NOT NULL DEFAULT 0,  -- suspended because the referee caught a shared lie
     approved      INTEGER NOT NULL DEFAULT 0,  -- vouched for by the operator
     network       TEXT NOT NULL,          -- keyed hash of the address prefix; the address itself is never stored
     memory_bytes  INTEGER NOT NULL DEFAULT 0,
     accepted      INTEGER NOT NULL DEFAULT 0,
     rejected      INTEGER NOT NULL DEFAULT 0,
-    errors        INTEGER NOT NULL DEFAULT 0,
-    fuel          INTEGER NOT NULL DEFAULT 0,  -- verified compute
+    streak        INTEGER NOT NULL DEFAULT 0,  -- accepted since the last rejection: the basis of trust
+    errors        INTEGER NOT NULL DEFAULT 0,  -- consecutive failures of this computer to run a task
+    paused_until  REAL NOT NULL DEFAULT 0,
+    megafuel      INTEGER NOT NULL DEFAULT 0,  -- verified compute, in millions of instructions
     created_at    REAL NOT NULL,
     seen_at       REAL NOT NULL
 ) STRICT, WITHOUT ROWID;
@@ -97,6 +101,7 @@ CREATE INDEX edges_by_child ON edges (run, child);
 -- Work. One job is one unit under one verification policy, shared by every run that needs it.
 CREATE TABLE jobs (
     id            INTEGER PRIMARY KEY,
+    run           TEXT NOT NULL,          -- a run that needs it, for sharing volunteers fairly between runs
     unit_key      TEXT NOT NULL,
     core_key      TEXT NOT NULL,
     policy_key    TEXT NOT NULL,
@@ -109,7 +114,7 @@ CREATE TABLE jobs (
     detail        TEXT,
     wanted        INTEGER NOT NULL,       -- leases that should be handed out now
     votes         INTEGER NOT NULL DEFAULT 0,
-    review        TEXT,                   -- why the referee should look: check | audit | stuck
+    review        TEXT,                   -- what the referee should do: check | audit | dispute | operator
     outcome       TEXT,
     receipt       INTEGER,                -- log index of the acceptance
     audited       INTEGER NOT NULL DEFAULT 0,
@@ -118,7 +123,7 @@ CREATE TABLE jobs (
     changed_at    REAL NOT NULL,
     UNIQUE (unit_key, policy_key)
 ) STRICT;
-CREATE INDEX jobs_to_lease ON jobs (votes > 0 DESC, height DESC, id) WHERE state = 'open' AND wanted > 0;
+CREATE INDEX jobs_to_lease ON jobs (run, height DESC, id) WHERE state = 'open' AND wanted > 0;
 CREATE INDEX jobs_by_state ON jobs (state, changed_at);
 CREATE INDEX jobs_by_core ON jobs (core_key, policy_key);
 
@@ -127,7 +132,7 @@ CREATE TABLE leases (
     job        INTEGER NOT NULL REFERENCES jobs (id),
     worker     TEXT NOT NULL REFERENCES workers (id),
     network    TEXT NOT NULL,
-    state      TEXT NOT NULL,             -- active | expired | voted | released | error | revoked
+    state      TEXT NOT NULL,             -- active | expired | voted | released | declined | error | revoked
     detail     TEXT,
     pool       INTEGER NOT NULL,          -- how many tasks this one was drawn from
     issued_at  REAL NOT NULL,
@@ -155,6 +160,8 @@ CREATE TABLE votes (
     outcome     TEXT NOT NULL,
     vote        TEXT NOT NULL,            -- the signed vote, canonical
     verdict     TEXT NOT NULL,            -- pending | refuted | accepted | rejected | void
+    lapsed      INTEGER NOT NULL,         -- cast under a lease that had expired
+    checked     INTEGER NOT NULL DEFAULT 0,  -- certificate claims: passed the checker
     received_at REAL NOT NULL,
     UNIQUE (job, worker)
 ) STRICT;

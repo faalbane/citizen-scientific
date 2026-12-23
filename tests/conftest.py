@@ -43,16 +43,13 @@ def run_wasm(
     **limits: int,
 ) -> engine.Execution:
     """Execute in this process, without OS isolation. Fast, for semantics tests."""
-    return engine.execute(
-        make_unit(wasm, args=args, env=env, files=files, **limits), wasm, files or {}, engine=shared_engine()
-    )
+    unit = make_unit(wasm, args=args, env=env, files=files, **limits)
+    return engine.execute(unit, wasm, files or {}, engine=shared_engine(unit.limits.memory_bytes))
 
 
 @cache
-def shared_engine() -> wasmtime.Engine:
-    # Created on first use, not at import: the engine turns CPU signals into traps, and pytest's faulthandler plugin
-    # would replace those signal handlers if it were enabled afterwards.
-    return engine.make_engine()
+def shared_engine(memory_bytes: int) -> wasmtime.Engine:
+    return engine.make_engine(memory_bytes)
 
 
 # Prints "ok" and exits 0. Stays clear of the first kilobyte, the null page.

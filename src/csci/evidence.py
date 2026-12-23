@@ -24,7 +24,6 @@ from csci.merkle import EMPTY_ROOT
 from csci.model import Digest, IdentityId, Line, Model, NodeId, Outcome, Policy, Unit
 
 Signature = Annotated[str, Field(min_length=88, max_length=88)]
-Challenge = Annotated[str, Field(pattern=r"\A[0-9a-f]{64}\z")]
 MAX_VOTES: Final = 64
 
 
@@ -100,7 +99,6 @@ class AcceptEntry(Model):
     outcome: Outcome
     votes: list[Vote] = Field(max_length=MAX_VOTES)
     dissent: list[Vote] = Field(max_length=MAX_VOTES)
-    challenge: Challenge | None = None  # what the hub's checker run used; a verifier always draws its own
     claims: Claims
 
 

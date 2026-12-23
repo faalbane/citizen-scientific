@@ -29,7 +29,35 @@ def test_golden_fuel() -> None:
     assert run_wasm(HELLO).outcome.fuel == GOLDEN_HELLO_FUEL
 
 
-GOLDEN_LOOP_FUEL, GOLDEN_COPY_FUEL, GOLDEN_HELLO_FUEL = 7001, 1005, 10008
+GOLDEN_LOOP_FUEL, GOLDEN_COPY_FUEL, GOLDEN_HELLO_FUEL = 7001, 1005, 10021
+
+
+SEGMENTS = {
+    "none": "",
+    "dense": '(data (i32.const 2048) "' + "abcd" * 500 + '")',
+    "crossing pages": '(data (i32.const 65530) "0123456789ab")',
+    "zeros": '(data (i32.const 2048) "' + "\\00" * 3000 + '")',
+    "sparse": '(data (i32.const 2048) "a") (data (i32.const 17000000) "b")',
+}
+
+
+@pytest.mark.parametrize("shape", SEGMENTS)
+def test_golden_fuel_of_memory_initialisation(shape: str) -> None:
+    """The engine once charged for this on macOS and Windows but not on Linux."""
+    module = wat(f'(module (memory (export "memory") 300) {SEGMENTS[shape]} (func (export "_start")))')
+    assert run_wasm(module).outcome.fuel == GOLDEN_SEGMENT_FUEL[shape]
+
+
+GOLDEN_SEGMENT_FUEL = {"none": 1, "dense": 2003, "crossing pages": 15, "zeros": 3003, "sparse": 6}
+
+
+def test_overdrawn_fuel_is_out_of_fuel_even_if_the_guest_finished() -> None:
+    body = "(drop (i32.const 0))" * 200
+    module = wat(f'(module {MEMORY} (func (export "_start") {body}))')
+    enough = run_wasm(module).outcome.fuel
+    outcome = run_wasm(module, fuel=enough - 100).outcome
+    assert (outcome.status, outcome.reason, outcome.fuel) == ("failed", "out_of_fuel", enough - 100)
+    assert run_wasm(module, fuel=enough + 1).outcome.status == "ok"
 
 
 def test_hello() -> None:

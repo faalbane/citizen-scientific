@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -9,30 +11,17 @@ import pytest
 from csci import Graph, Limits, certificate, quorum
 from csci.canonical import digest_bytes
 from csci.evidence import AcceptEntry, LogView, RetractEntry
-from csci.hub.core import (
-    Conflict,
-    Forbidden,
-    Gone,
-    HubError,
-    NotFound,
-    TooMany,
-    max_votes,
-    votes_needed,
-)
+from csci.hub.core import Conflict, Forbidden, Gone, HubError, NotFound, TooMany
 from csci.identity import Identity
 from csci.model import Outcome, Unit
 from csci.protocol import RegisterRequest
 from tests.hub.world import GIB, World, outcome_with, output_of, simple_graph, truth
 
-HOME, OFFICE, CAFE = "home", "office", "cafe"
+Result = tuple[Outcome, list[bytes]]
 
 
-def lie(unit: Unit) -> tuple[Outcome, list[bytes]]:
+def lie(unit: Unit) -> Result:
     return outcome_with(b"lie about " + output_of(unit))
-
-
-def another_lie(unit: Unit) -> tuple[Outcome, list[bytes]]:
-    return outcome_with(b"different lie about " + output_of(unit))
 
 
 @pytest.fixture
@@ -40,118 +29,120 @@ def world(tmp_path: Path) -> World:
     return World(tmp_path, audit_rate=0)
 
 
-def accepted_entries(world: World) -> list[AcceptEntry]:
+def entries(world: World) -> list[object]:
     with world.hub.db.read() as tx:
-        entries = [world.hub.log.entry(tx, index) for index in range(world.hub.log.size(tx))]
-    return [entry for entry in entries if isinstance(entry, AcceptEntry)]
+        return [world.hub.log.entry(tx, index) for index in range(world.hub.log.size(tx))]
+
+
+def receipts(world: World) -> list[AcceptEntry]:
+    return [entry for entry in entries(world) if isinstance(entry, AcceptEntry)]
+
+
+def about(world: World, who: Identity, column: str) -> object:
+    return world.one(f"SELECT {column} FROM workers WHERE id = ?", who.id)
 
 
 # --- agreement ------------------------------------------------------------------------------------------
 
 
-def test_votes_needed() -> None:
-    assert votes_needed(2, 0, 0) == 2
-    assert votes_needed(2, 1, 0) == 1
-    assert votes_needed(2, 2, 0) == 0
-    assert votes_needed(2, 1, 1) == 1
-    assert votes_needed(2, 2, 1) == 0
-    assert votes_needed(2, 2, 2) == 1, "a quorum must also outweigh everybody who disagrees"
-    assert votes_needed(3, 1, 4) == 4
-
-
-def test_two_established_volunteers_agree(world: World) -> None:
+def test_two_independent_established_volunteers_agree(world: World) -> None:
     run = world.submit(simple_graph())
-    alice, bob = world.join("alice", approved=True), world.join("bob")
+    alice, bob = world.join("alice", streak=9), world.join("bob", streak=9)
     assert world.work(alice) == 1
     assert world.run_state(run) == "running", "one opinion is never enough"
     assert world.work(bob) == 1
     assert world.run_state(run) == "succeeded"
-    (entry,) = accepted_entries(world)
-    assert {vote.attestation.worker for vote in entry.votes} == {alice.id, bob.id}
-    assert all(vote.is_valid() for vote in entry.votes)
-    assert entry.claims.method == "quorum"
+    (receipt,) = receipts(world)
+    assert {vote.attestation.worker for vote in receipt.votes} == {alice.id, bob.id}
+    assert all(vote.is_valid() for vote in receipt.votes)
+    assert (receipt.claims.method, receipt.claims.audited) == ("quorum", False)
 
 
-def test_a_lone_liar_is_outvoted(world: World) -> None:
-    run = world.submit(simple_graph())
-    mallory, alice, bob = (world.join(name, approved=True) for name in ("mallory", "alice", "bob"))
-    world.work(mallory, lie)
-    world.work(alice)
-    assert world.run_state(run) == "running", "a disagreement asks for more votes"
-    world.work(bob)
-    assert world.run_state(run) == "succeeded"
-    (entry,) = accepted_entries(world)
-    assert [vote.attestation.worker for vote in entry.dissent] == [mallory.id]
-    assert world.one("SELECT rejected FROM workers WHERE id = ?", mallory.id) == 1
-    assert world.one("SELECT status FROM workers WHERE id = ?", mallory.id) == "active", "one mismatch may be a glitch"
-
-
-def test_repeated_mismatches_suspend(world: World) -> None:
-    world.submit(simple_graph(3))
-    mallory, alice, bob = (world.join(name, approved=True) for name in ("mallory", "alice", "bob"))
-    world.work(mallory, lie)
-    world.work(alice)
-    world.work(bob)
-    assert world.one("SELECT status FROM workers WHERE id = ?", mallory.id) == "suspended"
-    with pytest.raises(Forbidden, match="csci doctor"):
-        world.lease(mallory)
-    world.hub.reinstate(mallory.id)
-    assert world.lease(mallory) == []
-
-
-def test_hopeless_disagreement_goes_to_the_referee(world: World) -> None:
-    run = world.submit(simple_graph())
-    liars = 0
-    while world.one("SELECT state FROM jobs") == "open":
-        liars += 1
-        world.work(world.join(f"liar{liars}", approved=True), lambda unit, n=liars: outcome_with(f"{n}".encode()))
-    # After five different answers the best case would be a majority of the ninth vote, beyond the limit of eight.
-    assert (liars, max_votes(2)) == (5, 8)
+def test_any_disagreement_is_settled_by_execution_not_by_counting(world: World) -> None:
+    run = world.submit(simple_graph(verify=quorum(3)))
+    alice = world.join("alice", approved=True)
+    grant = world.lease(alice)[0]
+    for name in ("m1", "m2"):
+        world.work(world.join(name, approved=True), lie)
+    world.answer(alice, grant)
+    assert world.one("SELECT review FROM jobs") == "dispute"
     assert world.referee() == 1
     assert world.run_state(run) == "succeeded"
-    (entry,) = accepted_entries(world)
-    assert (entry.claims.method, entry.votes, len(entry.dissent)) == ("audit", [], 5)
+    (receipt,) = receipts(world)
+    assert receipt.outcome == truth(receipt.unit)[0], "two liars against one honest volunteer still lose"
+    assert [vote.attestation.worker for vote in receipt.votes] == [alice.id]
+    assert len(receipt.dissent) == 2
+    assert about(world, alice, "rejected") == 0
 
 
-def test_deterministic_failure_is_a_result(world: World) -> None:
+def test_one_wrong_result_costs_trust_three_cost_membership(world: World) -> None:
+    world.submit(simple_graph(3))
+    unlucky, alice = world.join("unlucky", streak=50), world.join("alice", approved=True)
+    grants = world.lease(unlucky, 3)
+    world.work(alice)
+    world.answer(unlucky, grants[0], lie)
+    world.referee()
+    assert (about(world, unlucky, "rejected"), about(world, unlucky, "streak")) == (1, 0)
+    assert about(world, unlucky, "status") == "active", "it may have been a cosmic ray"
+    for grant in grants[1:]:
+        world.answer(unlucky, grant, lie)
+        world.referee()
+    assert about(world, unlucky, "status") == "suspended"
+    with pytest.raises(Forbidden, match="csci doctor"):
+        world.lease(unlucky)
+    world.hub.reinstate(unlucky.id)
+    assert world.lease(unlucky) == []
+
+
+def test_a_failure_is_confirmed_by_the_referee(world: World) -> None:
+    """Claiming that a kernel crashed takes no computing at all, so agreement on it proves nothing."""
     graph = Graph("g")
     kernel = graph.kernel("k", b"kernel")
     bad = graph.task("bad", kernel, args=["fail"])
     graph.task("after", kernel, files={"in/x": bad.stdout})
     graph.task("elsewhere", kernel)
     run = world.submit(graph)
-    alice, bob = world.join("alice", approved=True), world.join("bob")
+    alice, bob = world.join("alice", approved=True), world.join("bob", approved=True)
     world.work(alice)
     world.work(bob)
+    assert world.node_states(run) == {"bad": "scheduled", "after": "waiting", "elsewhere": "done"}
+    world.referee()
     assert world.node_states(run) == {"bad": "failed", "after": "skipped", "elsewhere": "done"}
     assert world.run_state(run) == "failed"
-    assert world.one("SELECT accepted FROM workers WHERE id = ?", alice.id) == 2, "reporting a failure is honest work"
+    assert about(world, alice, "accepted") == 2, "reporting a real failure is honest work"
 
 
 # --- trust ----------------------------------------------------------------------------------------------
 
 
-def test_newcomers_are_double_checked_at_once_when_the_referee_is_idle(world: World) -> None:
+def test_newcomers_are_checked_at_once_when_the_referee_is_idle(world: World) -> None:
     run = world.submit(simple_graph())
     for name in ("a", "b"):
         world.work(world.join(name))
-    assert world.run_state(run) == "running"
+    assert world.one("SELECT review FROM jobs") == "audit"
     assert world.referee() == 1
     assert world.run_state(run) == "succeeded"
-    assert accepted_entries(world)[0].claims.audited
+    assert receipts(world)[0].claims.audited
+
+
+def test_one_established_volunteer_does_not_vouch_for_a_newcomer(world: World) -> None:
+    world.submit(simple_graph())
+    world.work(world.join("veteran", streak=1000), lie)
+    world.work(world.join("fresh"), lie)
+    assert world.one("SELECT state FROM jobs") == "review"
 
 
 def test_newcomers_do_not_wait_for_a_busy_referee(tmp_path: Path) -> None:
-    world = World(tmp_path)
+    world = World(tmp_path, max_leases_per_newcomer=50)
     run = world.submit(simple_graph(10))
     for name in ("a", "b", "c"):
         world.work(world.join(name))
     states = list(world.node_states(run).values())
-    assert states.count("done") == 9, "one job occupies the referee, the others ask for one more vote instead"
+    assert states.count("done") == 9, "one task occupies the referee, the others take one more vote instead"
     assert world.one("SELECT count(*) FROM audits WHERE priority >= 1") == 9, "and are checked afterwards"
     world.referee()
     assert world.run_state(run) == "succeeded"
-    assert world.one("SELECT count(*) FROM jobs WHERE audited = 0") == 0
+    assert world.one("SELECT count(*) FROM jobs WHERE NOT audited") == 0
 
 
 def test_an_idle_referee_helps_out_when_no_third_opinion_is_around(world: World) -> None:
@@ -170,80 +161,116 @@ def test_colluding_newcomers_are_caught(world: World) -> None:
         world.work(colluder, lie)
     world.referee()
     assert world.run_state(run) == "succeeded"
-    (entry,) = accepted_entries(world)
-    assert entry.outcome == truth(entry.unit)[0]
+    (receipt,) = receipts(world)
+    assert receipt.outcome == truth(receipt.unit)[0]
     for colluder in colluders:
-        reason = world.one("SELECT status_reason FROM workers WHERE id = ?", colluder.id)
-        assert reason == "returned the same wrong result as another volunteer"
+        assert about(world, colluder, "status_reason") == "returned the same wrong result as another volunteer"
 
 
 def test_one_household_is_one_opinion(world: World) -> None:
     run = world.submit(simple_graph())
-    desktop, laptop = world.join("desktop", approved=True), world.join("laptop", approved=True)
-    world.work(desktop, network=HOME)
-    world.work(laptop, network=HOME)
-    assert world.run_state(run) == "running"
-    assert world.one("SELECT review FROM jobs") == "audit", "same network: confirmed by the referee, not stalled"
+    for name in ("desktop", "laptop"):
+        world.work(world.join(name, network="home", streak=100))
+    assert world.one("SELECT review FROM jobs") == "audit", "confirmed by the referee instead of stalling"
     world.referee()
     assert world.run_state(run) == "succeeded"
 
 
 def test_neighbours_get_the_same_task_only_as_a_last_resort(world: World) -> None:
     world.submit(simple_graph(2))
-    desktop, laptop = world.join("desktop"), world.join("laptop")
-    (first,) = world.lease(desktop, network=HOME)
-    (second,) = world.lease(laptop, network=HOME)
+    desktop, laptop = world.join("desktop", network="home"), world.join("laptop", network="home")
+    (first,) = world.lease(desktop)
+    (second,) = world.lease(laptop)
     assert first.unit != second.unit
-    (third,) = world.lease(laptop, network=HOME)
+    (third,) = world.lease(laptop)
     assert third.unit == first.unit
 
 
-def test_established_colluders_are_found_by_audits_and_everything_is_repaired(tmp_path: Path) -> None:
-    world = World(tmp_path, audit_rate=0.2, seed=3)
-    # Earn trust honestly first.
-    world.submit(simple_graph(40, name="warmup"))
-    colluders = [world.join(name) for name in ("m1", "m2")]
-    for colluder in colluders:
-        world.work(colluder)
+def test_an_answer_that_is_already_public_is_recomputed_not_voted_on(world: World) -> None:
+    """Otherwise three volunteers could "confirm" a wrong answer by reading it in the log."""
+    world.submit(simple_graph(verify=quorum(1)))
+    world.work(world.join("m", approved=True), lie)
+    strict = world.submit(simple_graph(name="strict", verify=quorum(3)))
+    assert world.lease(world.join("copycat", approved=True)) == []
     world.referee()
-    # Then betray it, on a graph with something downstream.
+    assert world.run_state(strict) == "succeeded"
+    assert receipts(world)[-1].outcome == truth(receipts(world)[-1].unit)[0]
+
+
+def test_audit_probability_falls_with_trust_and_pool_size(tmp_path: Path) -> None:
+    world = World(tmp_path, audit_rate=0.05, probation=3)
+
+    def priority(streak: int, pool: int, approved: int = 0) -> float:
+        return world.hub._audit_priority([{"streak": streak, "pool": pool, "approved": approved}])  # type: ignore[list-item]
+
+    assert priority(0, 256) >= 1
+    assert priority(3, 256) == 1
+    assert priority(30, 256) == pytest.approx(0.1)
+    assert priority(3000, 256) == 0.05
+    assert priority(3000, 2) >= 1, "with two tasks on offer, colluders can be sure to meet"
+    assert priority(0, 256, approved=1) == 0.05
+
+
+def collusion(world: World, honest_part: Callable[[Unit], bool] = lambda _: False) -> tuple[str, list[Identity]]:
+    """Two trusted volunteers falsify a computation of 30 parts and a total."""
     graph = Graph("target")
     kernel = graph.kernel("k", b"kernel")
     parts = [graph.task(f"part{n}", kernel, args=["part", n]) for n in range(30)]
     graph.task("total", kernel, files={f"in/{part.id}": part.stdout for part in parts})
     run = world.submit(graph)
+    colluders = [world.join(name, streak=1000) for name in ("m1", "m2")]
     for colluder in colluders:
-        world.work(colluder, lie)
-    wrong = [entry for entry in accepted_entries(world) if entry.outcome != truth(entry.unit)[0]]
-    assert len(wrong) >= 30, "two trusted colluders can fool a quorum of two"
+        world.work(colluder, lambda unit: truth(unit) if honest_part(unit) else lie(unit))
+    return run, colluders
+
+
+def test_colluders_with_a_perfect_past_are_found_and_everything_is_repaired(tmp_path: Path) -> None:
+    world = World(tmp_path, audit_rate=0.1, seed=3)
+    run, colluders = collusion(world)
+    wrong = [receipt for receipt in receipts(world) if receipt.outcome != truth(receipt.unit)[0]]
+    assert len(wrong) >= 20, "two trusted colluders do fool a quorum of two, for a while"
     honest = [world.join(name, approved=True) for name in ("alice", "bob")]
-    for _ in range(5):
+    for _ in range(4):
         world.referee()
         for volunteer in honest:
             world.work(volunteer)
-    assert all(world.one("SELECT status FROM workers WHERE id = ?", c.id) == "suspended" for c in colluders)
+    assert all(about(world, colluder, "status") == "suspended" for colluder in colluders)
     assert world.run_state(run) == "succeeded", "a running computation repairs itself"
     for unit, outcome in world.rows("SELECT unit, outcome FROM jobs WHERE state = 'accepted'"):
         assert Outcome.from_json(str(outcome)) == truth(Unit.from_json(str(unit)))[0]
     with world.hub.db.read() as tx:
-        assert len(world.hub.log.retracted(tx)) >= 30, "and every wrong result stays visible as retracted"
+        assert len(world.hub.log.retracted(tx)) == len(wrong), "and every wrong result stays visible as retracted"
+
+
+def test_doubt_spreads_to_partners_who_were_not_caught(tmp_path: Path) -> None:
+    """A ring that changes partners: catching one pair must expose everybody they ever signed a lie with."""
+    world = World(tmp_path, audit_rate=0, idle_audits=True)
+    ring = [world.join(f"m{n}", streak=1000) for n in range(4)]
+    for number, partner in enumerate(ring[1:]):
+        world.submit(simple_graph(name=f"job{number}", args=["ring", number]))
+        world.work(ring[0], lie)
+        world.work(partner, lie)
+    assert len(receipts(world)) == 3
+    world.referee(1)  # one lucky audit
+    assert [about(world, who, "status") for who in ring].count("suspended") == 2
+    assert world.one("SELECT count(*) FROM audits WHERE priority >= 2") == 2
+    world.referee(2)
+    assert [about(world, who, "status") for who in ring] == ["suspended"] * 4
 
 
 def test_a_finished_run_is_marked_retracted_and_cheap_to_repeat(tmp_path: Path) -> None:
-    world = World(tmp_path, audit_rate=1)
+    world = World(tmp_path, audit_rate=0)
     graph = Graph("g")
     kernel = graph.kernel("k", b"kernel")
     first = graph.task("first", kernel)
     graph.task("second", kernel, files={"in/x": first.stdout})
     graph.task("unrelated", kernel, args=["u"])
     run = world.submit(graph)
-    m1, m2 = world.join("m1", approved=True), world.join("m2", approved=True)
-    for colluder in (m1, m2):
-        world.work(colluder, lambda unit: lie(unit) if unit.args == [] and not unit.files else truth(unit))
-    for colluder in (m1, m2):
-        world.work(colluder)
-    assert world.run_state(run) == "succeeded"
-    world.referee()
+    colluders = [world.join(name, approved=True) for name in ("m1", "m2")]
+    while world.run_state(run) == "running":
+        for colluder in colluders:
+            world.work(colluder, lambda unit: lie(unit) if unit.args == [] and not unit.files else truth(unit))
+    audit_everything(world)
     assert world.run_state(run) == "retracted"
     again = world.submit(graph)
     assert world.node_states(again) == {"first": "done", "second": "scheduled", "unrelated": "done"}
@@ -253,30 +280,35 @@ def test_a_finished_run_is_marked_retracted_and_cheap_to_repeat(tmp_path: Path) 
     assert world.run_state(again) == "succeeded"
 
 
-def test_an_answer_that_is_already_public_must_be_recomputed(world: World) -> None:
-    """Otherwise three volunteers could "confirm" a wrong answer by reading it in the log."""
-    world.submit(simple_graph(verify=quorum(1)))
-    world.work(world.join("m", approved=True), lie)
-    strict = world.submit(simple_graph(name="strict", verify=quorum(3)))
-    for name in ("copy1", "copy2", "copy3"):
-        world.work(world.join(name, approved=True), lie)
-    assert world.run_state(strict) == "running"
+def audit_everything(world: World) -> None:
+    with world.hub.db.write() as tx:
+        tx.execute("INSERT INTO audits (job, priority, not_before) SELECT id, 1, 0 FROM jobs WHERE state = 'accepted'")
     world.referee()
-    assert accepted_entries(world)[-1].outcome == truth(accepted_entries(world)[-1].unit)[0]
 
 
-def test_audit_probability_falls_with_trust_and_pool_size(tmp_path: Path) -> None:
-    world = World(tmp_path, audit_rate=0.05, probation=3)
+def test_mass_disagreement_asks_the_operator_instead_of_expelling_everybody(tmp_path: Path) -> None:
+    """If one processor family computed differently, every honest owner of one would look like a colluder."""
+    world = World(tmp_path, audit_rate=0, max_suspensions_per_day=2)
+    others = [world.join(f"arm{n}", streak=100) for n in range(8)]
+    for pair in range(4):
+        world.submit(simple_graph(name=f"job{pair}", args=["pair", pair]))
+        for who in others[2 * pair : 2 * pair + 2]:
+            world.work(who, lie)
+    assert len(receipts(world)) == 4
 
-    def priority(accepted: int, pool: int, approved: int = 0) -> float:
-        return world.hub._audit_priority([{"accepted": accepted, "pool": pool, "approved": approved}])  # type: ignore[list-item]
+    def suspended() -> object:
+        return world.one("SELECT count(*) FROM workers WHERE status = 'suspended'")
 
-    assert priority(0, 256) >= 1
-    assert priority(3, 256) == 1
-    assert priority(30, 256) == pytest.approx(0.1)
-    assert priority(3000, 256) == 0.05
-    assert priority(3000, 2) >= 1, "with two tasks on offer, colluders can be sure to meet"
-    assert priority(0, 256, approved=1) == 0.05
+    audit_everything(world)
+    assert (suspended(), world.hub.needs_operator()) == (2, True)
+    world.pass_time(7200)
+    world.referee(3)
+    assert suspended() == 2, "nothing more happens without the operator"
+    for expected in (4, 6, 8):
+        world.hub.trust_referee()
+        world.pass_time(20)
+        world.referee()
+        assert suspended() == expected
 
 
 # --- certificates ---------------------------------------------------------------------------------------
@@ -290,42 +322,64 @@ def certificate_graph(name: str = "claims", tasks: int = 1) -> Graph:
     return graph
 
 
-def fold(energy: int):  # type: ignore[no-untyped-def]
+def fold(energy: int) -> Callable[[Unit], Result]:
     return lambda unit: outcome_with(f"{unit.args}: {energy}".encode(), name="out/fold")
 
 
-def test_one_valid_certificate_is_enough(world: World) -> None:
+def test_one_checked_certificate_from_an_established_volunteer_is_enough(world: World) -> None:
     run = world.submit(certificate_graph())
-    alice = world.join("alice")
-    world.work(alice, fold(-9))
+    world.work(world.join("alice", streak=9), fold(-9))
     assert world.one("SELECT review FROM jobs") == "check"
     world.referee()
     assert world.run_state(run) == "succeeded"
-    (entry,) = accepted_entries(world)
-    assert entry.outcome.outputs.keys() == {"out/fold"}
-    assert entry.challenge is not None
-    assert world.one("SELECT count(*) FROM audits") == 0, "a better answer than the kernel's own is not cheating"
+    (receipt,) = receipts(world)
+    assert receipt.outcome.outputs.keys() == {"out/fold"}
+    assert (receipt.claims.method, len(receipt.votes)) == ("certificate", 1)
 
 
-def test_refuted_claims_cost_strikes_only_once_somebody_succeeds(world: World) -> None:
+def test_valid_but_lazy_claims_are_caught(tmp_path: Path) -> None:
+    """A straight line is a valid fold. Returning it for every seed would quietly cancel the search."""
+    world = World(tmp_path, audit_rate=0.2, seed=1)
+    world.truth = fold(-9)
+    run = world.submit(certificate_graph(tasks=40))
+    lazy = world.join("lazy", streak=1000)
+    world.work(lazy, fold(0))
+    world.referee()
+    assert about(world, lazy, "status") == "suspended"
+    assert world.run_state(run) == "retracted"
+    again = world.submit(certificate_graph(tasks=40))
+    world.work(world.join("alice", approved=True), fold(-9))
+    world.referee()
+    assert world.run_state(again) == "succeeded"
+    assert all(receipt.outcome == fold(-9)(receipt.unit)[0].certified(["out/fold"]) for receipt in latest(world))
+
+
+def latest(world: World) -> list[AcceptEntry]:
+    """The receipts that still stand."""
+    with world.hub.db.read() as tx:
+        gone = set(world.hub.log.retracted(tx))
+    return [e for index, e in enumerate(entries(world)) if isinstance(e, AcceptEntry) and index not in gone]
+
+
+def test_refuted_claims_cost_a_strike_only_once_somebody_succeeds(world: World) -> None:
     run = world.submit(certificate_graph())
-    mallory, alice = world.join("mallory"), world.join("alice")
+    mallory, alice = world.join("mallory"), world.join("alice", approved=True)
     world.work(mallory, fold(-99))
     world.referee(check=lambda _, outcome: False)
-    assert world.one("SELECT rejected FROM workers WHERE id = ?", mallory.id) == 0
+    assert about(world, mallory, "rejected") == 0
     world.work(alice, fold(-9))
     world.referee()
     assert world.run_state(run) == "succeeded"
-    assert world.one("SELECT rejected FROM workers WHERE id = ?", mallory.id) == 1
+    assert about(world, mallory, "rejected") == 1
 
 
-def test_flood_of_false_claims_cannot_kill_a_task(world: World) -> None:
+def test_false_claims_cannot_kill_a_task(world: World) -> None:
     run = world.submit(certificate_graph())
     world.truth = fold(-8)
-    for index in range(5):
-        world.work(world.join(f"m{index}"), fold(-99))
+    for index in range(2):
+        world.work(world.join(f"m{index}"), fold(-99 - index))
         world.referee(1, check=lambda _, outcome: False)
-    assert world.one("SELECT review FROM jobs") == "stuck"
+    assert world.one("SELECT review FROM jobs") == "dispute"
     world.referee()
     assert world.run_state(run) == "succeeded", "the hub runs the kernel itself"
 
@@ -341,20 +395,6 @@ def test_certificates_must_not_smuggle_unchecked_outputs(world: World) -> None:
         world.hub.vote(mallory.id, grant.lease, world.ballot(mallory, grant, outcome))
 
 
-def test_a_failing_search_needs_agreement(world: World) -> None:
-    run = world.submit(certificate_graph())
-    failed = Outcome(
-        status="failed",
-        reason="out_of_fuel",
-        exit_code=None,
-        fuel=1,
-        outputs=dict.fromkeys(("stdout", "stderr"), digest_bytes(b"")),
-    )
-    for name in ("a", "b"):
-        world.work(world.join(name, approved=True), lambda unit: (failed, []))
-    assert world.node_states(run) == {"c0": "failed"}
-
-
 # --- leases ---------------------------------------------------------------------------------------------
 
 
@@ -362,29 +402,52 @@ def test_silence_expires_and_waking_up_is_welcome(world: World) -> None:
     world.submit(simple_graph(verify=quorum(1)))
     laptop = world.join("laptop", approved=True)
     (grant,) = world.lease(laptop)
-    world.pass_time(61)
+    world.pass_time(80)
     assert world.one("SELECT state FROM leases") == "expired"
     assert world.one("SELECT wanted FROM jobs") == 1
     world.hub.heartbeat(laptop.id, grant.lease)
     assert world.one("SELECT wanted FROM jobs") == 0, "the same volunteer picks up where it left off"
     world.answer(laptop, grant)
-    assert world.one("SELECT errors FROM workers") == 0, "closing a laptop is not a fault"
+    assert (about(world, laptop, "errors"), about(world, laptop, "rejected")) == (0, 0), "closing a laptop is no fault"
 
 
-def test_late_results_still_count_for_the_volunteer(world: World) -> None:
+@pytest.mark.parametrize("restart", [True, False])
+def test_the_hubs_own_absence_expires_nothing(world: World, restart: bool) -> None:
     world.submit(simple_graph())
-    slow, alice, bob = (world.join(name, approved=True) for name in ("slow", "alice", "bob"))
+    world.lease(world.join("alice"))
+    world.clock.time += 7200
+    if restart:
+        world.restart()
+    world.hub.tick()
+    assert world.one("SELECT state FROM leases") == "active"
+
+
+def test_results_after_the_decision_earn_nothing(world: World) -> None:
+    """The answer is public by then. Paying for it would be paying for copying."""
+    world.submit(simple_graph())
+    slow, alice, bob = (world.join(name, streak=9) for name in ("slow", "alice", "bob"))
     (grant,) = world.lease(slow)
-    world.pass_time(61)
+    world.pass_time(80)
     world.work(alice)
     world.work(bob)
     with pytest.raises(Gone, match="already accepted"):
         world.hub.heartbeat(slow.id, grant.lease)
     with pytest.raises(Gone):
         world.hub.upload_allowance(slow.id, grant.lease, digest_bytes(b"x"))
-    outcome, _ = truth(grant.unit)
-    assert world.hub.vote(slow.id, grant.lease, world.ballot(slow, grant, outcome)).state == "late"
-    assert world.one("SELECT accepted FROM workers WHERE id = ?", slow.id) == 1
+    with pytest.raises(Gone):
+        world.hub.vote(slow.id, grant.lease, world.ballot(slow, grant, truth(grant.unit)[0]))
+    assert about(world, slow, "accepted") == 9
+
+
+def test_votes_from_lapsed_leases_count_but_are_not_independent(world: World) -> None:
+    """Otherwise colluders could collect leases on everything, let them lapse, and pick the moment to use them."""
+    world.submit(simple_graph())
+    m1, m2 = world.join("m1", streak=1000), world.join("m2", streak=1000)
+    (g1,), (g2,) = world.lease(m1), world.lease(m2)
+    world.pass_time(80)
+    world.answer(m1, g1, lie)
+    world.answer(m2, g2, lie)
+    assert world.one("SELECT review FROM jobs") == "audit"
 
 
 def test_retrying_a_vote_is_harmless(world: World) -> None:
@@ -392,12 +455,11 @@ def test_retrying_a_vote_is_harmless(world: World) -> None:
     alice = world.join("alice")
     (grant,) = world.lease(alice)
     outcome, outputs = truth(grant.unit)
-    assert world.answer_with(alice, grant, outcome, outputs).state == "counted"
-    assert world.hub.vote(alice.id, grant.lease, world.ballot(alice, grant, outcome)).state == "counted"
+    world.answer_with(alice, grant, outcome, outputs)
+    world.hub.vote(alice.id, grant.lease, world.ballot(alice, grant, outcome))
     assert world.one("SELECT count(*) FROM votes") == 1
-    changed, _ = lie(grant.unit)
     with pytest.raises(Conflict, match="different result"):
-        world.hub.vote(alice.id, grant.lease, world.ballot(alice, grant, changed))
+        world.hub.vote(alice.id, grant.lease, world.ballot(alice, grant, lie(grant.unit)[0]))
 
 
 def test_saboteurs_reporting_errors_cannot_kill_a_task(world: World) -> None:
@@ -405,76 +467,134 @@ def test_saboteurs_reporting_errors_cannot_kill_a_task(world: World) -> None:
     for index in range(3):
         saboteur = world.join(f"s{index}")
         world.give_up(saboteur, world.lease(saboteur)[0])
-    assert world.one("SELECT review FROM jobs") == "stuck"
+    assert world.one("SELECT review FROM jobs") == "dispute"
     world.referee()
     assert world.run_state(run) == "succeeded"
 
 
-def test_impossible_task_fails_once_the_referee_gives_up_too(world: World) -> None:
+def test_an_impossible_task_fails_once_the_hub_cannot_run_it_either(world: World) -> None:
     run = world.submit(simple_graph())
     for index in range(3):
         volunteer = world.join(f"v{index}")
         world.give_up(volunteer, world.lease(volunteer)[0], "stack_overflow")
     assert world.referee(broken=True) == 3
     assert world.run_state(run) == "failed"
-    assert "cannot run it either" in str(world.one("SELECT detail FROM nodes"))
-    # Submitting again starts over instead of failing instantly.
+    assert "hub cannot run this task" in str(world.one("SELECT detail FROM nodes"))
     again = world.submit(simple_graph())
-    assert world.node_states(again) == {"t0": "scheduled"}
+    assert world.node_states(again) == {"t0": "scheduled"}, "submitting again starts over instead of failing instantly"
     assert world.one("SELECT wanted FROM jobs") == 2
 
 
+def test_a_crashing_computer_is_paused_longer_and_longer(world: World) -> None:
+    world.submit(simple_graph(20))
+    broken = world.join("broken", approved=True)
+    pauses = []
+    for _ in range(3):
+        world.give_up(broken, world.lease(broken)[0])
+        reply = world.ask(broken)
+        assert reply.leases == []
+        pauses.append(reply.retry_after)
+        world.pass_time(reply.retry_after)
+    assert pauses == [61, 121, 241]
+    world.answer(broken, world.lease(broken)[0])
+    assert about(world, broken, "errors") == 0
+
+
+def test_turning_a_task_down_is_no_fault_but_final(world: World) -> None:
+    world.submit(simple_graph())
+    busy = world.join("busy")
+    world.give_up(busy, world.lease(busy)[0], "timeout")
+    assert (about(world, busy, "errors"), world.ask(busy).leases) == (0, [])
+    world.give_up(alice := world.join("alice"), world.lease(alice)[0], "shutdown")
+    assert len(world.lease(alice)) == 1
+
+
 def test_hoarders_cannot_stall_a_computation(world: World) -> None:
-    run = world.submit(simple_graph())
+    run = world.submit(simple_graph(limits=Limits(fuel=10**9)))
     hoarders = [world.join(name) for name in ("h1", "h2")]
     grants = [world.lease(hoarder)[0] for hoarder in hoarders]
     alice, bob = world.join("alice", approved=True), world.join("bob", approved=True)
+
+    def hold(seconds: int) -> None:
+        for _ in range(seconds // 20):
+            world.pass_time(20)
+            for hoarder, grant in zip(hoarders, grants, strict=True):
+                world.hub.heartbeat(hoarder.id, grant.lease)
+
     assert world.lease(alice) == []
-    for _ in range(20):
-        world.pass_time(31)
-        for hoarder, grant in zip(hoarders, grants, strict=True):
-            world.hub.heartbeat(hoarder.id, grant.lease)
+    hold(620)
     assert world.work(alice) == 1, "tasks held for suspiciously long are handed out again"
-    world.pass_time(601)
+    hold(620)
     assert world.work(bob) == 1
     assert world.run_state(run) == "succeeded"
 
 
-def test_lonely_hub_finishes_with_one_volunteer(world: World) -> None:
+def test_lease_limits_grow_with_accepted_results(world: World) -> None:
+    world.submit(simple_graph(300))
+    assert len(world.lease(world.join("new"), 256)) == 2
+    assert len(world.lease(world.join("regular", streak=40), 256)) == 14
+    assert len(world.lease(world.join("veteran", streak=10_000), 256)) == 64
+    assert len(world.lease(world.join("friend", approved=True), 256)) == 64
+
+
+def test_a_flood_of_newcomers_leaves_room_for_everybody_else(world: World) -> None:
+    world.submit(simple_graph(300))
+    assert sum(len(world.lease(world.join(f"first{n}"), 2)) for n in range(50)) == 100, "a new hub welcomes everybody"
+    world.join("veteran", streak=100)
+    assert sum(len(world.lease(world.join(f"flood{n}"), 2)) for n in range(50)) == 0
+    assert len(world.lease(world.people["veteran"], 10)) == 10
+    reply = world.ask(world.people["flood0"])
+    assert "new volunteers start with a few tasks" in next(iter(reply.waiting))
+
+
+def test_runs_share_volunteers_fairly(world: World) -> None:
+    big, small = world.submit(simple_graph(200, name="big")), world.submit(simple_graph(10, name="small"))
+    world.lease(world.join("alice", approved=True), 20)
+    shares = dict(world.rows("SELECT j.run, count(*) FROM leases l JOIN jobs j ON j.id = l.job GROUP BY j.run"))
+    # Tasks t0 to t9 are the same work in both runs, so they belong to whichever run asked last.
+    assert shares == {small: 10, big: 10}
+
+
+def test_a_lonely_volunteer_gets_the_hub_as_partner(world: World) -> None:
     run = world.submit(simple_graph(3))
     world.work(world.join("only"))
     assert world.run_state(run) == "running"
-    world.pass_time(61)
+    world.pass_time(100)
     assert world.referee() == 3
     assert world.run_state(run) == "succeeded"
 
 
 def test_untouched_work_waits_patiently_for_volunteers(world: World) -> None:
     world.submit(simple_graph())
-    world.pass_time(10**6)
+    world.pass_time(3600)
     assert world.referee() == 0, "a hub does not quietly compute everything itself"
 
 
 def test_memory_requirements_are_respected_and_explained(world: World) -> None:
     world.submit(simple_graph(2, limits=Limits(memory_bytes=GIB)))
     small = world.join("small")
-    reply_leases = world.lease(small, memory=GIB - 1)
-    assert reply_leases == []
-    with world.hub.db.write() as tx:
-        assert world.hub._why_no_work(tx, small.id, GIB - 1) == {"needs more memory than you offer": 2}
+    reply = world.ask(small, memory=GIB - 1)
+    assert (reply.leases, reply.waiting, reply.drained) == ([], {"needs more memory than you offer": 2}, False)
     assert len(world.lease(small, 5, memory=GIB)) == 2
+
+
+def test_drained_means_nothing_is_left_to_wait_for(world: World) -> None:
+    alice = world.join("alice", approved=True)
+    assert world.ask(alice).drained
+    world.submit(simple_graph())
+    world.work(alice)
+    assert not world.ask(alice).drained
 
 
 # --- memory ---------------------------------------------------------------------------------------------
 
 
 def test_results_are_reused_across_runs_and_limits(world: World) -> None:
-    alice, bob = world.join("alice", approved=True), world.join("bob")
     world.submit(simple_graph(5))
-    world.work(alice)
-    world.work(bob)
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
     votes = world.one("SELECT count(*) FROM votes")
-    for limits in (Limits(), Limits(fuel=10**14), Limits(output_bytes=2**20), Limits(fuel=1000)):
+    for limits in (Limits(), Limits(fuel=10**13), Limits(output_bytes=2**20), Limits(fuel=1000)):
         assert world.run_state(world.submit(simple_graph(5, limits=limits))) == "succeeded"
     assert world.one("SELECT count(*) FROM votes") == votes
     # Not when the known result would not have fitted, or when the guest could have noticed the difference.
@@ -484,7 +604,7 @@ def test_results_are_reused_across_runs_and_limits(world: World) -> None:
 
 def test_cancelling_spares_work_that_another_run_needs(world: World) -> None:
     shared, private = world.submit(simple_graph(2)), world.submit(simple_graph(3, name="bigger"))
-    alice = world.join("alice")
+    alice = world.join("alice", approved=True)
     grants = world.lease(alice, 5)
     with pytest.raises(Forbidden):
         world.hub.cancel(private, Identity.generate().id)
@@ -498,12 +618,13 @@ def test_cancelling_spares_work_that_another_run_needs(world: World) -> None:
         except Gone:
             assert grant.unit.args == ["2"]
     assert sorted(alive) == [["0"], ["1"]]
+    assert world.rows("SELECT DISTINCT run FROM jobs WHERE state = 'open'") == [(shared,)]
     with pytest.raises(Conflict, match="already cancelled"):
         world.hub.cancel(private)
 
 
 def test_votes_survive_cancelling_and_resubmitting(world: World) -> None:
-    alice, bob = world.join("alice", approved=True), world.join("bob")
+    alice, bob = world.join("alice", approved=True), world.join("bob", approved=True)
     run = world.submit(simple_graph(3))
     world.work(alice)
     world.hub.cancel(run)
@@ -523,9 +644,9 @@ def test_votes_are_checked_field_by_field(world: World) -> None:
     outcome, outputs = truth(first.unit)
     other = digest_bytes(b"other")
 
-    def attempt(message: str, **changes: object) -> None:
+    def attempt(message: str, result: Outcome = outcome, **changes: object) -> None:
         with pytest.raises(HubError, match=message):
-            world.hub.vote(alice.id, first.lease, world.ballot(alice, first, outcome, **changes))
+            world.hub.vote(alice.id, first.lease, world.ballot(alice, first, result, **changes))
 
     attempt("output stdout was not uploaded")
     world.hub.uploaded(first.lease, world.hub.blobs.put(outputs[0]), len(outputs[0]))
@@ -536,16 +657,32 @@ def test_votes_are_checked_field_by_field(world: World) -> None:
     attempt("different outcome", outcome=other)
     attempt("never had", log=LogView(size=1, root=other))
     attempt("never had", log=LogView(size=99, root=other))
+    attempt("more fuel", outcome.model_copy(update={"fuel": first.unit.limits.fuel + 1}))
+    many = {f"out/{n}": outcome.outputs["stdout"] for n in range(1000)}
+    attempt(
+        "too many outputs",
+        outcome.model_copy(update={"outputs": {**many, **many, **{f"out/x{n}": other for n in range(50)}}}),
+    )
     forged = world.ballot(alice, first, outcome)
     forged = forged.model_copy(update={"vote": forged.vote.model_copy(update={"signature": "A" * 86 + "=="})})
     with pytest.raises(Forbidden, match="signature"):
         world.hub.vote(alice.id, first.lease, forged)
-    greedy = outcome.model_copy(update={"fuel": first.unit.limits.fuel + 1})
-    with pytest.raises(HubError, match="more fuel"):
-        world.hub.vote(alice.id, first.lease, world.ballot(alice, first, greedy))
     with pytest.raises(NotFound, match="no such lease"):
         world.hub.vote(bob.id, first.lease, world.ballot(bob, first, outcome))
     assert world.one("SELECT count(*) FROM votes") == 0
+
+
+def test_one_file_under_many_names_counts_every_time(world: World) -> None:
+    world.submit(simple_graph(limits=Limits(output_bytes=1000)))
+    mallory = world.join("mallory")
+    (grant,) = world.lease(mallory)
+    data = b"x" * 900
+    world.hub.uploaded(grant.lease, world.hub.blobs.put(data), len(data))
+    empty = digest_bytes(b"")
+    outputs = {"stdout": empty, "stderr": empty, "out/a": digest_bytes(data), "out/b": digest_bytes(data)}
+    bomb = Outcome(status="ok", reason="exit", exit_code=0, fuel=1, outputs=outputs)
+    with pytest.raises(HubError, match="larger than the task allows"):
+        world.hub.vote(mallory.id, grant.lease, world.ballot(mallory, grant, bomb))
 
 
 def test_strangers_cannot_submit(world: World) -> None:
@@ -561,6 +698,8 @@ def test_strangers_cannot_submit(world: World) -> None:
 def test_graphs_the_hub_could_never_check_are_refused(world: World) -> None:
     with pytest.raises(HubError, match="can only check"):
         world.submit(simple_graph(limits=Limits(memory_bytes=3 * GIB)))
+    with pytest.raises(HubError, match="smaller tasks"):
+        world.submit(simple_graph(limits=Limits(fuel=10**14)))
 
 
 def test_registration_flood_from_one_network(world: World) -> None:
@@ -569,11 +708,11 @@ def test_registration_flood_from_one_network(world: World) -> None:
         world.hub.register(identity.id, RegisterRequest(name="x", platform="other"), network)
 
     for index in range(100):
-        register(index, CAFE)
+        register(index, "cafe")
     with pytest.raises(TooMany):
-        register(100, CAFE)
-    register(5, CAFE)  # already known
-    register(101, OFFICE)
+        register(100, "cafe")
+    register(5, "cafe")  # already known
+    register(101, "office")
 
 
 def test_approval_only_hubs(tmp_path: Path) -> None:
@@ -590,8 +729,9 @@ def test_network_labels(world: World) -> None:
     assert label("8.8.8.8") == label("8.8.8.200") == label("::ffff:8.8.8.1") != label("8.8.9.8")
     assert label("2606:4700:1:2::1") == label("2606:4700:1:ffff::9") != label("2606:4700:2::1")
     assert "8.8" not in label("8.8.8.8")
-    for local in ("127.0.0.1", "::1", "192.168.1.5", "10.0.0.1", "172.17.0.2", "testclient", ""):
-        assert label(local) == ""
+    # In a private network every computer is itself; behind a forgotten proxy, everybody is the proxy.
+    assert label("192.168.1.5") != label("192.168.1.6")
+    assert label("127.0.0.1") == label("127.0.0.1")
 
 
 def test_replayed_requests(world: World) -> None:
@@ -600,40 +740,39 @@ def test_replayed_requests(world: World) -> None:
     with pytest.raises(Conflict, match="already received"):
         world.hub.remember_nonce("id", "n1", now + 300)
     world.hub.remember_nonce("other", "n1", now + 300)
-    world.pass_time(301)
+    world.pass_time(320)
     assert world.one("SELECT count(*) FROM nonces") == 0
 
 
 def test_retraction_entries_can_be_checked_by_anyone(tmp_path: Path) -> None:
-    world = World(tmp_path, audit_rate=1)
+    world = World(tmp_path, audit_rate=0)
     world.submit(simple_graph())
     for name in ("m1", "m2"):
         world.work(world.join(name, approved=True), lie)
-    world.referee()
-    with world.hub.db.read() as tx:
-        entries = [world.hub.log.entry(tx, index) for index in range(world.hub.log.size(tx))]
-    (retraction,) = (entry for entry in entries if isinstance(entry, RetractEntry))
-    wrong = entries[retraction.index]
+    audit_everything(world)
+    log = entries(world)
+    (retraction,) = (entry for entry in log if isinstance(entry, RetractEntry))
+    wrong = log[retraction.index]
     assert isinstance(wrong, AcceptEntry)
     assert retraction.outcome == truth(wrong.unit)[0] != wrong.outcome
 
 
 def test_garbage_collection_keeps_what_matters(world: World) -> None:
-    import os
-
     world.submit(simple_graph())
-    mallory, alice, bob = (world.join(name, approved=True) for name in ("mallory", "alice", "bob"))
+    mallory, alice = world.join("mallory", approved=True), world.join("alice", approved=True)
     world.work(mallory, lie)
-    junk, pending = world.hub.blobs.put(b"abandoned upload"), digest_bytes(b"lie about " + b"")
-    for digest in list(world.hub.blobs):
-        os.utime(world.hub.blobs.path(digest), (0, 0))
+    junk = world.hub.blobs.put(b"abandoned upload")
+
+    def age_everything() -> None:
+        for digest in list(world.hub.blobs):
+            os.utime(world.hub.blobs.path(digest), (0, 0))
+
+    age_everything()
     assert world.hub.collect_garbage() == 1
     assert junk not in world.hub.blobs
     world.work(alice)
-    world.work(bob)
-    for digest in list(world.hub.blobs):
-        os.utime(world.hub.blobs.path(digest), (0, 0))
+    world.referee()
+    age_everything()
     assert world.hub.collect_garbage() == 1, "the rejected answer"
-    assert pending not in world.hub.blobs
     for (digest,) in world.rows("SELECT digest FROM public_blobs"):
         assert str(digest) in world.hub.blobs

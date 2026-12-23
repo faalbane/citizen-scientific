@@ -83,7 +83,6 @@ def certificate(
     outputs: Sequence[str],
     args: Sequence[str | int | float] = (),
     limits: Limits | None = None,
-    credit: int = 10**9,
 ) -> CertificatePolicy:
     """Accept a result when the ``checker`` kernel validates it.
 
@@ -91,7 +90,7 @@ def certificate(
     can be used by other tasks: anything the checker does not look at, a volunteer could have made up.
     """
     spec = Checker(kernel=checker.digest, args=[str(arg) for arg in args], limits=limits or Limits())
-    return CertificatePolicy(checker=spec, outputs=sorted(set(outputs)), credit=credit)
+    return CertificatePolicy(checker=spec, outputs=sorted(set(outputs)))
 
 
 class Graph:

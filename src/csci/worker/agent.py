@@ -44,7 +44,7 @@ WITNESS_SECONDS: Final = 60.0
 DELIVERY_SECONDS: Final = 6 * 3600.0  # how long to keep trying to hand in a finished result
 MAX_BACKOFF: Final = 300.0
 
-EventKind = Literal["started", "counted", "late", "dropped", "failed", "waiting", "offline", "online"]
+EventKind = Literal["started", "counted", "dropped", "failed", "waiting", "offline", "online"]
 
 
 @dataclass(frozen=True)
@@ -192,7 +192,7 @@ class Agent:
                 granted += 1
                 self._start(pool, grant)
             if not reply.leases:
-                if self._options.until_idle and running == 0 and not reply.waiting:
+                if self._options.until_idle and running == 0 and reply.drained:
                     return
                 self._on_event(Event("waiting", detail="; ".join(f"{n} {why}" for why, n in reply.waiting.items())))
                 self._pause(max(1, reply.retry_after) * random.uniform(0.8, 1.4))  # noqa: S311
@@ -313,16 +313,12 @@ class Agent:
                         self._client.upload(f"/v1/leases/{grant.lease}/outputs", result.execution.outputs[name])
                         uploaded.add(digest)
                 self._refresh_view()
-                reply = self._client.post(f"/v1/leases/{grant.lease}/result", self._ballot(grant, outcome))
+                self._client.post(f"/v1/leases/{grant.lease}/result", self._ballot(grant, outcome))
                 self.finished += 1
-                self._on_event(Event("counted" if reply["state"] == "counted" else "late", task.label, "", seconds))
+                self._on_event(Event("counted", task.label, "", seconds))
                 self._store.trim(self._options.disk_bytes, keep=self._in_use())
                 return
             except HubRefused as exc:
-                if exc.status == 410 and contents and not uploaded:
-                    # Decided while we were working. The hub no longer wants the bytes, but the signature still counts.
-                    contents = {}
-                    continue
                 self._on_event(Event("dropped", task.label, str(exc)))
                 return
             except HubUnreachable as exc:

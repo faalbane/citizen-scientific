@@ -59,12 +59,13 @@ class CompileCache:
         self._max_bytes = max_bytes
         root.mkdir(parents=True, exist_ok=True)
 
-    def _path(self, kernel: str) -> Path:
-        key = f"{kernel}\n{abi.RUNTIME_ID}\n{abi.ENGINE_VERSION}\n{sys.platform}\n{platform.machine()}"
+    def _path(self, kernel: str, memory_bytes: int) -> Path:
+        # The memory limit is compiled into the code's bounds checks.
+        key = f"{kernel}\n{memory_bytes}\n{abi.RUNTIME_ID}\n{sys.platform}\n{platform.machine()}"
         return self._root / f"{hashlib.sha256(key.encode()).hexdigest()}.cwasm"
 
-    def get(self, kernel: str) -> bytes:
-        path = self._path(kernel)
+    def get(self, kernel: str, memory_bytes: int) -> bytes:
+        path = self._path(kernel, memory_bytes)
         try:
             data = path.read_bytes()
             os.utime(path)
@@ -72,11 +73,11 @@ class CompileCache:
             return b""
         return data
 
-    def put(self, kernel: str, compiled: bytes) -> None:
+    def put(self, kernel: str, memory_bytes: int, compiled: bytes) -> None:
         partial = self._root / f"{secrets.token_hex(8)}.partial"
         try:
             partial.write_bytes(compiled)
-            partial.replace(self._path(kernel))
+            partial.replace(self._path(kernel, memory_bytes))
             entries = sorted(self._root.glob("*.cwasm"), key=lambda path: path.stat().st_mtime, reverse=True)
             total = 0
             for path in entries:
@@ -143,7 +144,7 @@ def run(
         raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
     started = time.monotonic()
     keep_compiled = cache is not None and len(wasm) >= CompileCache.MIN_KERNEL_BYTES
-    compiled = cache.get(unit.kernel) if cache is not None and keep_compiled else b""
+    compiled = cache.get(unit.kernel, unit.limits.memory_bytes) if cache is not None and keep_compiled else b""
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
@@ -179,8 +180,10 @@ def run(
     ceiling = unit.limits.output_bytes + (CompileCache.MAX_ENTRY_BYTES if keep_compiled else 0)
     try:
         header, blobs = read_frame(stdout, max_blob_bytes=ceiling)
+        if process.wait(timeout=30) != 0:
+            raise FrameError("the sandbox process failed after answering")
         fresh, execution, lockdown = _parse_reply(unit, header, blobs)
-    except FrameError as exc:
+    except (FrameError, subprocess.TimeoutExpired) as exc:
         process.kill()
         process.wait()
         watchdog.stop()
@@ -200,7 +203,7 @@ def run(
             with contextlib.suppress(OSError):
                 stream.close()
     if fresh and cache is not None:
-        cache.put(unit.kernel, fresh)
+        cache.put(unit.kernel, unit.limits.memory_bytes, fresh)
     return SandboxResult(execution, time.monotonic() - started, lockdown)
 
 

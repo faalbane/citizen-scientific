@@ -49,8 +49,6 @@ _ALLOWED: Final[dict[str, tuple[int | None, int | None]]] = {
     "ppoll": (271, 73),
     "fcntl": (72, 25),
     "dup": (32, 23),
-    "ftruncate": (77, 46),  # wasmtime sizes its memfd images with this
-    "memfd_create": (319, 279),
     "mmap": (9, 222),
     "mprotect": (10, 226),
     "munmap": (11, 215),
@@ -204,8 +202,8 @@ def lower_priority() -> None:
 def limit_memory(guest_bytes: int, overhead_bytes: int) -> None:
     """Cap this process's writable memory so a hostile module cannot exhaust the machine while being compiled.
 
-    ``overhead_bytes`` must leave ample room for the engine: if the guest itself ran into this cap, memory.grow would
-    fail on this machine and succeed on another.
+    ``overhead_bytes`` must leave ample room for the engine, or units would fail here that run elsewhere. That would be a
+    host error, not a wrong result: the guest's memory is reserved in full before it starts.
     """
     if sys.platform == "linux":
         import resource  # noqa: PLC0415 - POSIX only
@@ -216,6 +214,7 @@ def limit_memory(guest_bytes: int, overhead_bytes: int) -> None:
             cap = min(cap, hard)
         resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 
 
 def apply() -> list[str]:

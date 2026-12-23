@@ -75,22 +75,42 @@ def check_engine_version() -> None:
         )
 
 
-def make_engine(*, parallel_compilation: bool = True) -> wasmtime.Engine:
-    """The one engine configuration. Every feature is set explicitly so engine defaults can never matter."""
+def _set(config: wasmtime.Config, name: str, kind: type[ctypes.c_uint64 | ctypes.c_bool], value: int) -> None:
+    """Set an engine option that the C library has and the Python binding lacks."""
+    setter = getattr(wasmtime_ffi.dll, f"wasmtime_config_{name}_set")
+    setter.argtypes = [ctypes.POINTER(wasmtime_ffi.wasm_config_t), kind]
+    setter.restype = None
+    setter(config.ptr(), value)
+
+
+def make_engine(memory_bytes: int, *, parallel_compilation: bool = True) -> wasmtime.Engine:
+    """The one engine configuration, for guests that may use up to ``memory_bytes``.
+
+    Every setting is explicit, so that the engine's defaults, which differ between versions and platforms, never matter.
+    """
     config = wasmtime.Config()
     config.strategy = "cranelift"
     config.cranelift_opt_level = "speed"
     config.parallel_compilation = parallel_compilation
     config.consume_fuel = True
-    # The engine rejects a WASM stack larger than its async stack, and the Python binding turns that rejection into
-    # a null pointer and later a segfault. Raise both; the setter exists in the C library but not in the binding.
-    set_async_stack_size = wasmtime_ffi.dll.wasmtime_config_async_stack_size_set
-    set_async_stack_size.argtypes = [ctypes.POINTER(wasmtime_ffi.wasm_config_t), ctypes.c_uint64]
-    set_async_stack_size.restype = None
-    set_async_stack_size(config.ptr(), abi.MAX_WASM_STACK)
-    config.max_wasm_stack = abi.MAX_WASM_STACK
     # NaN bit patterns differ between CPU families; canonicalisation makes float results identical everywhere.
     config.cranelift_nan_canonicalization = True
+
+    # The engine rejects a WASM stack larger than its async stack, and the Python binding turns that rejection into a null
+    # pointer and later a crash. Raise both.
+    _set(config, "async_stack_size", ctypes.c_uint64, abi.MAX_WASM_STACK)
+    config.max_wasm_stack = abi.MAX_WASM_STACK
+
+    # Reserve everything the guest may ever use before it starts. Otherwise memory.grow would fail on a computer that is
+    # short of memory, the guest would see that and return a different, perfectly reproducible, wrong answer. This way the
+    # shortage shows up here, as a host error.
+    config.memory_reservation = 0
+    config.memory_guard_size = 0
+    config.memory_reservation_for_growth = memory_bytes
+    _set(config, "signals_based_traps", ctypes.c_bool, False)
+    # Where the operating system offers copy-on-write images, the engine uses them to initialise memory and charges no
+    # fuel for it; elsewhere it copies and charges. Always copy, or Linux and macOS would never agree.
+    _set(config, "memory_init_cow", ctypes.c_bool, False)
 
     config.wasm_multi_value = True
     config.wasm_bulk_memory = True
@@ -210,6 +230,9 @@ def _run(
     except wasmtime.WasmtimeError as exc:
         raise HostError("engine", str(exc)) from exc
 
+    if reason == "exit" and store.get_fuel() == 0:
+        # The engine checks fuel at loops and calls, so a guest can overdraw slightly and still finish.
+        reason, exit_code, fuel = "out_of_fuel", None, limits.fuel
     if exit_code == 0 and memory is not None and _null_page(memory, store) != null_page:
         reason, exit_code = "null_write", None
 
@@ -217,7 +240,7 @@ def _run(
     ok = exit_code == 0
     if ok:
         produced = dict(fs.output_files())
-        if len(produced) > abi.MAX_OUTPUT_FILES:
+        if len(produced) > abi.MAX_OUTPUT_FILES or any(len(name) > abi.MAX_OUTPUT_NAME for name in produced):
             ok, reason, exit_code, fuel = False, "output_limit", None, 0
         else:
             outputs |= produced
@@ -257,8 +280,9 @@ def execute(
     ``files`` maps every guest path in ``unit.files`` to its content. Raises :class:`HostError` when this machine
     cannot produce a verdict; every other result, including a crashing kernel, is a deterministic outcome.
 
-    ``compiled`` is native code from :func:`precompile` for the same module. It is *trusted*: only pass it inside a
-    sandbox process, and only for the kernel it was made from.
+    ``engine`` must come from :func:`make_engine` for at least the unit's memory limit. ``compiled`` is native code from
+    :func:`precompile` for the same module and engine. It is *trusted*: only pass it inside a sandbox process, and only for
+    the kernel it was made from.
     """
     if unit.runtime != abi.RUNTIME_ID:
         raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
@@ -279,7 +303,7 @@ def execute(
                 pass  # made for another CPU or engine build
         return _compile(target, wasm)
 
-    return _on_big_stack(lambda: _run(unit, files, load, engine or make_engine()))
+    return _on_big_stack(lambda: _run(unit, files, load, engine or make_engine(unit.limits.memory_bytes)))
 
 
 def _on_big_stack(run: Callable[[], Execution]) -> Execution:

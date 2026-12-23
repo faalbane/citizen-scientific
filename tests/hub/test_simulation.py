@@ -58,7 +58,6 @@ def make_lie(flavour: str) -> Callable[[Unit], tuple[Outcome, list[bytes]]]:
 class Person:
     identity: Identity
     kind: str
-    network: str
     holding: list[LeaseGrant] = field(default_factory=list)
 
 
@@ -91,7 +90,7 @@ def act(world: World, rng: random.Random, person: Person) -> None:
     """One thing this kind of person might do now."""
     try:
         if len(person.holding) < 3 and rng.random() < 0.6:
-            person.holding += world.lease(person.identity, rng.randint(1, 3), network=person.network)
+            person.holding += world.lease(person.identity, rng.randint(1, 3))
         if not person.holding:
             return
         grant = person.holding[rng.randrange(len(person.holding))]
@@ -103,7 +102,7 @@ def act(world: World, rng: random.Random, person: Person) -> None:
             return
         if person.kind == "saboteur" or rng.random() < 0.05:
             person.holding.remove(grant)
-            world.give_up(person.identity, grant, rng.choice(["crashed", "timeout", "shutdown"]))
+            world.give_up(person.identity, grant, rng.choice(["crashed", "timeout", "shutdown", "declined"]))
             return
         behaviour = {"liar": make_lie(person.identity.id), "colluder": make_lie("agreed ")}.get(person.kind, honest)
         if person.kind == "colluder" and rng.random() < 0.5:
@@ -156,8 +155,9 @@ def check_invariants(world: World) -> None:
         "(SELECT 1 FROM votes v WHERE v.job = j.id AND v.verdict = 'pending')"
     )
     assert not world.rows(
-        "SELECT w.name FROM workers w WHERE w.accepted < "
-        "(SELECT count(*) FROM votes v WHERE v.worker = w.id AND v.verdict = 'accepted')"
+        "SELECT w.name FROM workers w WHERE w.accepted != "
+        "(SELECT count(*) FROM votes v WHERE v.worker = w.id AND v.verdict = 'accepted') OR w.rejected != "
+        "(SELECT count(*) FROM votes v WHERE v.worker = w.id AND v.verdict = 'rejected') OR w.megafuel < 0"
     )
     # Suspended volunteers hold nothing.
     assert not world.rows(
@@ -190,23 +190,30 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
         tmp_path,
         seed=seed,
         truth=honest,
-        audit_rate=1.0,
+        audit_rate=rng.choice([0.0, 0.05, 0.5]),
+        idle_audits=True,  # in the end everything is looked at, so every lie must come out
         probation=rng.choice([0, 1, 3]),
         referee_cores=rng.choice([1, 1, 3]),
+        max_suspensions_per_day=1000,
+        max_leases_per_newcomer=3,
     )
-    networks = ["", "home", "office"]
+    networks = ["", "", "home", "office"]
     kinds = ["honest", "honest", "liar", "colluder", "colluder", "colluder", "saboteur", "sleeper", "hoarder"]
-    people = [
-        Person(world.join(f"p{index}", network=(network := rng.choice(networks))), rng.choice(kinds), network)
-        for index in range(rng.randint(3, 12))
-    ]
+    people = []
+    for index in range(rng.randint(3, 12)):
+        identity = world.join(f"p{index}", network=rng.choice(networks))
+        people.append(Person(identity, rng.choice(kinds)))
+
+    def referee(limit: int) -> None:
+        world.referee(limit, check=lambda review, outcome: valid(review.unit, outcome))
+
     runs = [world.submit(random_graph(rng, "first"))]
     for step in range(150):
         event = rng.random()
         if event < 0.80:
             act(world, rng, rng.choice(people))
         elif event < 0.90:
-            world.referee(rng.randint(0, 2), check=lambda review, outcome: valid(review.unit, outcome))
+            referee(rng.randint(0, 2))
         elif event < 0.96:
             world.pass_time(rng.choice([1, 20, 70, 700]))
         elif event < 0.98:
@@ -218,28 +225,29 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
         check_invariants(world)
 
     # However bad it was, a few honest volunteers and a working referee finish the job.
-    for index in range(4):
-        world.join(f"rescuer{index}", approved=True)
-    rescuers = [world._people[f"rescuer{index}"] for index in range(4)]
+    rescuers = [world.join(f"rescuer{index}", approved=True) for index in range(4)]
     for _ in range(200):
         for rescuer in rescuers:
             world.work(rescuer, honest)
-        world.referee(check=lambda review, outcome: valid(review.unit, outcome))
+        referee(10**6)
         check_invariants(world)
-        settled = world.one("SELECT count(*) FROM jobs WHERE state IN ('open', 'review')") == 0
-        if settled and world.one("SELECT count(*) FROM audits") == 0:
+        if world.one("SELECT count(*) FROM jobs WHERE state IN ('open', 'review')") == 0:
             break
         world.pass_time(120)
     else:
         pytest.fail(f"not finished: {world.rows('SELECT state, review, wanted, detail FROM jobs')}")
+    referee(10**6)
+    check_invariants(world)
 
-    # With every acceptance audited, no lie survives anywhere: not in the results, not in the receipts that stand.
+    # With everything audited, no lie survives anywhere.
+    assert world.one("SELECT count(*) FROM jobs WHERE state = 'accepted' AND NOT audited") == 0
     for text, found, mode in world.rows("SELECT unit, outcome, mode FROM jobs WHERE state = 'accepted'"):
         unit, outcome = Unit.from_json(str(text)), Outcome.from_json(str(found))
         assert outcome == expected(unit), (mode, unit.args)
     honest_ids = {person.identity.id for person in people if person.kind == "honest"} | {r.id for r in rescuers}
     suspended = {row[0] for row in world.rows("SELECT id FROM workers WHERE status = 'suspended'")}
-    assert not honest_ids & suspended, "honest volunteers are never punished for other people's lies"
+    struck = {row[0] for row in world.rows("SELECT id FROM workers WHERE rejected > 0")}
+    assert not honest_ids & (suspended | struck), "honest volunteers never pay for other people's lies"
     check_log(world)
 
 

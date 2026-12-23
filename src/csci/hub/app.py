@@ -243,7 +243,8 @@ class Api:
         return None
 
     def result(self, identity: str, _network: str, body: bytes, lease: str) -> Payload:
-        return self.hub.vote(identity, _lease_id(lease), VoteRequest.from_json(body))
+        self.hub.vote(identity, _lease_id(lease), VoteRequest.from_json(body))
+        return None
 
     def output_allowance(self, identity: str, *, digest: str, lease: str) -> int:
         return self.hub.upload_allowance(identity, _lease_id(lease), digest)

@@ -23,6 +23,8 @@ class HubInfo(Model):
     time: int
     registration: Literal["open", "approved"]
     heartbeat_seconds: int
+    max_fuel: int
+    max_memory_bytes: int
 
 
 class RegisterRequest(Model):
@@ -48,20 +50,22 @@ class LeaseReply(Model):
     leases: list[LeaseGrant]
     retry_after: int  # seconds, when there was nothing to do
     waiting: dict[str, int]  # why not: reason -> number of tasks
+    drained: bool  # no computation is running at all
 
 
 ReleaseReason = Literal[
-    # The volunteer's choice. Costs nothing and says nothing.
+    # Stopping for now. The same volunteer may take the task again.
     "shutdown",
-    "declined",
-    # This machine could not finish the unit. See csci.runtime.errors.
     "cancelled",
+    # Not for this computer: too long, too big, inputs unreachable. Says nothing about the task.
+    "declined",
+    "timeout",
+    # The sandbox failed. See csci.runtime.errors.
     "crashed",
     "engine",
     "mismatch",
     "protocol",
     "stack_overflow",
-    "timeout",
     "unsupported",
 ]
 
@@ -74,10 +78,6 @@ class ReleaseRequest(Model):
 class VoteRequest(Model):
     vote: Vote
     outcome: Outcome
-
-
-class VoteReply(Model):
-    state: Literal["counted", "late"]
 
 
 class SubmitRequest(Model):

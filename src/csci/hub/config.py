@@ -9,7 +9,7 @@ from typing import Annotated, Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from csci.model import Line
+from csci.model import MAX_FUEL, Line
 
 GIB: Final = 2**30
 
@@ -27,6 +27,8 @@ class HubConfig(BaseModel):
     # --- trust ---
     probation: int = Field(default=3, ge=0, le=1000)
     audit_rate: float = Field(default=0.05, ge=0, le=1)
+    idle_audits: bool = True
+    max_suspensions_per_day: int = Field(default=10, ge=1)
 
     # --- leases ---
     lease_seconds: float = Field(default=60, gt=0)
@@ -34,11 +36,13 @@ class HubConfig(BaseModel):
     straggler_seconds: float = Field(default=600, gt=0)
     starvation_seconds: float = Field(default=60, ge=0)
     max_leases_per_worker: int = Field(default=64, ge=1)
+    max_leases_per_newcomer: int = Field(default=2, ge=1)
 
     # --- referee: this machine re-runs suspicious work and every certificate checker ---
     referee_cores: int = Field(default=1, ge=1)
     referee_memory_bytes: int = Field(default=2 * GIB, ge=65536)
-    referee_wall_seconds: float = Field(default=6 * 3600, gt=0)
+    referee_wall_seconds: float = Field(default=24 * 3600, gt=0)
+    max_fuel: int = Field(default=10**13, ge=1, le=MAX_FUEL)
 
     # --- resources ---
     min_free_bytes: int = Field(default=GIB, ge=0)
@@ -81,10 +85,20 @@ registration = "open"
 audit_rate = 0.05
 probation = 3
 
-# What this machine may spend on re-execution and on certificate checkers. Tasks that need more memory than this are
-# refused when a graph is submitted, because nobody here could ever check them.
+# Spend idle time re-executing further results, at the lowest priority. The more of a computation is audited, the less
+# room there is for a lie to survive in it. Turn off if this machine's processor time is metered.
+idle_audits = true
+
+# What this machine may spend on re-execution and on certificate checkers. Tasks beyond these limits are refused when a
+# graph is submitted, because nobody here could ever check them. As a rule of thumb, one core keeps up with the audits of
+# about 40 volunteer cores.
 referee_cores = 1
 referee_memory_bytes = 2147483648
+max_fuel = 10000000000000
+
+# If this machine overrules more than this many volunteers in a day, it stops judging and asks you. Many "liars" at once
+# are more likely a compiler bug on one kind of processor.
+max_suspensions_per_day = 10
 
 # Stop handing out work when the disk has less free space than this.
 min_free_bytes = 1073741824

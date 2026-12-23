@@ -49,7 +49,7 @@ def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
     unit = Unit.from_wire(header["unit"])
     wasm, compiled, *contents = blobs
     # Compile on this thread only. A compiler thread pool would be started before the lockdown and stay outside it.
-    prepared = engine.make_engine(parallel_compilation=False)
+    prepared = engine.make_engine(unit.limits.memory_bytes, parallel_compilation=False)
     warm_up(prepared)  # force every lazy import and allocation while files can still be opened
 
     in_transit = 3 * sum(map(len, blobs)) + 3 * unit.limits.output_bytes
@@ -80,7 +80,14 @@ def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
     write_frame(replies, reply, [fresh, *(execution.outputs[name] for name in names)])
 
 
+def _fail_stop(_: object) -> None:
+    os._exit(70)
+
+
 def main() -> None:
+    # An exception that strikes in the instant before a host function's own error handling would be printed, dropped, and
+    # reported to the guest as a successful call. Die instead: no answer is better than a wrong one.
+    sys.unraisablehook = _fail_stop
     lockdown.lower_priority()
     # Keep the reply pipe to ourselves: anything that prints must not corrupt the protocol.
     replies = os.fdopen(os.dup(1), "wb")

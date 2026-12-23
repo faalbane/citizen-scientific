@@ -114,6 +114,17 @@ def resolve(node: Node, runtime: str, outcomes: Mapping[str, Outcome]) -> Unit:
     return Unit(runtime=runtime, kernel=node.kernel, args=node.args, env=node.env, files=files, limits=node.limits)
 
 
+def satisfies(needed: Unit, computed: Unit, outcome: Outcome) -> bool:
+    """Whether a result for ``computed`` is also the result for ``needed``.
+
+    They are the same unit, or differ only in fuel and output limits that a success stayed within. The hub reuses results
+    by this rule and the verifier accepts them by it. (Output sizes are not visible here; whoever has them must compare.)
+    """
+    if needed == computed:
+        return True
+    return needed.core_key == computed.core_key and outcome.status == "ok" and outcome.fuel <= needed.limits.fuel
+
+
 def checker_unit(unit: Unit, policy: CertificatePolicy, outcome: Outcome, challenge: str) -> Unit:
     """The unit that decides whether the certified ``outcome`` is a valid answer to ``unit``.
 

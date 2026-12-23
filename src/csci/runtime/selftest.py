@@ -15,7 +15,7 @@ from csci.runtime import abi, engine
 
 # Outcome digest of the probe on every conforming machine. If this ever changes, results change, and RUNTIME_ID must
 # change with it.
-GOLDEN_PROBE_OUTCOME: Final = "sha256:f18d01bffaa1862e358d67c63e839145252852662c020d5aa0e9955e06f859e1"
+GOLDEN_PROBE_OUTCOME: Final = "sha256:8f7a97a3625bffe11fd428febc0335961e9e82105bd06fc259d5ae59caa0f365"
 
 _WARM_UP_MODULE: Final = """
 (module
@@ -28,7 +28,10 @@ _WARM_UP_MODULE: Final = """
   (data (i32.const 1024) "\\10\\04\\00\\00\\02\\00\\00\\00")
   (data (i32.const 1040) "ok")
   (data (i32.const 1056) "in/missing")
+  (data (i32.const 1072) "\\00\\00\\00\\00\\00\\00\\10\\00")
   (func (export "_start")
+    ;; Some libraries switch the processor to flushing tiny numbers to zero. Refuse to compute like that.
+    (if (f64.eq (f64.div (f64.load (i32.const 1072)) (f64.const 2)) (f64.const 0)) (then return))
     (drop (call $write (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 1032)))
     (drop (call $random (i32.const 1088) (i32.const 8)))
     (drop (call $clock (i32.const 0) (i64.const 0) (i32.const 1088)))

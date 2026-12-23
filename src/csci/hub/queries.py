@@ -15,9 +15,18 @@ from csci.hub.db import row_or_none
 from csci.model import Manifest, Outcome
 
 PAGE: Final = 500
-MEGA: Final = 10**6
 
 Json = dict[str, Any]
+
+# How well accepted results are supported, from strongest to weakest. Of these, "pending" ones are still going to be
+# re-executed by the hub, and "doubted" ones because somebody who vouched for them was caught lying.
+_EVIDENCE: Final = (
+    "count(*) FILTER (WHERE j.audited) AS audited, "
+    "count(*) FILTER (WHERE NOT j.audited AND j.mode = 'certificate') AS certified, "
+    "count(*) FILTER (WHERE NOT j.audited AND j.mode = 'quorum') AS voted, "
+    "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM audits a WHERE a.job = j.id)) AS pending, "
+    "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM audits a WHERE a.job = j.id AND a.priority >= 2)) AS doubted"
+)
 
 
 def stats(hub: Hub) -> Json:
@@ -26,13 +35,11 @@ def stats(hub: Hub) -> Json:
         runs = {row["state"]: row["n"] for row in tx.execute("SELECT state, count(*) AS n FROM runs GROUP BY state")}
         people = tx.execute(
             "SELECT count(*) AS total, count(*) FILTER (WHERE seen_at > ? AND status = 'active') AS active, "
-            "coalesce(sum(accepted), 0) AS accepted, coalesce(sum(fuel), 0) AS fuel FROM workers",
+            "coalesce(sum(accepted), 0) AS accepted, coalesce(sum(megafuel), 0) AS megafuel FROM workers",
             (hub.now() - RECENTLY_SEEN_SECONDS,),
         ).fetchone()
         evidence = tx.execute(
-            "SELECT count(*) FILTER (WHERE mode = 'certificate') AS certificates, "
-            "count(*) FILTER (WHERE mode = 'quorum' AND audited) AS audited, "
-            "count(*) FILTER (WHERE mode = 'quorum' AND NOT audited) AS votes_only FROM jobs WHERE state = 'accepted'"
+            f"SELECT {_EVIDENCE} FROM (SELECT DISTINCT j.id, j.mode, j.audited FROM jobs j WHERE j.state = 'accepted') j"
         ).fetchone()
         return {
             "runs": {
@@ -41,9 +48,10 @@ def stats(hub: Hub) -> Json:
             "tasks": {state: jobs.get(state, 0) for state in ("open", "review", "accepted", "failed", "cancelled")},
             "volunteers": {"total": people["total"], "active": people["active"]},
             "results": people["accepted"],
-            "megafuel": people["fuel"] // MEGA,
+            "megafuel": people["megafuel"],
             "evidence": dict(evidence),
-            "audits_waiting": tx.execute("SELECT count(*) FROM audits").fetchone()[0],
+            "audits_owed": tx.execute("SELECT count(*) FROM audits WHERE priority >= 1").fetchone()[0],
+            "needs_operator": hub.needs_operator(),
             "log_size": hub.log.size(tx),
             "retracted": tx.execute("SELECT count(*) FROM retracted").fetchone()[0],
         }
@@ -89,10 +97,8 @@ def run(hub: Hub, run_id: str) -> Json:
             for item in tx.execute("SELECT state, count(*) AS n FROM nodes WHERE run = ? GROUP BY state", (run_id,))
         }
         evidence = tx.execute(
-            "SELECT count(DISTINCT j.id) FILTER (WHERE j.mode = 'certificate') AS certificates, "
-            "count(DISTINCT j.id) FILTER (WHERE j.mode = 'quorum' AND j.audited) AS audited, "
-            "count(DISTINCT j.id) FILTER (WHERE j.mode = 'quorum' AND NOT j.audited) AS votes_only "
-            "FROM nodes n JOIN jobs j ON j.id = n.job WHERE n.run = ? AND n.state = 'done'",
+            f"SELECT {_EVIDENCE} FROM (SELECT DISTINCT j.id, j.mode, j.audited FROM nodes n JOIN jobs j ON j.id = n.job "
+            "WHERE n.run = ? AND n.state = 'done') j",
             (run_id,),
         ).fetchone()
         results = [
@@ -174,7 +180,7 @@ def _worker_row(row: sqlite3.Row, now: float) -> Json:
         "status": row["status"],
         "accepted": row["accepted"],
         "rejected": row["rejected"],
-        "megafuel": row["fuel"] // MEGA,
+        "megafuel": row["megafuel"],
         "active": now - row["seen_at"] < RECENTLY_SEEN_SECONDS,
         "joined_at": int(row["created_at"]),
     }
@@ -183,7 +189,7 @@ def _worker_row(row: sqlite3.Row, now: float) -> Json:
 def workers(hub: Hub) -> Json:
     """The leaderboard."""
     with hub.db.read() as tx:
-        rows = tx.execute("SELECT * FROM workers ORDER BY accepted DESC, fuel DESC, created_at, id LIMIT 100")
+        rows = tx.execute("SELECT * FROM workers ORDER BY accepted DESC, megafuel DESC, created_at, id LIMIT 100")
         return {"workers": [_worker_row(row, hub.now()) for row in rows]}
 
 
