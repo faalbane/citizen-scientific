@@ -17,6 +17,7 @@ import os
 import platform
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import Final
 
@@ -31,6 +32,8 @@ _RET_ALLOW, _RET_ERRNO, _RET_KILL = 0x7FFF_0000, 0x0005_0000, 0x8000_0000
 _OFFSET_NR, _OFFSET_ARCH, _OFFSET_ARG0_LOW = 0, 4, 16
 _X32_SYSCALL_BIT = 0x4000_0000
 _CLONE_THREAD = 0x0001_0000
+
+_PATIENCE_SECONDS = 5.0
 
 # What an interpreter plus a JIT compiler needs once everything is loaded: use the pipes it already has, manage its
 # own memory and threads, read clocks, exit. (x86-64 number, arm64 number); None where the call does not exist.
@@ -217,6 +220,18 @@ def limit_memory(guest_bytes: int, overhead_bytes: int) -> None:
         resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
 
 
+def _wait_until_alone() -> None:
+    """Return once this process has a single thread. Landlock binds only the calling thread and those it starts later.
+
+    A thread that has ended, and was even joined, stays on the kernel's list for another moment.
+    """
+    deadline = time.monotonic() + _PATIENCE_SECONDS
+    while (threads := sum(1 for _ in Path("/proc/self/task").iterdir())) != 1:
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"cannot lock down a process that already has {threads} threads")
+        time.sleep(0.001)
+
+
 def apply() -> list[str]:
     """Give up privileges for good. Returns the names of the mechanisms now in force.
 
@@ -225,10 +240,7 @@ def apply() -> list[str]:
     """
     if sys.platform != "linux":
         return []
-    # Landlock binds only the calling thread and the ones it starts later.
-    threads = len(list(Path("/proc/self/task").iterdir()))
-    if threads != 1:
-        raise RuntimeError(f"cannot lock down a process that already has {threads} threads")
+    _wait_until_alone()
     libc = _libc()
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         raise _fail("no_new_privs")

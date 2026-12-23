@@ -177,19 +177,25 @@ def test_hints_for_authors() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="OS lockdown is Linux only in v0.1")
-def test_lockdown_refuses_a_process_with_other_threads() -> None:
-    """A thread started earlier would keep its privileges while sharing memory with the hostile one."""
-    script = """
+@pytest.mark.parametrize(("lives", "result"), [(0.3, "locked down"), (60, "already has 2 threads")])
+def test_lockdown_never_leaves_another_thread_outside(lives: float, result: str) -> None:
+    """A thread started earlier would keep its privileges while sharing memory with the hostile one.
+
+    One that is just ending is waited for. Even after it was joined, it can stay on the kernel's list for a moment.
+    """
+    script = f"""
 import threading, time
 from csci.runtime import lockdown
-threading.Thread(target=time.sleep, args=(5,), daemon=True).start()
+threading.Thread(target=time.sleep, args=({lives},), daemon=True).start()
+lockdown._PATIENCE_SECONDS = 2.0
 try:
     lockdown.apply()
+    print("locked down")
 except RuntimeError as error:
     print(error)
 """
     completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=60)
-    assert "already has 2 threads" in completed.stdout, completed.stderr
+    assert result in completed.stdout, completed.stderr
 
 
 class TestFrames:
