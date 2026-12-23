@@ -7,8 +7,8 @@ from pydantic import ValidationError
 
 from csci import Graph, GraphError, certificate, quorum
 from csci.canonical import digest_bytes
-from csci.dag import MissingOutput, checker_unit, plan, resolve
-from csci.model import CertificatePolicy, Manifest, Outcome
+from csci.dag import MissingOutput, checker_unit, plan, resolve, satisfies
+from csci.model import CertificatePolicy, Limits, Manifest, Outcome, Unit
 
 D = digest_bytes(b"kernel")
 
@@ -180,3 +180,35 @@ def test_manifest_digest_round_trip() -> None:
     original = graph.manifest()
     assert Manifest.from_json(original.to_canonical()) == original
     assert Manifest.from_json(original.to_canonical()).digest == original.digest
+
+
+FAILED = Outcome(status="failed", reason="exit", exit_code=1, fuel=50, outputs={})
+
+
+def success(fuel: int) -> Outcome:
+    return Outcome(status="ok", reason="exit", exit_code=0, fuel=fuel, outputs={})
+
+
+@pytest.mark.parametrize(
+    ("changes", "outcome", "answers"),
+    [
+        ({}, success(50), True),
+        ({}, FAILED, True),  # the very same unit
+        ({"fuel": 51}, success(50), True),
+        ({"fuel": 50}, success(50), False),  # who uses up all fuel has failed
+        ({"fuel": 1000}, FAILED, False),
+        ({"fuel": 99}, success(0), False),  # a certified outcome does not say how much fuel it took
+        ({"fuel": 1000}, success(0), True),
+        ({"output_bytes": 1001}, success(50), True),
+        ({"output_bytes": 999}, success(50), False),  # files in /tmp count as well, and nobody knows about them
+        ({"memory_bytes": 2**17}, success(50), False),  # which the kernel could have noticed
+    ],
+)
+def test_a_result_answers_only_what_would_have_had_the_same_result(
+    changes: dict[str, int], outcome: Outcome, answers: bool
+) -> None:
+    limits = Limits(fuel=100, memory_bytes=2**16, output_bytes=1000)
+    computed = Unit(runtime="r", kernel=digest_bytes(b"k"), limits=limits)
+    needed = computed.model_copy(update={"limits": limits.model_copy(update=changes)})
+    assert satisfies(needed, computed, outcome) == answers
+    assert not satisfies(needed.model_copy(update={"args": ["other"]}), computed, outcome)

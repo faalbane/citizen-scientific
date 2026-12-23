@@ -280,6 +280,7 @@ class CertificatePolicy(Model):
     def _outputs_are_canonical(self) -> Self:
         if self.outputs != sorted(set(self.outputs)):
             raise ValueError("outputs must be sorted and unique")
+        check_no_path_conflicts(self.outputs)
         return self
 
 
@@ -352,6 +353,8 @@ class Node(Model):
             raise ValueError("input paths below claim/ are reserved for checkers")
         if any(name.startswith(_RESERVED_ENV_PREFIX) for name in self.env):
             raise ValueError("environment variables starting with CSCI_ are reserved")
+        if isinstance(self.policy, CertificatePolicy) and len(self.files) + len(self.policy.outputs) > MAX_FILES:
+            raise ValueError(f"the checker gets all input files and the outputs, which may be {MAX_FILES} at most")
         return self
 
     def dependencies(self) -> set[str]:
@@ -377,7 +380,7 @@ class Manifest(Model):
     contact: Line | None = None
     license: Line | None = None
     kernels: dict[NodeId, KernelInfo] = Field(min_length=1, max_length=1000)
-    nodes: list[Node] = Field(min_length=1, max_length=MAX_NODES)
+    nodes: list[Node] = Field(min_length=1, max_length=MAX_NODES, fail_fast=True)
 
     @property
     def digest(self) -> str:

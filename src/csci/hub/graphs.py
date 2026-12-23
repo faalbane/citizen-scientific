@@ -9,13 +9,16 @@ from __future__ import annotations
 import sqlite3
 from collections import deque
 from collections.abc import Iterable
+from typing import Final
 
-from csci.dag import GraphError, MissingOutput, Plan, plan, resolve
+from csci.dag import GraphError, MissingOutput, Plan, plan, resolve, satisfies
 from csci.evidence import RunEntry, Submission
 from csci.hub.db import row_or_none
-from csci.hub.state import Conflict, Forbidden, HubError, HubState, NotFound, outcome_of
+from csci.hub.state import Conflict, Forbidden, HubError, HubState, NotFound, outcome_of, unit_of
 from csci.model import CertificatePolicy, Manifest, Node, Outcome, QuorumPolicy, Unit, policy_digest
 from csci.runtime.abi import RUNTIME_ID
+
+MAX_NODE_CHARS: Final = 2**21
 
 
 class Graphs(HubState):
@@ -40,8 +43,13 @@ class Graphs(HubState):
         with self.db.read() as tx:
             if row_or_none(tx.execute("SELECT id FROM submitters WHERE id = ?", (identity,))) is None:
                 raise Forbidden(
-                    f"{identity} may not submit to this hub; its operator can allow it with `csci hub authorize {identity}`"
+                    f"{identity} may not submit to this hub; its operator can allow it with `csci hub authorize DIR {identity}`"
                 )
+
+    def supplied(self, submitter: str, digest: str) -> None:
+        """Remember who sent this file, so that they, and only they, can use it in a graph."""
+        with self.db.write() as tx:
+            tx.execute("INSERT OR IGNORE INTO supplies (digest, submitter) VALUES (?, ?)", (digest, submitter))
 
     def submit(self, submitter: str, manifest: Manifest, signature: str) -> str:
         """Register a computation and start handing it out."""
@@ -53,12 +61,13 @@ class Graphs(HubState):
         )
         if not entry.is_valid():
             raise Forbidden("the submission is not signed for this manifest and this hub")
-        graph = self._acceptable(manifest)
+        graph = self._acceptable(manifest, submitter)
+        specs = [self._described(graph.nodes[node]) for node in graph.order]
         stored = self.blobs.put(manifest.to_canonical())
         position = {node: index for index, node in enumerate(graph.order)}
         with self.db.write() as tx:
             sequence = tx.execute("SELECT coalesce(max(seq), 0) + 1 FROM runs").fetchone()[0]
-            run = f"{manifest.name[:40]}-{sequence}"
+            run = f"{manifest.name[:40].replace('.', '-')}-{sequence}"  # paths that get signed contain no dots
             for digest in {stored, *manifest.blobs()}:
                 self._publish_blob(tx, digest)
             # Logged before any result exists, so nobody can later present only the computations that worked out.
@@ -75,11 +84,11 @@ class Graphs(HubState):
                         run,
                         position[node],
                         node,
-                        graph.nodes[node].to_canonical().decode("utf-8"),
+                        spec,
                         graph.height[node],
                         len(graph.nodes[node].dependencies()),
                     )
-                    for node in graph.order
+                    for node, spec in zip(graph.order, specs, strict=True)
                 ),
             )
             tx.executemany(
@@ -94,7 +103,29 @@ class Graphs(HubState):
             self._schedule(tx, run, roots)
         return run
 
-    def _acceptable(self, manifest: Manifest) -> Plan:
+    @staticmethod
+    def _described(node: Node) -> str:
+        """A task as it is stored, and in much the same form sent to every volunteer who takes it."""
+        spec = node.to_canonical().decode("utf-8")
+        if len(spec) > MAX_NODE_CHARS:
+            raise HubError(f"task {node.id!r} takes {len(spec)} characters to describe; put large arguments into files")
+        return spec
+
+    def _missing(self, digests: Iterable[str], submitter: str) -> list[str]:
+        """Files that ``submitter`` has to upload first. One that is here for another reason is not mentioned."""
+        usable = (
+            "SELECT EXISTS (SELECT 1 FROM public_blobs WHERE digest = :digest) "
+            "OR EXISTS (SELECT 1 FROM supplies WHERE digest = :digest AND submitter = :submitter)"
+        )
+        with self.db.read() as tx:
+            return sorted(
+                digest
+                for digest in digests
+                if digest not in self.blobs
+                or not tx.execute(usable, {"digest": digest, "submitter": submitter}).fetchone()[0]
+            )
+
+    def _acceptable(self, manifest: Manifest, submitter: str) -> Plan:
         """Everything that can be known to go wrong is refused here and not hours later."""
         try:
             graph = plan(manifest)
@@ -102,8 +133,7 @@ class Graphs(HubState):
             raise HubError(str(exc)) from exc
         if manifest.runtime != RUNTIME_ID:
             raise HubError(f"the graph targets runtime {manifest.runtime}, this hub runs {RUNTIME_ID}")
-        missing = sorted(digest for digest in manifest.blobs() if digest not in self.blobs)
-        if missing:
+        if missing := self._missing(manifest.blobs(), submitter):
             raise Conflict(f"{len(missing)} files have not been uploaded yet, starting with {missing[0]}")
         for info in manifest.kernels.values():
             if self.blobs.size(info.digest) > self.config.max_kernel_bytes:
@@ -184,7 +214,7 @@ class Graphs(HubState):
             (core_key, policy_key),
         ):
             outcome = outcome_of(known)
-            if self._fits(tx, outcome, unit):
+            if satisfies(unit, unit_of(known), outcome):
                 return known["id"], outcome
         cursor = tx.execute(
             "INSERT INTO jobs (run, unit_key, core_key, policy_key, unit, policy, mode, memory_bytes, height, state, "
@@ -221,16 +251,6 @@ class Graphs(HubState):
             "UPDATE leases SET state = 'revoked' WHERE job = :job AND id NOT IN (SELECT lease FROM votes WHERE job = :job)",
             {"job": job},
         )
-
-    def _fits(self, tx: sqlite3.Connection, outcome: Outcome, unit: Unit) -> bool:
-        """Whether a success obtained under other fuel and output limits would have happened under this unit's too."""
-        if outcome.status != "ok" or outcome.fuel > unit.limits.fuel:
-            return False
-        sizes = [
-            tx.execute("SELECT size FROM public_blobs WHERE digest = ?", (digest,)).fetchone()["size"]
-            for digest in outcome.outputs.values()
-        ]
-        return sum(sizes) <= unit.limits.output_bytes
 
     def _job_settled(self, tx: sqlite3.Connection, job_id: int) -> None:
         """Tell every run that waits for this job."""
@@ -305,7 +325,7 @@ class Graphs(HubState):
             if submitter is not None and row["submitter"] != submitter:
                 raise Forbidden("this run was submitted by somebody else")
             if row["state"] != "running":
-                raise Conflict(f"this run has already {row['state']}")
+                raise Conflict(f"there is nothing left to cancel, the run has ended: {row['state']}")
             self._stop_run(tx, run, "cancelled", None)
 
     def _stop_run(self, tx: sqlite3.Connection, run: str, state: str, detail: str | None) -> None:

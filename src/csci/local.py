@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
+from functools import partial
 from typing import Final, Literal
 
 from csci.blobs import BlobStore
@@ -35,6 +36,7 @@ class NodeResult:
     wall_seconds: float = 0.0
     message: str = ""  # the last words of a kernel or checker that failed
     hints: Diagnostics | None = None
+    fuel: int = 0  # what the kernel used, also where a certified outcome does not say
 
 
 def execute_unit(
@@ -75,23 +77,30 @@ def _run_node(
 ) -> NodeResult:
     try:
         result = execute_unit(unit, blobs, wall_seconds=wall_seconds, cancel=cancel, cache=cache)
-        outcome, seconds, hints = result.execution.outcome, result.wall_seconds, result.execution.diagnostics
+        outcome = result.execution.outcome
+        ended = partial(
+            NodeResult,
+            node.id,
+            unit=unit,
+            wall_seconds=result.wall_seconds,
+            fuel=outcome.fuel,
+            hints=result.execution.diagnostics,
+        )
         if outcome.status != "ok":
             message = last_words(result.execution.outputs["stderr"])
-            return NodeResult(node.id, "failed", describe_failure(outcome), unit, outcome, seconds, message, hints)
+            return ended("failed", describe_failure(outcome), outcome=outcome, message=message)
         if isinstance(node.policy, CertificatePolicy):
             outcome = outcome.certified(node.policy.outputs)
             if outcome.status != "ok":
-                expected = ", ".join(node.policy.outputs)
-                return NodeResult(node.id, "failed", f"did not produce {expected}", unit, outcome, seconds, "", hints)
+                return ended("failed", f"did not produce {', '.join(node.policy.outputs)}", outcome=outcome)
             check_unit = checker_unit(unit, node.policy, outcome, secrets.token_hex(32))
             check = execute_unit(check_unit, blobs, wall_seconds=wall_seconds, cancel=cancel, cache=cache)
             verdict = check.execution.outcome
             if verdict.status != "ok":
                 detail = f"the checker rejected the output ({describe_failure(verdict)})"
                 message = last_words(check.execution.outputs["stderr"])
-                return NodeResult(node.id, "failed", detail, unit, outcome, seconds, message, hints)
-        return NodeResult(node.id, "done", "ok", unit, outcome, seconds, "", hints)
+                return ended("failed", detail, outcome=outcome, message=message)
+        return ended("done", "ok", outcome=outcome)
     except HostError as exc:
         return NodeResult(node.id, "failed", str(exc), unit)
 

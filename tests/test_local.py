@@ -75,6 +75,9 @@ def test_a_failing_kernel_gets_to_explain_itself(tmp_path: Path) -> None:
     results = run(graph, tmp_path)
     assert (results["kernel"].detail, results["kernel"].message) == ("exited with status 3", "bad [2Jinput")
     assert results["checker"].message == "bad [2Jinput", "and terminal control sequences are defused"
+    outcome = results["checker"].outcome
+    assert outcome is not None
+    assert results["checker"].fuel > 10_000 > outcome.fuel == 0, "the author learns what the certificate leaves out"
 
 
 def test_host_problems_are_reported(tmp_path: Path) -> None:

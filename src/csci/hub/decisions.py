@@ -19,7 +19,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from csci.evidence import AcceptEntry, AuditEntry, Claims, RetractEntry, Vote
+from csci.evidence import MAX_VOTES, AcceptEntry, AuditEntry, Claims, RetractEntry, Vote
 from csci.hub.db import row_or_none
 from csci.hub.graphs import Graphs
 from csci.hub.state import MEGA, clean, outcome_of, policy_of, unit_of
@@ -99,8 +99,8 @@ class Decisions(Graphs):
             needed, audit_welcome = 1, job["referee_errors"] < MAX_REFEREE_ERRORS
         active = tx.execute("SELECT count(*) FROM leases WHERE job = ? AND state = 'active'", (job_id,)).fetchone()[0]
         tx.execute(
-            "UPDATE jobs SET wanted = ?, votes = ?, review = ?, changed_at = ? WHERE id = ?",
-            (max(needed - active, 0), len(votes), "audit" if audit_welcome else None, self.now(), job_id),
+            "UPDATE jobs SET wanted = ?, review = ?, changed_at = ? WHERE id = ?",
+            (max(needed - active, 0), "audit" if audit_welcome else None, self.now(), job_id),
         )
 
     def _confidence(
@@ -184,9 +184,9 @@ class Decisions(Graphs):
             tx.executemany("UPDATE votes SET verdict = ? WHERE id = ?", [(verdict, vote["id"]) for vote in group])
         index = self._append_receipt(tx, job, outcome, supporters, dissenters, method=method, audited=audited)
         tx.execute(
-            "UPDATE jobs SET state = 'accepted', review = NULL, detail = NULL, wanted = 0, votes = ?, outcome = ?, "
+            "UPDATE jobs SET state = 'accepted', review = NULL, detail = NULL, wanted = 0, outcome = ?, "
             "receipt = ?, audited = ?, changed_at = ? WHERE id = ?",
-            (len(votes), outcome.to_canonical().decode("utf-8"), index, audited, now, job["id"]),
+            (outcome.to_canonical().decode("utf-8"), index, audited, now, job["id"]),
         )
         tx.execute("UPDATE leases SET state = 'revoked' WHERE job = ? AND state IN ('active', 'expired')", (job["id"],))
         for vote in supporters:
@@ -217,8 +217,9 @@ class Decisions(Graphs):
                 unit=unit_of(job),
                 policy=policy_of(job),
                 outcome=outcome,
-                votes=[Vote.from_json(vote["vote"]) for vote in supporters],
-                dissent=[Vote.from_json(vote["vote"]) for vote in dissenters],
+                # Volunteers decide how many votes there are, and must not be able to make a receipt that cannot be written.
+                votes=[Vote.from_json(vote["vote"]) for vote in supporters[:MAX_VOTES]],
+                dissent=[Vote.from_json(vote["vote"]) for vote in dissenters[:MAX_VOTES]],
                 claims=Claims(method=method, audited=audited, accepted_at=int(self.now())),
             ),
         )
@@ -407,30 +408,32 @@ class Decisions(Graphs):
                 tx.execute("UPDATE votes SET verdict = 'refuted' WHERE id = ?", (claim.vote,))
             self._reopen(tx, review.job)
 
-    def contradicts_volunteers(self, review: Review, outcome: Outcome) -> bool:
+    def _contradicts_volunteers(self, tx: sqlite3.Connection, review: Review, outcome: Outcome) -> bool:
         """Whether recording this outcome would declare somebody's result wrong."""
-        with self.db.read() as tx:
-            if review.kind == "background":
-                return outcome_of(self._job(tx, review.job)).digest != outcome.digest
-            others = "SELECT 1 FROM votes WHERE job = ? AND verdict = 'pending' AND outcome_key != ? LIMIT 1"
-            return row_or_none(tx.execute(others, (review.job, outcome.digest))) is not None
+        if review.kind == "background":
+            return outcome_of(self._job(tx, review.job)).digest != outcome.digest
+        others = "SELECT 1 FROM votes WHERE job = ? AND verdict = 'pending' AND outcome_key != ? LIMIT 1"
+        return row_or_none(tx.execute(others, (review.job, outcome.digest))) is not None
 
-    def unit_executed(self, review: Review, outcome: Outcome) -> None:
+    def unit_executed(self, review: Review, outcome: Outcome, *, reproduced: bool) -> bool:
         """Record what this machine got when it ran the unit itself. Its word is final.
 
-        ``outcome`` must have been reproduced: the referee runs a unit twice before contradicting anybody.
+        So it has to be sure before it contradicts anybody. If ``outcome`` does, and was not ``reproduced`` yet, nothing is
+        recorded and the answer is False. Only this transaction can tell: votes keep coming in while a unit is running.
         """
-        contradiction = self.contradicts_volunteers(review, outcome)
         with self.db.write() as tx:
-            if contradiction and self._too_many_culprits(tx):
-                self._ask_operator(tx, review)
-                return
+            if self._contradicts_volunteers(tx, review, outcome):
+                if not reproduced:
+                    return False
+                if self._too_many_culprits(tx):
+                    self._ask_operator(tx, review)
+                    return True
             job = self._job(tx, review.job)
             if review.kind == "background":
                 self._audit_done(tx, job, outcome)
-                return
+                return True
             if job["state"] != "review":
-                return
+                return True
             votes = tx.execute(
                 "SELECT outcome_key FROM votes WHERE job = ? AND verdict = 'pending'", (job["id"],)
             ).fetchall()
@@ -444,6 +447,7 @@ class Decisions(Graphs):
                 method = "certificate"
             self._accept(tx, job, outcome, method=method, audited=True)
             self._suspend_culprits(tx, culprits)
+        return True
 
     def undecidable(self, review: Review, detail: str) -> None:
         """The task itself is broken: even an honest execution cannot satisfy its policy."""
@@ -455,11 +459,7 @@ class Decisions(Graphs):
         """This machine could not execute the unit or the checker."""
         with self.db.write() as tx:
             if review.kind == "background":
-                tx.execute(
-                    "INSERT INTO audits (job, priority, not_before) VALUES (?, 0, ?) "
-                    "ON CONFLICT (job) DO UPDATE SET not_before = excluded.not_before",
-                    (review.job, self.now() + AUDIT_RETRY_SECONDS),
-                )
+                self._postpone_audit(tx, review.job)
                 return
             job = self._job(tx, review.job)
             if job["state"] != "review":
@@ -472,8 +472,20 @@ class Decisions(Graphs):
                 return  # stays in review and is tried again
             if review.kind == "audit":
                 self._reopen(tx, review.job)  # decide without this machine, on the strength of the votes
+            elif review.kind == "check":
+                # A claim can be made so that its checker crashes. That says nothing about the task, so run the kernel instead.
+                tx.execute("UPDATE jobs SET referee_errors = 0 WHERE id = ?", (review.job,))
+                self._send_to_review(tx, review.job, "dispute")
             else:
                 self._fail(tx, review.job, f"the hub cannot run this task to settle it: {reason}")
+
+    def _postpone_audit(self, tx: sqlite3.Connection, job: int) -> None:
+        """Come back to it later. An audit that was only for passing the time has no entry yet, and would be next again."""
+        tx.execute(
+            "INSERT INTO audits (job, priority, not_before) VALUES (?, 0, ?) "
+            "ON CONFLICT (job) DO UPDATE SET not_before = excluded.not_before",
+            (job, self.now() + AUDIT_RETRY_SECONDS),
+        )
 
     def _audit_done(self, tx: sqlite3.Connection, job: sqlite3.Row, outcome: Outcome) -> None:
         tx.execute("DELETE FROM audits WHERE job = ?", (job["id"],))
@@ -544,7 +556,7 @@ class Decisions(Graphs):
         )
         runs = tx.execute(
             "SELECT DISTINCT r.id, r.state FROM nodes n JOIN runs r ON r.id = n.run WHERE n.job = ? "
-            "AND n.state IN ('done', 'failed') AND r.state IN ('running', 'succeeded', 'failed')",
+            "AND n.state IN ('done', 'failed') AND r.state IN ('running', 'succeeded', 'failed', 'retracted')",
             (job["id"],),
         ).fetchall()
         for run in runs:
@@ -553,7 +565,8 @@ class Decisions(Graphs):
             else:
                 # People may already rely on it. Leave the record as it is, clearly marked. Submitting the same graph
                 # again recomputes only what is affected.
-                detail = f"log entry {job['receipt']} was wrong and has been retracted; submit the graph again"
+                entry = f"log entry {job['receipt']}{' and others' if run['state'] == 'retracted' else ''}"
+                detail = f"{entry} turned out to be wrong and retracted; submit the graph again"
                 tx.execute("UPDATE runs SET state = 'retracted', detail = ? WHERE id = ?", (detail, run["id"]))
         self._suspend_culprits(tx, culprits)
 
@@ -574,13 +587,15 @@ class Decisions(Graphs):
 
     def _ask_operator(self, tx: sqlite3.Connection, review: Review) -> None:
         if review.kind == "background":
-            tx.execute("UPDATE audits SET not_before = ? WHERE job = ?", (self.now() + AUDIT_RETRY_SECONDS, review.job))
+            self._postpone_audit(tx, review.job)
         else:
             tx.execute("UPDATE jobs SET review = 'operator' WHERE id = ? AND state = 'review'", (review.job,))
 
     def needs_operator(self) -> bool:
+        """Whether something waits for :meth:`trust_referee`, or would the next time this machine overrules somebody."""
         with self.db.read() as tx:
-            return self._too_many_culprits(tx)
+            parked = "SELECT 1 FROM jobs WHERE state = 'review' AND review = 'operator' LIMIT 1"
+            return row_or_none(tx.execute(parked)) is not None or self._too_many_culprits(tx)
 
     def trust_referee(self) -> int:
         """The operator has looked and sides with this machine. Returns how many jobs were waiting for that."""

@@ -4,7 +4,18 @@ import pytest
 from pydantic import ValidationError
 
 from csci.canonical import digest_bytes
-from csci.model import Limits, Outcome, QuorumPolicy, Unit, policy_digest
+from csci.model import (
+    MAX_FILES,
+    BlobRef,
+    CertificatePolicy,
+    Checker,
+    Limits,
+    Node,
+    Outcome,
+    QuorumPolicy,
+    Unit,
+    policy_digest,
+)
 from csci.runtime import abi
 
 D = digest_bytes(b"")
@@ -104,6 +115,17 @@ def test_strictness(changes: dict[str, object]) -> None:
 def test_contradictory_outcomes(changes: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         Outcome.from_wire({"status": "ok", "reason": "exit", "exit_code": 0, "fuel": 0, "outputs": {}, **changes})
+
+
+def test_certificates_that_nobody_could_check() -> None:
+    """The checker gets the inputs and the claimed outputs as files, so together they must be a possible set of files."""
+    with pytest.raises(ValidationError, match="'out/a' is a file, so it cannot also contain 'out/a/b'"):
+        CertificatePolicy(checker=Checker(kernel=D), outputs=["out/a", "out/a/b"])
+    policy = CertificatePolicy(checker=Checker(kernel=D), outputs=["out/a", "stdout"])
+    files = {f"in/{index}": BlobRef(blob=D) for index in range(MAX_FILES - 2)}
+    Node(id="n", kernel=D, files=files, policy=policy)
+    with pytest.raises(ValidationError, match="the checker gets all input files and the outputs"):
+        Node(id="n", kernel=D, files={**files, "in/x": BlobRef(blob=D)}, policy=policy)
 
 
 def test_models_are_immutable() -> None:

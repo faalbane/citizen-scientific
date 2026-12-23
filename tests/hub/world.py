@@ -79,9 +79,12 @@ class World:
     # --- scientist -------------------------------------------------------------------------------------
 
     def submit(self, graph: Graph) -> str:
-        for data in graph.blobs.values():
-            self.hub.blobs.put(data)
+        self.supply(graph)
         return self.submit_manifest(graph.manifest())
+
+    def supply(self, graph: Graph) -> None:
+        for data in graph.blobs.values():
+            self.hub.supplied(self.scientist.id, self.hub.blobs.put(data))
 
     def submit_manifest(self, manifest: Manifest) -> str:
         submission = Submission(hub=self.hub.id, manifest=manifest.digest)
@@ -174,7 +177,7 @@ class World:
                     self.hub.blobs.put(data)
                 if isinstance(review.policy, CertificatePolicy):
                     outcome = outcome.certified(review.policy.outputs)
-                self.hub.unit_executed(review, outcome)
+                self.hub.unit_executed(review, outcome, reproduced=True)
         return done
 
     def pass_time(self, seconds: float) -> None:

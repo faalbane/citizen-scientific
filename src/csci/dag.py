@@ -117,12 +117,18 @@ def resolve(node: Node, runtime: str, outcomes: Mapping[str, Outcome]) -> Unit:
 def satisfies(needed: Unit, computed: Unit, outcome: Outcome) -> bool:
     """Whether a result for ``computed`` is also the result for ``needed``.
 
-    They are the same unit, or differ only in fuel and output limits that a success stayed within. The hub reuses results
-    by this rule and the verifier accepts them by it. (Output sizes are not visible here; whoever has them must compare.)
+    They are the same unit, or ``needed`` would certainly have succeeded in the same way under its own limits. The hub reuses
+    results by this rule and the verifier accepts them by it.
     """
     if needed == computed:
         return True
-    return needed.core_key == computed.core_key and outcome.status == "ok" and outcome.fuel <= needed.limits.fuel
+    if needed.core_key != computed.core_key or outcome.status != "ok":
+        return False
+    # A kernel that uses up its fuel to the last unit has failed. How much it used is not known for a certified outcome, and
+    # how much it wrote for none: files left in /tmp count, but nobody sees them. Then only a limit at least as high will do.
+    wanted, had = needed.limits, computed.limits
+    enough_fuel = wanted.fuel >= had.fuel or 0 < outcome.fuel < wanted.fuel
+    return enough_fuel and wanted.output_bytes >= had.output_bytes
 
 
 def checker_unit(unit: Unit, policy: CertificatePolicy, outcome: Outcome, challenge: str) -> Unit:

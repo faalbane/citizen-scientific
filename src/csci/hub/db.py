@@ -113,7 +113,6 @@ CREATE TABLE jobs (
     state         TEXT NOT NULL,          -- open | review | accepted | failed | cancelled
     detail        TEXT,
     wanted        INTEGER NOT NULL,       -- leases that should be handed out now
-    votes         INTEGER NOT NULL DEFAULT 0,
     review        TEXT,                   -- what the referee should do: check | audit | dispute | operator
     outcome       TEXT,
     receipt       INTEGER,                -- log index of the acceptance
@@ -152,6 +151,14 @@ CREATE TABLE uploads (
     PRIMARY KEY (lease, digest)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX uploads_by_digest ON uploads (digest);
+
+-- Files that scientists sent ahead of a graph. Whoever names a file they did not send, and that is not public, is told that
+-- it is missing even if it is here. Otherwise a graph could be used to find out and publish somebody's undecided result.
+CREATE TABLE supplies (
+    digest    TEXT NOT NULL,
+    submitter TEXT NOT NULL,
+    PRIMARY KEY (digest, submitter)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE votes (
     id          INTEGER PRIMARY KEY,
@@ -212,7 +219,7 @@ class Database:
         self._durable = durable
         self._lock = threading.RLock()
         self._local = threading.local()
-        self._readers: list[sqlite3.Connection] = []
+        self._idle: list[sqlite3.Connection] = []  # for reading, while nobody does
         self._writer = self._connect()
         self._depth = 0
         self._writer.execute("PRAGMA journal_mode = WAL")
@@ -259,28 +266,30 @@ class Database:
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
-        """A consistent snapshot that does not wait for writers."""
-        connection: sqlite3.Connection | None = getattr(self._local, "connection", None)
-        if connection is None:
+        """A consistent snapshot that does not wait for writers. May be nested."""
+        outer: sqlite3.Connection | None = getattr(self._local, "reading", None)
+        if outer is not None:
+            yield outer
+            return
+        try:
+            connection = self._idle.pop()
+        except IndexError:
             connection = self._connect()
             connection.execute("PRAGMA query_only = ON")
-            self._local.connection = connection
-            with self._lock:
-                self._readers.append(connection)
-        if connection.in_transaction:
-            yield connection
-            return
         connection.execute("BEGIN")
+        self._local.reading = connection
         try:
             yield connection
         finally:
+            self._local.reading = None
             connection.execute("COMMIT")
+            self._idle.append(connection)
 
     def close(self) -> None:
         with self._lock:
-            for connection in [*self._readers, self._writer]:
+            for connection in [*self._idle, self._writer]:
                 connection.close()
-            self._readers.clear()
+            self._idle.clear()
 
 
 def row_or_none(cursor: sqlite3.Cursor) -> sqlite3.Row | None:

@@ -280,6 +280,17 @@ def test_a_finished_run_is_marked_retracted_and_cheap_to_repeat(tmp_path: Path) 
     assert world.run_state(again) == "succeeded"
 
 
+def test_a_retracted_run_admits_that_there_is_more_than_one_mistake(tmp_path: Path) -> None:
+    world = World(tmp_path, audit_rate=0)
+    run = world.submit(simple_graph(2))
+    for name in ("m1", "m2"):
+        world.work(world.join(name, approved=True), lie)
+    audit_everything(world)
+    assert world.run_state(run) == "retracted"
+    detail = world.one("SELECT detail FROM runs")
+    assert detail == "log entry 2 and others turned out to be wrong and retracted; submit the graph again"
+
+
 def audit_everything(world: World) -> None:
     with world.hub.db.write() as tx:
         tx.execute("INSERT INTO audits (job, priority, not_before) SELECT id, 1, 0 FROM jobs WHERE state = 'accepted'")
@@ -304,6 +315,13 @@ def test_mass_disagreement_asks_the_operator_instead_of_expelling_everybody(tmp_
     world.pass_time(7200)
     world.referee(3)
     assert suspended() == 2, "nothing more happens without the operator"
+    world.submit(simple_graph(name="dispute"))
+    world.work(others[4], lie)
+    world.work(others[6])
+    world.referee(3)
+    world.pass_time(25 * 3600)
+    assert world.one("SELECT review FROM jobs ORDER BY id DESC") == "operator"
+    assert world.hub.needs_operator(), "a day later nobody was overruled lately, but the dispute is still waiting"
     for expected in (4, 6, 8):
         world.hub.trust_referee()
         world.pass_time(20)
@@ -382,6 +400,22 @@ def test_false_claims_cannot_kill_a_task(world: World) -> None:
     assert world.one("SELECT review FROM jobs") == "dispute"
     world.referee()
     assert world.run_state(run) == "succeeded", "the hub runs the kernel itself"
+
+
+def test_a_claim_that_crashes_its_checker_cannot_kill_a_task(world: World) -> None:
+    """Checkers read what strangers wrote. If one overflows its stack over a claim, that says nothing about the task."""
+    run = world.submit(certificate_graph())
+    world.truth = fold(-8)
+    mallory = world.join("mallory")
+    world.work(mallory, fold(-99))
+    for _ in range(3):
+        review = world.hub.next_review("check")
+        assert review is not None
+        world.hub.review_failed(review, "the kernel recursed deeper than this machine allows")
+    assert world.hub.next_review("check") is None
+    world.referee()
+    assert world.run_state(run) == "succeeded", "the hub runs the kernel itself"
+    assert about(world, mallory, "rejected") == 1
 
 
 def test_certificates_must_not_smuggle_unchecked_outputs(world: World) -> None:
@@ -607,11 +641,11 @@ def test_results_are_reused_across_runs_and_limits(world: World) -> None:
     for name in ("alice", "bob"):
         world.work(world.join(name, approved=True))
     votes = world.one("SELECT count(*) FROM votes")
-    for limits in (Limits(), Limits(fuel=10**13), Limits(output_bytes=2**20), Limits(fuel=1000)):
+    for limits in (Limits(), Limits(fuel=10**13), Limits(output_bytes=2**25), Limits(fuel=1001)):
         assert world.run_state(world.submit(simple_graph(5, limits=limits))) == "succeeded"
     assert world.one("SELECT count(*) FROM votes") == votes
-    # Not when the known result would not have fitted, or when the guest could have noticed the difference.
-    for limits in (Limits(fuel=999), Limits(output_bytes=1), Limits(memory_bytes=GIB)):
+    # Not when the known result might not have fitted, or when the guest could have noticed the difference.
+    for limits in (Limits(fuel=1000), Limits(output_bytes=2**20), Limits(memory_bytes=GIB)):
         assert world.run_state(world.submit(simple_graph(5, limits=limits))) == "running"
 
 
@@ -632,7 +666,7 @@ def test_cancelling_spares_work_that_another_run_needs(world: World) -> None:
             assert grant.unit.args == ["2"]
     assert sorted(alive) == [["0"], ["1"]]
     assert world.rows("SELECT DISTINCT run FROM jobs WHERE state = 'open'") == [(shared,)]
-    with pytest.raises(Conflict, match="already cancelled"):
+    with pytest.raises(Conflict, match="the run has ended: cancelled"):
         world.hub.cancel(private)
 
 
@@ -708,6 +742,20 @@ def test_strangers_cannot_submit(world: World) -> None:
         world.submit_manifest(manifest)
 
 
+def test_descriptions_have_to_fit_into_an_answer(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Volunteers do not read answers of any size, so a task that takes megabytes to describe would never be done."""
+    with pytest.raises(HubError, match=r"task 't0' takes \d+ characters to describe; put large arguments into files"):
+        world.submit(simple_graph(args=["x" * 60_000] * 40))
+    world.submit(simple_graph(5))
+    assert len(world.lease(world.join("alice", approved=True), 2)) == 2
+    monkeypatch.setattr("csci.hub.core.MAX_GRANT_CHARS", 1)
+    assert len(world.lease(world.join("bob", approved=True), 2)) == 1
+
+
+def test_ids_of_runs_can_be_part_of_a_signed_path(world: World) -> None:
+    assert world.submit(simple_graph(name="v1.2")) == "v1-2-1"
+
+
 def test_graphs_the_hub_could_never_check_are_refused(world: World) -> None:
     with pytest.raises(HubError, match="can only check"):
         world.submit(simple_graph(limits=Limits(memory_bytes=3 * GIB)))
@@ -768,6 +816,85 @@ def test_retraction_entries_can_be_checked_by_anyone(tmp_path: Path) -> None:
     wrong = log[retraction.index]
     assert isinstance(wrong, AcceptEntry)
     assert retraction.outcome == truth(wrong.unit)[0] != wrong.outcome
+
+
+def test_nobody_is_overruled_by_a_vote_the_referee_had_not_seen(world: World) -> None:
+    """When it began, everybody agreed. Now it would contradict somebody, so it has to make sure of its result first."""
+    world.submit(simple_graph())
+    late = world.join("late")
+    (grant,) = world.lease(late)
+    world.pass_time(120)
+    for name in ("alice", "bob"):
+        world.work(world.join(name))
+    review = world.hub.next_review("execute")
+    assert review is not None
+    assert review.kind == "audit"
+    outcome, _ = truth(review.unit)
+    world.answer(late, grant, lie)
+    assert not world.hub.unit_executed(review, outcome, reproduced=False)
+    assert world.one("SELECT state FROM jobs") == "review"
+    assert world.hub.unit_executed(review, outcome, reproduced=True)
+    assert about(world, late, "rejected") == 1
+
+
+def test_idle_audits_do_not_loop_while_the_operator_is_away(tmp_path: Path) -> None:
+    world = World(tmp_path, audit_rate=0, idle_audits=True, max_suspensions_per_day=1)
+    for pair in (("m1", "m2"), ("m3", "m4")):
+        world.submit(simple_graph(name=pair[0], args=pair))
+        for name in pair:
+            world.work(world.join(name, streak=100), lie)
+    assert world.referee(100) == 2, "one retraction, and one result to look at again when somebody has decided"
+    world.hub.trust_referee()
+    world.referee(100)
+    assert world.one("SELECT count(*) FROM workers WHERE proven_wrong") == 4
+
+
+# --- what is stored ----------------------------------------------------------------------------------------
+
+
+def aged(world: World, data: bytes) -> str:
+    """A file that has been lying around for long."""
+    digest = world.hub.blobs.put(data)
+    os.utime(world.hub.blobs.path(digest), (0, 0))
+    return digest
+
+
+@pytest.mark.parametrize(("reason", "deleted"), [("shutdown", 1), ("declined", 1), ("crashed", 1), (None, 0)])
+def test_uploads_for_tasks_that_were_given_back_are_deleted(world: World, reason: str | None, deleted: int) -> None:
+    world.submit(simple_graph())
+    alice = world.join("alice")
+    (grant,) = world.lease(alice)
+    world.hub.uploaded(grant.lease, aged(world, b"half a result"), 13)
+    if reason is not None:
+        world.give_up(alice, grant, reason)
+    assert world.hub.collect_garbage() == deleted
+    assert world.one("SELECT count(*) FROM uploads") == 1 - deleted
+
+
+def test_who_uploaded_a_public_file_is_forgotten(world: World) -> None:
+    world.submit(simple_graph())
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
+    assert world.one("SELECT count(*) FROM uploads") == 2
+    assert world.hub.collect_garbage() == 0
+    assert world.one("SELECT count(*) FROM uploads") == world.one("SELECT count(*) FROM supplies") == 0
+
+
+def test_a_graph_cannot_reveal_an_undecided_result(world: World) -> None:
+    """Somebody who guesses a result could otherwise name it as an input, and learn from the answer that it is here."""
+    world.submit(simple_graph())
+    alice = world.join("alice")
+    (grant,) = world.lease(alice)
+    world.answer(alice, grant)
+    guess = output_of(grant.unit)
+    assert digest_bytes(guess) in world.hub.blobs
+    graph = Graph("spy")
+    graph.task("t", graph.kernel("k", b"kernel"), files={"in/guess": guess})
+    with pytest.raises(Conflict, match="1 files have not been uploaded yet"):
+        world.submit_manifest(graph.manifest())
+    assert world.one("SELECT count(*) FROM public_blobs WHERE digest = ?", digest_bytes(guess)) == 0
+    world.submit(graph)
+    assert world.one("SELECT count(*) FROM public_blobs WHERE digest = ?", digest_bytes(guess)) == 1
 
 
 def test_garbage_collection_keeps_what_matters(world: World) -> None:

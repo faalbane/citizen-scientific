@@ -39,6 +39,7 @@ ERROR_WORKERS: Final = 3  # computers that failed to run a task before the refer
 MAX_ERRORS_PER_WORKER: Final = 2  # attempts at one task by a computer that keeps failing to run it
 MAX_PAUSE_SECONDS: Final = 3600.0
 LEASE_WINDOW: Final = 256  # tasks to choose from at random
+MAX_GRANT_CHARS: Final = 2**22  # no more tasks in one answer once their descriptions are this long
 RECENTLY_SEEN_SECONDS: Final = 600
 IDLE_POLLS_PER_SECOND: Final = 20  # what volunteers who find nothing to do may cost this hub together
 MAX_NEW_WORKERS_PER_NETWORK: Final = 100  # per day
@@ -132,7 +133,7 @@ class Hub(Decisions):
             raise Conflict(
                 f"this hub needs runtime {RUNTIME_ID}, which csci {__version__} provides; yours is {request.runtime}"
             )
-        self._check_disk()
+        self.check_disk()
         now = self.now()
         with self.db.write() as tx:
             row = self._worker(tx, worker)
@@ -165,7 +166,8 @@ class Hub(Decisions):
         soon = 30 if drained else 5
         return min(max(soon, self._active_volunteers // IDLE_POLLS_PER_SECOND), 600)
 
-    def _check_disk(self) -> None:
+    def check_disk(self) -> None:
+        """Refuse whatever would need more space while there is still enough to finish what was begun."""
         if shutil.disk_usage(self.root).free < self.config.min_free_bytes:
             raise OutOfSpace("the hub is low on disk space")
 
@@ -213,7 +215,8 @@ class Hub(Decisions):
                 "AND j.run = r.id) AS active FROM runs r WHERE r.state = 'running' ORDER BY r.seq"
             )
         }
-        while len(grants) < room and runs:
+        described = 0
+        while len(grants) < room and runs and described < MAX_GRANT_CHARS:
             run = min(runs, key=lambda name: runs[name])
             rows = tx.execute(
                 "SELECT j.id, EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.network = :network "
@@ -226,7 +229,9 @@ class Hub(Decisions):
             if not pool:
                 del runs[run]
                 continue
-            grants.append(self._grant(tx, self._random.choice(pool), len(pool), worker, network))
+            job = self._random.choice(pool)
+            grants.append(self._grant(tx, job, len(pool), worker, network))
+            described += tx.execute("SELECT length(unit) + length(policy) FROM jobs WHERE id = ?", (job,)).fetchone()[0]
             runs[run] += 1
         if not grants and room > 0:
             straggler = self._straggler(tx, bind)
@@ -358,7 +363,7 @@ class Hub(Decisions):
 
     def upload_allowance(self, worker: str, lease: str, digest: str) -> int:
         """How many bytes this lease may still upload."""
-        self._check_disk()
+        self.check_disk()
         with self.db.read() as tx:
             row, job = self._lease(tx, worker, lease)
             self._still_undecided(job)
@@ -532,6 +537,9 @@ class Hub(Decisions):
     def collect_garbage(self) -> int:
         """Delete blobs nobody refers to: outputs of rejected votes, abandoned uploads. Returns how many."""
         deleted, cutoff = 0, self.now() - UNREFERENCED_BLOB_SECONDS
+        with self.db.write() as tx:  # who sent a file no longer matters once it is public
+            tx.execute("DELETE FROM uploads WHERE digest IN (SELECT digest FROM public_blobs)")
+            tx.execute("DELETE FROM supplies WHERE digest IN (SELECT digest FROM public_blobs)")
         for digest in list(self.blobs):
             try:
                 recent = self.blobs.path(digest).stat().st_mtime > cutoff
@@ -543,12 +551,14 @@ class Hub(Decisions):
                 needed = tx.execute(
                     "SELECT EXISTS (SELECT 1 FROM public_blobs WHERE digest = :digest) OR EXISTS "
                     "(SELECT 1 FROM uploads u JOIN leases l ON l.id = u.lease JOIN jobs j ON j.id = l.job "
-                    " WHERE u.digest = :digest AND j.state IN ('open', 'review'))",
+                    " WHERE u.digest = :digest AND j.state IN ('open', 'review') "
+                    " AND l.state IN ('active', 'expired', 'voted'))",
                     {"digest": digest},
                 ).fetchone()[0]
                 if not needed:
                     self.blobs.delete(digest)
                     tx.execute("DELETE FROM uploads WHERE digest = ?", (digest,))
+                    tx.execute("DELETE FROM supplies WHERE digest = ?", (digest,))
                     deleted += 1
         return deleted
 
