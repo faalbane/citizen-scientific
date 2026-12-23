@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import os
 import platform
 import secrets
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Final
 
 from csci.protocol import Platform
@@ -49,8 +53,38 @@ def usable_cores() -> int:
 
 
 def total_memory() -> int:
-    """Physical memory in bytes, or 4 GiB if this system does not say."""
+    """Memory in bytes that this process and its children could use at most, or 4 GiB if this system does not say."""
+    if sys.platform == "win32":
+        return _windows_memory()
     try:
-        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (AttributeError, ValueError, OSError):
         return 4 * 2**30
+    return min([physical, *_memory_limits()])
+
+
+def _windows_memory() -> int:
+    class Status(ctypes.Structure):  # MEMORYSTATUSEX
+        _fields_ = (
+            ("length", ctypes.c_uint32),
+            ("load", ctypes.c_uint32),
+            ("total", ctypes.c_uint64),
+            ("_", ctypes.c_uint64 * 6),
+        )
+
+    status = Status(length=ctypes.sizeof(Status))
+    if sys.platform == "win32" and ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return int(status.total)
+    return 4 * 2**30
+
+
+def _memory_limits(groups: Path = Path("/sys/fs/cgroup"), own: Path = Path("/proc/self/cgroup")) -> Iterator[int]:
+    """What a container or a service manager allows on Linux. The kernel kills whoever uses more, and sysconf is silent."""
+    try:
+        group = groups / own.read_text(encoding="utf-8").partition("::/")[2].strip()
+    except OSError:
+        return
+    for level in (group, *group.parents):
+        if level.is_relative_to(groups):
+            with contextlib.suppress(OSError, ValueError):  # "max" stands for no limit at this level
+                yield int((level / "memory.max").read_text(encoding="ascii"))

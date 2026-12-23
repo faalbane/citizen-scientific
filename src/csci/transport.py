@@ -1,8 +1,9 @@
 """Signed HTTP requests and responses.
 
 Requests are signed by the caller's key, so there are no passwords or tokens to leak. Responses are signed by the hub
-over the caller's nonce: pinning a hub's public key means nothing unless the server on the other end proves, every time,
-that it holds the private one. TLS is still recommended for privacy, but authenticity does not depend on it.
+together with the question they answer: pinning a hub's public key means nothing unless the server on the other end proves,
+every time, that it holds the private one and that this is what it says to us, now. TLS is still recommended for privacy,
+but authenticity does not depend on it.
 """
 
 from __future__ import annotations
@@ -111,14 +112,37 @@ def verify_request(headers: Mapping[str, str], hub: str, method: str, path: str,
     return SignedRequest(identity, nonce, body_sha256, timestamp + MAX_CLOCK_SKEW_SECONDS + 1)
 
 
-def _response_object(hub: str, nonce: str, status: int, body_sha256: str) -> dict[str, object]:
-    return {"hub": hub, "nonce": nonce, "status": status, "body_sha256": body_sha256}
+@dataclass(frozen=True)
+class Question:
+    """What an answer is the answer to.
+
+    A nonce alone does not say that. Somebody in between could put our nonce on a question of their own and hand us the
+    hub's genuine, signed answer to it: "no such run" would pass for "no such lease", and any success at all for "your vote
+    was counted".
+    """
+
+    method: str
+    path: str
+    nonce: str
+    identity: str = ""  # who the caller claims to be, if anybody
+
+    def answered(self, hub: str, status: int, body: bytes) -> dict[str, object]:
+        """What the hub signs."""
+        return {
+            "hub": hub,
+            "method": self.method,
+            "path": self.path,
+            "nonce": self.nonce,
+            "identity": self.identity,
+            "status": status,
+            "body_sha256": body_hash(body),
+        }
 
 
-def sign_response(hub: Identity, nonce: str, status: int, body: bytes) -> str:
-    return hub.sign_object("response", _response_object(hub.id, nonce, status, body_hash(body)))
+def sign_response(hub: Identity, question: Question, status: int, body: bytes) -> str:
+    return hub.sign_object("response", question.answered(hub.id, status, body))
 
 
-def verify_response(hub: str, nonce: str, status: int, body: bytes, signature: str) -> bool:
-    """Whether the holder of the hub's key gave exactly this answer to the request that carried ``nonce``."""
-    return verify_object(hub, "response", _response_object(hub, nonce, status, body_hash(body)), signature)
+def verify_response(hub: str, question: Question, status: int, body: bytes, signature: str) -> bool:
+    """Whether the holder of the hub's key gave exactly this answer to exactly this question."""
+    return verify_object(hub, "response", question.answered(hub, status, body), signature)

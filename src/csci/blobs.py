@@ -10,11 +10,14 @@ import contextlib
 import hashlib
 import os
 import secrets
+import time
 from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
-from typing import IO
+from typing import Final, Self
 
-from csci.canonical import digest_bytes, digest_hex
+from csci.canonical import digest_bytes, digest_hex, is_digest
+
+ABANDONED_SECONDS: Final = 24 * 3600
 
 
 class BlobError(Exception):
@@ -37,12 +40,16 @@ class BlobMissing(BlobError, KeyError):
 
 
 class BlobWriter:
-    """Receives a blob piece by piece, hashing and counting as it goes."""
+    """Receives a blob piece by piece, hashing and counting as it goes. Nothing becomes visible before :meth:`commit`."""
 
-    def __init__(self, handle: IO[bytes], max_bytes: int) -> None:
-        self._handle = handle
+    def __init__(self, target: Path, partial: Path, digest: str, max_bytes: int, *, durable: bool) -> None:
+        self._target = target
+        self._partial = partial
+        self._digest = digest
         self._max_bytes = max_bytes
+        self._durable = durable
         self._hasher = hashlib.sha256()
+        self._handle = partial.open("xb")
         self.size = 0
 
     def write(self, chunk: bytes) -> None:
@@ -52,8 +59,37 @@ class BlobWriter:
         self._hasher.update(chunk)
         self._handle.write(chunk)
 
-    def digest(self) -> str:
-        return "sha256:" + self._hasher.hexdigest()
+    def commit(self) -> None:
+        """Make the blob visible if it is what it claims to be. May wait for the disk for a while."""
+        if "sha256:" + self._hasher.hexdigest() != self._digest:
+            raise BlobMismatch(f"content does not match {self._digest}")
+        self._handle.flush()
+        if self._durable:
+            os.fsync(self._handle.fileno())
+        self._handle.close()
+        self._target.parent.mkdir(exist_ok=True)
+        self._partial.replace(self._target)
+        if self._durable:
+            _sync_directory(self._target.parent)  # the name, too, has to survive a power cut
+            _sync_directory(self._target.parent.parent)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        try:
+            self._handle.close()  # writes what is still buffered, so this fails too when the disk is full
+        finally:
+            self._partial.unlink(missing_ok=True)
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name == "posix":  # Windows cannot open directories, and does not need this
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 class BlobStore:
@@ -64,6 +100,14 @@ class BlobStore:
         self._durable = durable  # fsync before a blob becomes visible, for stores a database refers to
         self._incoming = root / "incoming"
         self._incoming.mkdir(parents=True, exist_ok=True)
+        self._sweep()
+
+    def _sweep(self) -> None:
+        """Delete what was being written when some process was killed. Another one may be writing right now, hence the age."""
+        for leftover in self._incoming.iterdir():
+            with contextlib.suppress(OSError):
+                if time.time() - leftover.stat().st_mtime > ABANDONED_SECONDS:
+                    leftover.unlink()
 
     def path(self, digest: str) -> Path:
         name = digest_hex(digest)  # validates, so a digest can never be a path traversal
@@ -84,29 +128,16 @@ class BlobStore:
             self.put_stream([data], digest, len(data))
         return digest
 
-    @contextlib.contextmanager
-    def writer(self, digest: str, max_bytes: int) -> Iterator[BlobWriter]:
-        """Store bytes that claim to be ``digest``. Nothing becomes visible unless the block ends and they really are."""
-        target = self.path(digest)
+    def writer(self, digest: str, max_bytes: int) -> BlobWriter:
+        """For storing bytes that claim to be ``digest``. Use it in a ``with`` block, which cleans up unless committed."""
         partial = self._incoming / secrets.token_hex(16)
-        try:
-            with partial.open("xb") as handle:
-                writer = BlobWriter(handle, max_bytes)
-                yield writer
-                if writer.digest() != digest:
-                    raise BlobMismatch(f"content does not match {digest}")
-                if self._durable:
-                    handle.flush()
-                    os.fsync(handle.fileno())
-            target.parent.mkdir(exist_ok=True)
-            partial.replace(target)
-        finally:
-            partial.unlink(missing_ok=True)
+        return BlobWriter(self.path(digest), partial, digest, max_bytes, durable=self._durable)
 
     def put_stream(self, chunks: Iterable[bytes], digest: str, max_bytes: int) -> int:
         with self.writer(digest, max_bytes) as writer:
             for chunk in chunks:
                 writer.write(chunk)
+            writer.commit()
         return writer.size
 
     def get(self, digest: str) -> bytes:
@@ -130,7 +161,9 @@ class BlobStore:
         for directory in sorted(self.root.iterdir()):
             if len(directory.name) == 2 and directory.is_dir():
                 for entry in sorted(directory.iterdir()):
-                    yield f"sha256:{directory.name}{entry.name}"
+                    digest = f"sha256:{directory.name}{entry.name}"
+                    if is_digest(digest):  # file managers leave their own files everywhere
+                        yield digest
 
     def trim(self, max_bytes: int, keep: Collection[str] = ()) -> int:
         """Delete least recently used blobs until at most ``max_bytes`` remain. Returns the bytes freed."""

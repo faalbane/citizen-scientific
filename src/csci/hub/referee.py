@@ -9,9 +9,12 @@ from __future__ import annotations
 import itertools
 import logging
 import secrets
+import sqlite3
 import threading
 from collections.abc import Callable
-from typing import Final
+from dataclasses import dataclass, field
+from functools import partial
+from typing import Final, TypeVar
 
 from csci.blobs import BlobError
 from csci.dag import checker_unit
@@ -26,22 +29,41 @@ from csci.runtime.sandbox import CompileCache
 log = logging.getLogger("csci.referee")
 
 _IDLE_SECONDS: Final = 0.5
+_TROUBLE_SECONDS: Final = 30.0
 
+T = TypeVar("T")
 Execute = Callable[[Unit, threading.Event], Outcome]
+
+
+@dataclass(frozen=True)
+class _Running:
+    review: Review
+    interruptible: bool  # a background audit that has to make way as soon as a computation is waiting
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass(frozen=True)
+class _Own:
+    """What this machine got when it ran a unit itself."""
+
+    outcome: Outcome
+    certifiable: bool = True  # whether the unit's policy could ever accept it
 
 
 class Referee:
     """Threads that execute what the hub wants to see with its own eyes.
 
     One thread runs certificate checkers and ``referee_cores`` threads re-execute units. When nothing blocks a computation
-    they audit accepted results in the background, and drop that the moment something does.
+    they audit accepted results in the background, and drop that the moment something does. The exception is every fourth
+    turn, which belongs to the audits this hub owes. Otherwise somebody who caused a steady stream of disputes could keep
+    this machine from ever looking at a result it has promised to check.
     """
 
     def __init__(self, hub: Hub, *, execute: Execute | None = None, healthy: Callable[[], bool] | None = None) -> None:
         self._hub = hub
         self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._running: dict[int, tuple[Review, threading.Event]] = {}
+        self._running: dict[int, _Running] = {}
         self._turn = itertools.count(1)
         self._cache = CompileCache(hub.root / "compiled")
         self._execute = execute or self._in_sandbox
@@ -59,8 +81,8 @@ class Referee:
     def stop(self) -> None:
         self._stop.set()
         with self._lock:
-            for _, cancel in self._running.values():
-                cancel.set()
+            for running in self._running.values():
+                running.cancel.set()
         for thread in self._threads:
             thread.join(10)
 
@@ -70,50 +92,67 @@ class Referee:
 
     def _loop(self, lane: Lane) -> None:
         while not self._stop.is_set():
+            pause = _IDLE_SECONDS
             try:
-                worked = self.run_once(lane)
+                if self.run_once(lane):
+                    pause = 0.0
                 if lane == "check":
                     self._make_way()
             except Exception:
-                # A bug here must not silently end all checking. Say so loudly and keep going.
-                log.exception("the referee hit an unexpected error")
-                worked = False
-            if not worked:
-                self._stop.wait(_IDLE_SECONDS)
+                # A full disk, for example, or a bug. Neither may silently end all checking. Say so loudly and keep going.
+                log.exception("the referee ran into trouble and tries again in %.0f s", _TROUBLE_SECONDS)
+                pause = _TROUBLE_SECONDS
+            self._stop.wait(pause)
 
     def _make_way(self) -> None:
         """Interrupt a background audit if a computation is waiting and every executing thread is busy."""
         if self._hub.blocking_reviews() == 0:
             return
         with self._lock:
-            executing = [(review, cancel) for review, cancel in self._running.values() if review.kind != "check"]
-            background = [cancel for review, cancel in executing if review.kind == "background"]
+            executing = [running for running in self._running.values() if running.review.kind != "check"]
+            background = [running for running in executing if running.interruptible]
             if (
                 background
                 and len(executing) >= self._hub.config.referee_cores
-                and not any(c.is_set() for c in background)
+                and not any(running.cancel.is_set() for running in executing)
             ):
-                background[0].set()
+                background[0].cancel.set()
+
+    def _next(self, lane: Lane) -> _Running | None:
+        """Choose what to do next. Call with the lock held."""
+        busy = list(self._running)
+        review = self._hub.next_review(lane, busy)
+        if review is None:
+            return None
+        if lane == "execute" and next(self._turn) % 4 == 0 and review.kind != "background":
+            audit = self._hub.next_review(lane, busy, background_first=True)
+            if audit is not None and audit.kind == "background":
+                return _Running(audit, interruptible=False)
+        return _Running(review, interruptible=review.kind == "background")
 
     def run_once(self, lane: Lane) -> bool:
         """Settle one thing, if anything is waiting."""
-        cancel = threading.Event()
         with self._lock:
-            # Every fourth turn goes to audits we owe, so that a steady stream of disputes cannot postpone them forever.
-            owed_first = lane == "execute" and next(self._turn) % 4 == 0
-            review = self._hub.next_review(lane, list(self._running), background_first=owed_first)
-            if review is None:
+            running = None if self._stop.is_set() else self._next(lane)
+            if running is None:
                 return False
-            self._running[review.job] = (review, cancel)
+            self._running[running.review.job] = running
+        review, cancel = running.review, running.cancel
         try:
             if review.kind == "check":
                 self._check_claims(review, cancel)
             else:
                 self._settle(review, cancel)
+        except (OSError, sqlite3.OperationalError):
+            raise  # this machine is in trouble, which says nothing about the task and must not count against it
         except (HostError, BlobError) as exc:
             if not cancel.is_set():
                 log.warning("could not review job %d: %s", review.job, exc)
-                self._hub.review_failed(review, str(exc))
+                self._hub.review_failed(review, _in_public(exc))
+        except Exception as exc:
+            # Give up on it eventually. If it were tried forever, everything behind it would wait forever.
+            log.exception("unexpected error while reviewing job %d", review.job)
+            self._hub.review_failed(review, _in_public(exc))
         finally:
             with self._lock:
                 del self._running[review.job]
@@ -133,34 +172,51 @@ class Referee:
             self._hub.blobs.put(data)
         return self._in_sandbox(unit, threading.Event()).digest == selftest.GOLDEN_PROBE_OUTCOME
 
-    def _accepts(self, unit: Unit, policy: CertificatePolicy, claim: Outcome, cancel: threading.Event) -> bool:
-        # The challenge is drawn after the claim was made, so no claim can have been aimed at it.
-        return self._execute(checker_unit(unit, policy, claim, secrets.token_hex(32)), cancel).status == "ok"
+    def _reproduce(self, job: int, result: T, compute: Callable[[], T]) -> None:
+        """Before a result of this machine is held against anybody, make sure that this machine is not to blame."""
+        if compute() != result or not self._healthy():
+            raise HostError("engine", "the hub's own result could not be reproduced")
+        log.warning("ruling against a volunteer on job %d", job)
 
     def _check_claims(self, review: Review, cancel: threading.Event) -> None:
         assert isinstance(review.policy, CertificatePolicy)
         for claim in review.claims:
-            valid = self._accepts(review.unit, review.policy, claim.outcome, cancel)
-            self._hub.claim_checked(review, claim, valid=valid)
+            # The challenge is drawn after the claim was made, so no claim can have been aimed at it.
+            unit = checker_unit(review.unit, review.policy, claim.outcome, secrets.token_hex(32))
+            check = partial(self._execute, unit, cancel)
+            verdict = check()
+            if verdict.status != "ok":
+                self._reproduce(review.job, verdict, check)
+            self._hub.claim_checked(review, claim, valid=verdict.status == "ok")
 
     def _settle(self, review: Review, cancel: threading.Event) -> None:
-        outcome = self._own_result(review, cancel)
-        if outcome is None:
+        compute = partial(self._own_result, review, secrets.token_hex(32), cancel)
+        own = compute()
+        if own.certifiable and self._hub.unit_executed(review, own.outcome, reproduced=False):
             return
-        if self._hub.contradicts_volunteers(review, outcome):
-            # Before calling anybody wrong, make sure it is not this machine that is broken.
-            if self._own_result(review, cancel) != outcome or not self._healthy():
-                log.error("this machine gives unstable results; not overruling volunteers on job %d", review.job)
-                raise HostError("engine", "the hub's own result could not be reproduced")
-            log.warning("overruling volunteers on job %d", review.job)
-        self._hub.unit_executed(review, outcome)
+        self._reproduce(review.job, own, compute)
+        if own.certifiable:
+            self._hub.unit_executed(review, own.outcome, reproduced=True)
+        elif review.kind == "background":
+            # Somebody's claim passed the checker although the kernel cannot produce one that does. A task that is already
+            # accepted cannot be declared impossible, so this stays an open audit. It is tried again now and then.
+            raise HostError("engine", "the checker rejects even the kernel's own output")
+        else:
+            self._hub.undecidable(review, "the checker rejects even the kernel's own output")
 
-    def _own_result(self, review: Review, cancel: threading.Event) -> Outcome | None:
+    def _own_result(self, review: Review, challenge: str, cancel: threading.Event) -> _Own:
         outcome = self._execute(review.unit, cancel)
         if not isinstance(review.policy, CertificatePolicy):
-            return outcome
-        certified = outcome.certified(review.policy.outputs)
-        if certified.status == "ok" and not self._accepts(review.unit, review.policy, certified, cancel):
-            self._hub.undecidable(review, "the checker rejects even the kernel's own output")
-            return None
-        return certified
+            return _Own(outcome)
+        outcome = outcome.certified(review.policy.outputs)
+        if outcome.status != "ok":
+            return _Own(outcome)
+        verdict = self._execute(checker_unit(review.unit, review.policy, outcome, challenge), cancel)
+        return _Own(outcome, certifiable=verdict.status == "ok")
+
+
+def _in_public(exc: Exception) -> str:
+    """What may be said about a failure of this machine. A crash report names files, and through them maybe people."""
+    if isinstance(exc, HostError):
+        return "the sandbox crashed" if exc.code == "crashed" else str(exc)
+    return type(exc).__name__

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from csci.identity import Identity
 from csci.transport import (
     H_SIGNATURE,
     AuthError,
+    Question,
     body_hash,
     new_nonce,
     sign_request,
@@ -74,16 +77,18 @@ def test_harness_refuses_to_sign_ambiguous_paths(path: str) -> None:
         verify_request(signed(), HUB.id, "POST", path, NOW)
 
 
-def test_responses_are_bound_to_hub_request_status_and_body() -> None:
-    nonce = new_nonce()
-    signature = sign_response(HUB, nonce, 200, b"work")
-    assert verify_response(HUB.id, nonce, 200, b"work", signature)
-    assert not verify_response(OTHER_HUB.id, nonce, 200, b"work", signature)
-    assert not verify_response(HUB.id, new_nonce(), 200, b"work", signature)
-    assert not verify_response(HUB.id, nonce, 410, b"work", signature)
-    assert not verify_response(HUB.id, nonce, 200, b"other work", signature)
-    assert not verify_response(HUB.id, nonce, 200, b"work", "")
+def test_responses_are_bound_to_hub_question_status_and_body() -> None:
+    asked = Question("POST", "/v1/leases", new_nonce(), ALICE.id)
+    signature = sign_response(HUB, asked, 200, b"work")
+    assert verify_response(HUB.id, asked, 200, b"work", signature)
+    assert not verify_response(OTHER_HUB.id, asked, 200, b"work", signature)
+    for change in ({"method": "PUT"}, {"path": "/v1/runs"}, {"nonce": new_nonce()}, {"identity": ""}):
+        assert not verify_response(HUB.id, replace(asked, **change), 200, b"work", signature), change
+    assert not verify_response(HUB.id, asked, 410, b"work", signature)
+    assert not verify_response(HUB.id, asked, 200, b"other work", signature)
+    assert not verify_response(HUB.id, asked, 200, b"work", "")
 
 
 def test_a_request_signature_is_not_a_response_signature() -> None:
-    assert not verify_response(ALICE.id, "0" * 32, 200, b"", signed()[H_SIGNATURE])
+    asked = Question("POST", "/v1/leases", "0" * 32, ALICE.id)
+    assert not verify_response(ALICE.id, asked, 200, b"", signed()[H_SIGNATURE])

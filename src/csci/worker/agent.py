@@ -2,6 +2,10 @@
 
 The harness itself never executes anything it received. It holds the signing key and the network connection, and hands
 each task to a disposable sandbox process that has neither.
+
+Networks fail, laptops sleep, disks fill up and hubs restart. Whatever could pass is therefore tried again. Once a result
+has been computed, it is lost only if the volunteer says stop, if the hub signs that it does not want it, or if hours of
+trying did not help.
 """
 
 from __future__ import annotations
@@ -10,19 +14,21 @@ import contextlib
 import random
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal
 
-from csci.blobs import BlobError, BlobStore
+from pydantic import ValidationError
+
+from csci.blobs import BlobMismatch, BlobMissing, BlobStore, BlobTooLarge
 from csci.client import HubClient, HubRefused, HubUnreachable, printable
 from csci.evidence import Attestation, Vote
 from csci.identity import Identity
-from csci.local import execute_unit
 from csci.model import CertificatePolicy, Outcome, Unit, policy_digest
 from csci.protocol import (
+    MAX_SLOTS,
     LeaseGrant,
     LeaseReply,
     LeaseRequest,
@@ -31,6 +37,7 @@ from csci.protocol import (
     ReleaseRequest,
     VoteRequest,
 )
+from csci.runtime import sandbox
 from csci.runtime.abi import RUNTIME_ID
 from csci.runtime.errors import HostError
 from csci.runtime.sandbox import CompileCache, SandboxResult
@@ -41,8 +48,15 @@ MIB: Final = 2**20
 PROCESS_OVERHEAD: Final = 256 * MIB  # interpreter, engine and compiler, on top of what the guest may use
 MAX_KERNEL_BYTES: Final = 64 * MIB
 WITNESS_SECONDS: Final = 60.0
+DOWNLOAD_SECONDS: Final = 900.0  # how long to keep trying to get an input
 DELIVERY_SECONDS: Final = 6 * 3600.0  # how long to keep trying to hand in a finished result
 MAX_BACKOFF: Final = 300.0
+LONGEST_WAIT: Final = 3600.0  # what a hub may ask for; longer would look as if this harness had died
+MAX_DAMAGED: Final = 3  # copies of a file that are not what was asked for, before giving up on it
+CACHE_ATTEMPTS: Final = 3
+
+# The hub knows this lease no longer, or does not want its result from us.
+_NOT_WANTED: Final = frozenset({403, 404, 410})
 
 EventKind = Literal["started", "counted", "dropped", "failed", "waiting", "offline", "online"]
 
@@ -62,7 +76,7 @@ class Options:
     name: str
     slots: int = 1
     memory_bytes: int = 2048 * MIB  # for all slots together
-    disk_bytes: int = 2048 * MIB  # for cached downloads
+    disk_bytes: int = 2048 * MIB  # for what is kept between tasks: half for downloads, half for compiled kernels
     max_input_bytes: int = 1024 * MIB  # for one task
     task_seconds: float = 6 * 3600.0
     max_tasks: int | None = None
@@ -73,7 +87,8 @@ class Options:
 class _Task:
     grant: LeaseGrant
     cancel: threading.Event = field(default_factory=threading.Event)
-    unwanted: str = ""
+    unwanted: str = ""  # why the hub told us to stop, if it did
+    over: bool = False  # whether its inputs may go
 
     @property
     def label(self) -> str:
@@ -81,7 +96,7 @@ class _Task:
 
 
 def footprint(unit: Unit) -> int:
-    """Memory to set aside for one task, everything included."""
+    """Memory to set aside for one task, on top of two copies of its inputs."""
     return unit.limits.memory_bytes + 2 * unit.limits.output_bytes + PROCESS_OVERHEAD
 
 
@@ -102,18 +117,24 @@ class Agent:
         self._identity = identity
         self._options = options
         self._store = BlobStore(cache / "blobs")
-        self._compiled = CompileCache(cache / "compiled")
+        self._compiled = CompileCache(cache / "compiled", max_bytes=options.disk_bytes // 2)
         self._state = state
         self._on_event = on_event
-        self._tasks: dict[str, _Task] = {}
-        self._lock = threading.Lock()
         self._draining = threading.Event()
         self._stopping = threading.Event()
         self._wake = threading.Event()
         self._heartbeat_seconds = 20.0
         self._witness: Witness | None = None
-        self._witnessed_at = 0.0
         self._fatal: BaseException | None = None
+        # Shared between threads, and only touched while holding the lock.
+        self._lock = threading.Lock()
+        self._memory_freed = threading.Condition(self._lock)
+        self._memory_used = 0
+        self._tasks: dict[str, _Task] = {}
+        self._witnessed_at = 0.0
+        self._offline = False
+        self._setbacks = 0
+        self._rest_until = 0.0
         self.finished = 0
 
     # --- control ---------------------------------------------------------------------------------------
@@ -139,7 +160,7 @@ class Agent:
             raise HubRefused(
                 409, f"this hub needs csci {info.version} (runtime {info.runtime}); you have runtime {RUNTIME_ID}"
             )
-        self._heartbeat_seconds = float(max(1, info.heartbeat_seconds))
+        self._heartbeat_seconds = float(min(info.heartbeat_seconds, LONGEST_WAIT))
         self._client.post("/v1/workers", RegisterRequest(name=self._options.name, platform=platform_name()))
         self._witness = Witness(self._client, self._state)
         self._refresh_view(force=True)
@@ -159,43 +180,44 @@ class Agent:
     # --- main loop -------------------------------------------------------------------------------------
 
     def _loop(self, pool: ThreadPoolExecutor) -> None:
-        backoff, granted, offline = 1.0, 0, False
+        backoff, granted = 1.0, 0
         while True:
             with self._lock:
                 running = len(self._tasks)
                 reserved = sum(footprint(task.grant.unit) for task in self._tasks.values())
+                rest = self._rest_until - time.monotonic()
             free = self._options.slots - running
             if self._options.max_tasks is not None:
                 free = min(free, self._options.max_tasks - granted)
-            if self._draining.is_set() or (free <= 0 and running == 0):
+            if self._draining.is_set() or free <= 0:
                 if running == 0:
                     return
                 self._pause(3600)
                 continue
-            if free <= 0:
-                self._pause(3600)
+            if rest > 0:
+                self._pause(rest)
                 continue
             try:
                 reply = self._ask(free, self._options.memory_bytes - reserved)
-                if offline:
-                    offline = False
-                    self._on_event(Event("online"))
-                backoff = 1.0
             except HubUnreachable as exc:
-                if not offline:
-                    offline = True
-                    self._on_event(Event("offline", detail=str(exc)))
+                self._connection(str(exc))
                 self._pause(backoff * random.uniform(0.5, 1.5))  # noqa: S311
                 backoff = min(backoff * 2, MAX_BACKOFF)
                 continue
+            self._connection()
+            backoff = 1.0
             for grant in reply.leases:
-                granted += 1
-                self._start(pool, grant)
+                if self._draining.is_set():  # told to stop while the hub was answering
+                    self._release(grant, "shutdown")
+                else:
+                    granted += 1
+                    self._start(pool, grant)
             if not reply.leases:
                 if self._options.until_idle and running == 0 and reply.drained:
                     return
-                self._on_event(Event("waiting", detail="; ".join(f"{n} {why}" for why, n in reply.waiting.items())))
-                self._pause(max(1, reply.retry_after) * random.uniform(0.8, 1.4))  # noqa: S311
+                why = "; ".join(f"{count} {reason}" for reason, count in reply.waiting.items())
+                self._on_event(Event("waiting", detail=printable(why)))
+                self._pause(min(max(1, reply.retry_after), LONGEST_WAIT) * random.uniform(0.8, 1.4))  # noqa: S311
 
     def _pause(self, seconds: float) -> None:
         """Wait, but not longer than until something happens."""
@@ -211,13 +233,25 @@ class Agent:
         return reply
 
     def _lease(self, slots: int, memory: int) -> LeaseReply:
+        slots = min(slots, MAX_SLOTS)
         request = LeaseRequest(slots=slots, memory_bytes=max(memory, 0), runtime=RUNTIME_ID)
-        return LeaseReply.from_wire(self._client.post("/v1/leases", request))
+        try:
+            reply = LeaseReply.from_wire(self._client.post("/v1/leases", request))
+        except ValidationError as exc:
+            raise HubUnreachable("the hub handed out something that this version of csci cannot read") from exc
+        leases = {grant.lease for grant in reply.leases}
+        with self._lock:
+            repeated = len(leases) < len(reply.leases) or not leases.isdisjoint(self._tasks)
+        if repeated or len(leases) > slots:
+            raise HubUnreachable("the hub handed out more than it was asked for")
+        return reply
 
     def _start(self, pool: ThreadPoolExecutor, grant: LeaseGrant) -> None:
         task = _Task(grant)
         with self._lock:
             self._tasks[grant.lease] = task
+            if self._stopping.is_set():  # abandon() came too early to see this task
+                task.cancel.set()
         self._on_event(Event("started", task.label))
 
         def done(future: Future[None]) -> None:
@@ -225,33 +259,65 @@ class Agent:
                 self._tasks.pop(grant.lease, None)
             error = future.exception()
             if error is not None:
-                self._fatal = self._fatal or error
-                self.abandon()
+                self._fail(error)
             self._wake.set()
 
         pool.submit(self._work, task).add_done_callback(done)
+
+    def _fail(self, error: BaseException) -> None:
+        """Something is wrong that waiting will not cure. Stop everything and let :meth:`run` raise it."""
+        self._fatal = self._fatal or error
+        self.abandon()
+
+    def _setback(self) -> None:
+        """Rest after a task that came to nothing, longer and longer if that keeps happening.
+
+        The next task would often fare the same. And a hub that hands out nothing but trouble must not be able to keep this
+        computer busy with it.
+        """
+        with self._lock:
+            rest = min(2.0 ** min(self._setbacks, 10), MAX_BACKOFF) * random.uniform(0.5, 1.5)  # noqa: S311
+            self._rest_until = time.monotonic() + rest
+            self._setbacks += 1
+
+    def _connection(self, trouble: str = "") -> None:
+        """Tell the volunteer when the hub cannot be reached and when it can be again, once each."""
+        with self._lock:
+            changed = self._offline != bool(trouble)
+            self._offline = bool(trouble)
+        if changed:
+            self._on_event(Event("offline" if trouble else "online", detail=trouble))
 
     # --- one task --------------------------------------------------------------------------------------
 
     def _work(self, task: _Task) -> None:
         started = time.monotonic()
         try:
-            self._accept_locally(task.grant.unit)
-            self._fetch(task)
-            result = self._execute(task)
+            result = self._compute(task)
+            self._deliver(task, result, time.monotonic() - started)
         except _Declined as exc:
             self._give_back(task, "declined", str(exc))
-            return
         except HostError as exc:
-            if exc.code == "cancelled" and task.unwanted:
-                self._on_event(Event("dropped", task.label, task.unwanted))
+            if task.cancel.is_set():
+                self._interrupted(task)
             else:
-                self._give_back(task, "shutdown" if self._stopping.is_set() else exc.code, exc.message)
-            return
-        except (HubUnreachable, BlobError) as exc:
-            self._give_back(task, "declined", f"could not fetch inputs: {exc}")
-            return
-        self._deliver(task, result, time.monotonic() - started)
+                self._give_back(task, exc.code, exc.message, private=exc.code == "crashed")
+        except (OSError, MemoryError) as exc:  # a full disk, for example; no fault of the task, so we may get it again
+            problem = str(exc) or type(exc).__name__
+            self._give_back(task, "cancelled", f"this computer has a problem: {problem}", private=True)
+        finally:
+            self._tidy(task)
+
+    def _compute(self, task: _Task) -> SandboxResult:
+        self._accept_locally(task.grant.unit)
+        for _ in range(CACHE_ATTEMPTS):
+            try:
+                inputs = self._fetch(task)
+                with self._memory_for(task, inputs):
+                    return self._execute(task)
+            except (BlobMissing, BlobMismatch):
+                pass  # tidied up by another harness that shares the cache, or damaged on disk: fetch it again
+        raise _Declined("its inputs do not survive in the cache")
 
     def _accept_locally(self, unit: Unit) -> None:
         """The hub does not get to decide what this machine puts up with."""
@@ -260,39 +326,78 @@ class Agent:
         if footprint(unit) > self._options.memory_bytes:
             raise _Declined("needs more memory than allowed here")
 
-    def _fetch(self, task: _Task) -> None:
-        unit = task.grant.unit
-        allowance = self._options.max_input_bytes
+    def _fetch(self, task: _Task) -> int:
+        """Download the inputs that are not cached. Returns the size of all of them together."""
+        unit, total = task.grant.unit, 0
         for digest in sorted({unit.kernel, *unit.files.values()}):
-            limit = min(allowance, MAX_KERNEL_BYTES) if digest == unit.kernel else allowance
+            limit = self._options.max_input_bytes - total
+            if digest == unit.kernel:
+                limit = min(limit, MAX_KERNEL_BYTES)
             if digest not in self._store:
                 self._download(task, digest, limit)
             size = self._store.size(digest)
-            allowance -= size
-            if allowance < 0:
+            if size > limit:
                 raise _Declined("its inputs are larger than allowed here")
-            if task.cancel.is_set():
-                raise HostError("cancelled", "stopped while downloading")
+            total += size
+        return total
 
-    def _download(self, task: _Task, digest: str, limit: int, attempts: int = 5) -> None:
-        for attempt in range(attempts):
+    def _download(self, task: _Task, digest: str, limit: int) -> None:
+        """Get one file, however often the network fails for a while."""
+        deadline, delay, damaged = time.monotonic() + DOWNLOAD_SECONDS, 1.0, 0
+        while not task.cancel.is_set():
             try:
-                self._client.download(digest, self._store, limit)
+                self._client.download(digest, self._store, limit, task.cancel)
                 return
-            except HubUnreachable:
-                if attempt == attempts - 1:
-                    raise
-                if task.cancel.wait(2.0**attempt * random.uniform(0.5, 1.5)):  # noqa: S311
-                    raise HostError("cancelled", "stopped while downloading") from None
+            except BlobTooLarge:
+                raise _Declined("its inputs are larger than allowed here") from None
+            except BlobMismatch:
+                damaged += 1
+                if damaged == MAX_DAMAGED:
+                    raise _Declined(f"{digest} arrived damaged {damaged} times") from None
+            except HubUnreachable as exc:
+                if time.monotonic() > deadline:
+                    raise _Declined(f"could not fetch its inputs: {exc}") from None
+            task.cancel.wait(delay * random.uniform(0.5, 1.5))  # noqa: S311
+            delay = min(delay * 2, 60.0)
+        raise HostError("cancelled", "stopped while downloading")
+
+    @contextlib.contextmanager
+    def _memory_for(self, task: _Task, inputs: int) -> Iterator[None]:
+        """Hold a task back until it fits next to the ones that are executing.
+
+        The limit is the volunteer's. Whatever the hub hands out at the same time, this is what keeps it.
+        """
+        need = footprint(task.grant.unit) + 2 * inputs
+        if need > self._options.memory_bytes:
+            raise _Declined("needs more memory than allowed here, inputs included")
+        with self._memory_freed:
+            while self._memory_used + need > self._options.memory_bytes and not task.cancel.is_set():
+                self._memory_freed.wait(1.0)
+            if task.cancel.is_set():
+                raise HostError("cancelled", "stopped before it began")
+            self._memory_used += need
+        try:
+            yield
+        finally:
+            with self._memory_freed:
+                self._memory_used -= need
+                self._memory_freed.notify_all()
 
     def _execute(self, task: _Task) -> SandboxResult:
-        return execute_unit(
-            task.grant.unit,
-            self._store,
+        unit = task.grant.unit
+        files = {path: self._store.get(digest) for path, digest in unit.files.items()}
+        result = sandbox.run(
+            unit,
+            self._store.get(unit.kernel),
+            files,
             wall_seconds=self._options.task_seconds,
             cancel=task.cancel,
             cache=self._compiled,
         )
+        with contextlib.suppress(OSError):  # often an input of the next task, but not worth losing the result for
+            for data in result.execution.outputs.values():
+                self._store.put(data)
+        return result
 
     def outcome_to_report(self, grant: LeaseGrant, result: SandboxResult) -> Outcome:
         outcome = result.execution.outcome
@@ -302,31 +407,55 @@ class Agent:
 
     def _deliver(self, task: _Task, result: SandboxResult, seconds: float) -> None:
         """Upload and vote, patiently: the work is done, and the network may take its time."""
-        grant, outcome = task.grant, self.outcome_to_report(task.grant, result)
-        contents = {digest: name for name, digest in outcome.outputs.items() if result.execution.outputs[name]}
+        outcome, contents = self.outcome_to_report(task.grant, result), result.execution.outputs
+        missing = {digest: contents[name] for name, digest in outcome.outputs.items() if contents[name]}
         deadline, delay = time.monotonic() + DELIVERY_SECONDS, 1.0
-        uploaded: set[str] = set()
         while True:
             try:
-                for digest, name in contents.items():
-                    if digest not in uploaded:
-                        self._client.upload(f"/v1/leases/{grant.lease}/outputs", result.execution.outputs[name])
-                        uploaded.add(digest)
-                self._refresh_view()
-                self._client.post(f"/v1/leases/{grant.lease}/result", self._ballot(grant, outcome))
-                self.finished += 1
-                self._on_event(Event("counted", task.label, "", seconds))
-                self._store.trim(self._options.disk_bytes, keep=self._in_use())
-                return
+                self._hand_in(task, outcome, missing)
+                break
+            except (HubUnreachable, OSError) as exc:  # OSError: the log's checkpoint did not fit on the disk
+                trouble = str(exc)
+                if isinstance(exc, HubUnreachable) and not task.cancel.is_set():
+                    self._connection(trouble)
             except HubRefused as exc:
-                self._on_event(Event("dropped", task.label, str(exc)))
+                if exc.status in _NOT_WANTED:
+                    task.unwanted = str(exc)
+                    self._interrupted(task)
+                else:
+                    self._give_back(task, "declined", f"the hub refused the result: {exc}")
                 return
-            except HubUnreachable as exc:
-                if self._stopping.is_set() or time.monotonic() > deadline:
-                    self._on_event(Event("failed", task.label, f"could not deliver the result: {exc}"))
-                    return
-                self._stopping.wait(delay * random.uniform(0.5, 1.5))  # noqa: S311
-                delay = min(delay * 2, MAX_BACKOFF)
+            if time.monotonic() > deadline:
+                self._on_event(Event("failed", task.label, f"could not deliver the result: {trouble}"))
+                return
+            if task.cancel.wait(delay * random.uniform(0.5, 1.5)):  # noqa: S311
+                if task.unwanted and not missing and self._has_arrived(task, outcome):
+                    break
+                self._interrupted(task)
+                return
+            delay = min(delay * 2, MAX_BACKOFF)
+        self._connection()
+        with self._lock:
+            self.finished += 1
+            self._setbacks = 0
+        self._on_event(Event("counted", task.label, "", seconds))
+
+    def _hand_in(self, task: _Task, outcome: Outcome, missing: dict[str, bytes]) -> None:
+        """One attempt. Everything here can be repeated; ``missing`` shrinks with every output that has arrived."""
+        lease = f"/v1/leases/{task.grant.lease}"
+        for digest, data in list(missing.items()):
+            self._client.upload(f"{lease}/outputs", data, task.cancel)
+            del missing[digest]
+        self._refresh_view()
+        self._client.post(f"{lease}/result", self._ballot(task.grant, outcome))
+
+    def _has_arrived(self, task: _Task, outcome: Outcome) -> bool:
+        """Whether the hub wants nothing more from us because it already has this result, and only its answer got lost."""
+        try:
+            self._client.post(f"/v1/leases/{task.grant.lease}/result", self._ballot(task.grant, outcome))
+        except (HubUnreachable, HubRefused):
+            return False
+        return True
 
     def _ballot(self, grant: LeaseGrant, outcome: Outcome) -> VoteRequest:
         """Sign for what this machine ran. Every digest is computed here; none is copied from the hub."""
@@ -341,16 +470,37 @@ class Agent:
         )
         return VoteRequest(vote=Vote.sign(attestation, self._identity), outcome=outcome)
 
-    def _in_use(self) -> set[str]:
-        with self._lock:
-            units = [task.grant.unit for task in self._tasks.values()]
-        return {digest for unit in units for digest in (unit.kernel, *unit.files.values())}
+    def _interrupted(self, task: _Task) -> None:
+        """A task was stopped: by the hub, which does not need it any more, or by the volunteer."""
+        if task.unwanted:
+            self._setback()
+            self._on_event(Event("dropped", task.label, task.unwanted))
+        else:
+            self._on_event(Event("failed", task.label, "stopped before it was finished"))
+            self._release(task.grant, "shutdown")
 
-    def _give_back(self, task: _Task, reason: ReleaseReason, detail: str) -> None:
+    def _give_back(self, task: _Task, reason: ReleaseReason, detail: str, *, private: bool = False) -> None:
+        """Return a task that this computer could not finish.
+
+        ``private`` details may name files on this computer, and with them its owner. They are not for the hub.
+        """
+        self._setback()
         self._on_event(Event("failed", task.label, printable(f"{reason}: {detail}")))
+        self._release(task.grant, reason, "" if private else detail)
+
+    def _release(self, grant: LeaseGrant, reason: ReleaseReason, detail: str = "") -> None:
         request = ReleaseRequest(reason=reason, detail=printable(detail, 2000))
         with contextlib.suppress(HubUnreachable, HubRefused):  # if this fails, the lease expires by itself
-            self._client.post(f"/v1/leases/{task.grant.lease}/release", request)
+            self._client.post(f"/v1/leases/{grant.lease}/release", request)
+
+    def _tidy(self, finished: _Task) -> None:
+        """Keep the cache within the volunteer's limit, but spare what other tasks need."""
+        with self._lock:  # held throughout, so that no task can come to rely on a file that is about to be deleted
+            finished.over = True
+            units = [task.grant.unit for task in self._tasks.values() if not task.over]
+            needed = {digest for unit in units for digest in (unit.kernel, *unit.files.values())}
+            with contextlib.suppress(OSError):
+                self._store.trim(self._options.disk_bytes // 2, keep=needed)
 
     # --- background ------------------------------------------------------------------------------------
 
@@ -364,18 +514,26 @@ class Agent:
             self._witness.update()
 
     def _heartbeats(self) -> None:
-        while not self._stopping.wait(self._heartbeat_seconds):
-            with self._lock:
-                tasks = list(self._tasks.values())
-            for task in tasks:
-                try:
-                    self._client.post(f"/v1/leases/{task.grant.lease}/heartbeat")
-                except HubRefused as exc:
-                    if exc.status in (403, 404, 410):
-                        task.unwanted = str(exc)
-                        task.cancel.set()  # stop burning electricity on something nobody needs any more
-                except HubUnreachable:
-                    pass  # keep computing; an expired lease revives as soon as we get through
+        try:
+            while not self._stopping.wait(self._heartbeat_seconds):
+                with self._lock:
+                    tasks = list(self._tasks.values())
+                for task in tasks:
+                    self._beat(task)
+        except BaseException as exc:
+            # If this thread ended quietly, the harness would keep computing while all of its leases expire.
+            self._fail(exc)
+
+    def _beat(self, task: _Task) -> None:
+        """Tell the hub that we are still at it, and hear whether it still needs us to be."""
+        try:
+            self._client.post(f"/v1/leases/{task.grant.lease}/heartbeat")
+        except HubUnreachable:
+            pass  # keep computing; an expired lease revives as soon as we get through
+        except HubRefused as exc:
+            if exc.status in _NOT_WANTED:
+                task.unwanted = str(exc)
+                task.cancel.set()  # stop burning electricity on something nobody needs any more
 
 
 class _Declined(Exception):

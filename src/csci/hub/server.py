@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 import threading
@@ -23,6 +24,9 @@ log = logging.getLogger("csci.hub")
 TICK_SECONDS: Final = 1.0
 GARBAGE_SECONDS: Final = 3600.0
 STALE_SECONDS: Final = 60.0
+MAX_CONNECTIONS: Final = 2000
+MAX_FILES: Final = 3 * MAX_CONNECTIONS  # a connection, the file it is sending, and room for everything else
+GRACE_SECONDS: Final = 5  # for requests that are still being answered when the hub is told to stop
 
 
 class Service:
@@ -60,16 +64,19 @@ class Service:
                 log.exception("housekeeping failed")
 
     def health(self) -> dict[str, Any]:
-        """What a monitoring system wants to know. ``ok`` is false if results would stop being decided."""
-        free = shutil.disk_usage(self.hub.root).free
+        """What a monitoring system wants to know. ``ok`` is false if results would stop being decided.
+
+        Anybody can read this. It does not say how many bytes are free: that number would tell a volunteer who has just
+        uploaded a result whether somebody else had already uploaded the same one.
+        """
         with self.hub.db.read() as tx:
             waiting = tx.execute("SELECT count(*) FROM jobs WHERE state = 'review'").fetchone()[0]
         checks = {
             "housekeeping": time.monotonic() - self._ticked_at < STALE_SECONDS,
             "referee": self.referee.alive,
-            "disk": free >= self.hub.config.min_free_bytes,
+            "disk": shutil.disk_usage(self.hub.root).free >= self.hub.config.min_free_bytes,
         }
-        return {"ok": all(checks.values()), "checks": checks, "free_bytes": free, "waiting_for_referee": waiting}
+        return {"ok": all(checks.values()), "checks": checks, "waiting_for_referee": waiting}
 
 
 def _server(service: Service, host: str, port: int) -> uvicorn.Server:
@@ -82,14 +89,27 @@ def _server(service: Service, host: str, port: int) -> uvicorn.Server:
             access_log=False,
             proxy_headers=False,  # csci resolves the caller itself, from the operator's list of proxies
             server_header=False,
-            limit_concurrency=2000,
-            timeout_graceful_shutdown=5,
+            limit_concurrency=MAX_CONNECTIONS,
+            timeout_keep_alive=10,  # longer than clients reuse a connection, or they would write into closing ones
+            timeout_graceful_shutdown=GRACE_SECONDS,
         )
     )
 
 
+def _allow_many_files() -> None:
+    """Every connection is an open file. Many systems allow a process 1024 of them unless it asks for more."""
+    with contextlib.suppress(ImportError, ValueError, OSError):  # Windows has no such limit
+        import resource  # noqa: PLC0415 - POSIX only
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        wanted = MAX_FILES if hard == resource.RLIM_INFINITY else min(hard, MAX_FILES)
+        if soft != resource.RLIM_INFINITY and soft < wanted:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+
+
 def serve(root: Path, host: str, port: int) -> None:
     """Run the hub in ``root`` until interrupted."""
+    _allow_many_files()
     hub = Hub(root)
     service = Service(hub)
     service.start()

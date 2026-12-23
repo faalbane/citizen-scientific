@@ -9,22 +9,24 @@ from pydantic import AfterValidator, Field
 from csci.evidence import Signature, Vote
 from csci.model import IdentityId, Line, Manifest, Model, NodeId, Outcome, Policy, Unit, _one_line
 
-LEASE_ID_LENGTH: Final = 32
 LeaseId = Annotated[str, Field(pattern=r"\A[0-9a-f]{32}\z")]
 WorkerName = Annotated[str, Field(min_length=1, max_length=40), AfterValidator(_one_line)]
+MAX_SLOTS: Final = 256
 Platform = Literal["linux-x86_64", "linux-arm64", "macos-arm64", "macos-x86_64", "windows-x86_64", "other"]
 
 
 class HubInfo(Model):
+    """What a hub says about itself. Shown to volunteers before they trust it, hence nothing but plain lines of text."""
+
     hub: IdentityId
     name: Line
-    version: str
-    runtime: str
-    time: int
+    version: Line
+    runtime: Line
+    time: int = Field(ge=0, le=10**12)
     registration: Literal["open", "approved"]
-    heartbeat_seconds: int
-    max_fuel: int
-    max_memory_bytes: int
+    heartbeat_seconds: int = Field(ge=1)
+    max_fuel: int = Field(ge=0)
+    max_memory_bytes: int = Field(ge=0)
 
 
 class RegisterRequest(Model):
@@ -35,7 +37,7 @@ class RegisterRequest(Model):
 
 
 class LeaseRequest(Model):
-    slots: int = Field(ge=1, le=256)
+    slots: int = Field(ge=1, le=MAX_SLOTS)
     memory_bytes: int = Field(ge=0)
     runtime: str = Field(max_length=128)
 
@@ -47,9 +49,10 @@ class LeaseGrant(Model):
 
 
 class LeaseReply(Model):
-    leases: list[LeaseGrant]
-    retry_after: int  # seconds, when there was nothing to do
-    waiting: dict[str, int]  # why not: reason -> number of tasks
+    # At most what was asked for. Stop at the first bad one: describing every mistake in megabytes of rubbish takes gigabytes.
+    leases: list[LeaseGrant] = Field(max_length=MAX_SLOTS, fail_fast=True)
+    retry_after: int = Field(ge=0)  # seconds, when there was nothing to do
+    waiting: dict[Line, int] = Field(max_length=100)  # why not: reason -> number of tasks
     drained: bool  # no computation is running at all
 
 
