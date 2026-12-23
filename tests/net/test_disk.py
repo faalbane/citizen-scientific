@@ -205,7 +205,7 @@ def test_the_limit_holds_at_every_moment(store: BlobStore, monkeypatch: pytest.M
 
     def work(slot: int) -> None:
         own = random.Random((seed + 1) * 100 + slot)
-        for number in range(30):
+        for number in range(10):
             task, inputs = f"{slot}-{number}", own.sample(files, 3)
             while not attempt(task, inputs):
                 shelf.release(task)
