@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
 def test_the_probe_is_built_from_the_source_next_to_it(tmp_path: Path) -> None:
     """Anybody can check that a published binary is what its source says."""
     output = tmp_path / "probe.wasm"
-    build([RUNTIME / "probe.c"], output, ["-msimd128", "-DCSCI_UNCHECKED_ALLOC"])
+    assert build([RUNTIME / "probe.c"], output, ["-msimd128", "-DCSCI_UNCHECKED_ALLOC"]) == ""
     assert output.read_bytes() == (RUNTIME / "probe.wasm").read_bytes()
 
 
@@ -75,6 +75,12 @@ def test_failed_allocations_stop_the_kernel_with_an_explanation(tmp_path: Path, 
     assert b"raise the task's memory limit" in execution.outputs["stderr"]
     build([tmp_path / "hungry.c"], tmp_path / "hungry.wasm", ["-DCSCI_UNCHECKED_ALLOC"])
     assert run_wasm((tmp_path / "hungry.wasm").read_bytes(), memory_bytes=2**24).outputs["stdout"] == b"null\n"
+
+
+def test_warnings_are_passed_on_but_do_not_stop_the_build(tmp_path: Path) -> None:
+    (tmp_path / "sloppy.c").write_text("int main(int argc, char **argv) { return 0; }")
+    assert "unused parameter 'argc'" in build([tmp_path / "sloppy.c"], tmp_path / "sloppy.wasm")
+    assert run_wasm((tmp_path / "sloppy.wasm").read_bytes()).outcome.status == "ok"
 
 
 def test_errors_are_explained(tmp_path: Path) -> None:

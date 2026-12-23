@@ -27,7 +27,6 @@ FLAGS: Final = (
     "-s",
     "-Wall",
     "-Wextra",
-    "-Werror",
     # Zig places the stack first in memory, so overflowing it is an out-of-bounds access that traps instead of silently
     # overwriting the kernel's data. tests/test_kernels.py checks that this stays true.
     "-Wl,-z,stack-size=1048576",
@@ -38,8 +37,8 @@ class BuildError(RuntimeError):
     """The kernel could not be built."""
 
 
-def build(sources: Sequence[Path], output: Path, extra_flags: Sequence[str] = ()) -> None:
-    """Compile C ``sources`` into the kernel ``output``."""
+def build(sources: Sequence[Path], output: Path, extra_flags: Sequence[str] = ()) -> str:
+    """Compile C ``sources`` into the kernel ``output``. Returns the compiler's warnings, which are worth reading."""
     try:
         installed = metadata.version("ziglang")
     except metadata.PackageNotFoundError as exc:
@@ -67,3 +66,4 @@ def build(sources: Sequence[Path], output: Path, extra_flags: Sequence[str] = ()
             raise BuildError(result.stderr.strip() or f"compiler exited with status {result.returncode}")
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(built.read_bytes())
+        return result.stderr.strip()

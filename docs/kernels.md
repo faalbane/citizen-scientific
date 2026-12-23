@@ -86,8 +86,8 @@ samples, seed it from the environment variable `CSCI_CHALLENGE`, which is differ
 Aim for tasks of five minutes to an hour. Shorter ones spend their time on overhead, longer ones are lost more often when a
 volunteer switches off. A task is one thread.
 
-`Limits(fuel=…, memory_bytes=…, output_bytes=…)` are promises to volunteers. The defaults are 10^12 fuel (five to thirty
-minutes), 512 MiB and 16 MiB. `csci run` tells you what a task really used. Limits stop a kernel that goes wrong, so leave some
+`Limits(fuel=…, memory_bytes=…, output_bytes=…)` are promises to volunteers. The defaults are 10^12 fuel, which is two to
+eight minutes on a current laptop, 512 MiB and 16 MiB. `csci run` tells you what a task really used. Limits stop a kernel that goes wrong, so leave some
 room: running out of fuel fails the task. Raising fuel or output limits later does not invalidate finished results.
 
 ## Before you submit

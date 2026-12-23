@@ -119,8 +119,8 @@ All of them reproduce independently known results, and their tests check that th
 
 ## What it cannot do yet
 
-* **No GPUs and no native code.** That is the price of bit-for-bit results. Expect C code to run one to three times slower
-  than native, and Python about four times slower than usual, without NumPy.
+* **No GPUs and no native code.** That is the price of bit-for-bit results. Kernels in C take about two to three times as long
+  as native ones, and Python scripts about four times as long as usual, without NumPy.
 * **On macOS and Windows, volunteers are protected by WebAssembly alone.** The second wall, which takes away the sandbox
   process's rights in the operating system, exists only for Linux.
 * **One hub is one server.** It has handled graphs of 40,000 tasks and hundreds of results per second in tests, not a crowd
