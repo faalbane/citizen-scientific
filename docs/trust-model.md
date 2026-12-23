@@ -153,7 +153,7 @@ that signed them.
 * **Confidentiality.** Everything submitted to a hub is public.
 * **A conspiracy of volunteers with a good record.** It does not take much computing power, see above. Audits may find it, and
   computing everything again does.
-* **Attacks that only cost the hub time**, such as floods of requests, beyond simple limits. Newcomers share a limited
-  number of places, so floods of fake volunteers cannot keep established ones from working.
+* **Attacks that only cost the hub time**, such as floods of requests, beyond simple limits. When work gets scarce, newcomers
+  share a limited number of places, so floods of fake volunteers cannot keep established ones from working.
 * **Losing the hub's data.** Volunteers take a log that got shorter for tampering, rightly. After a real loss, start a new
   hub. Exported bundles stay valid.

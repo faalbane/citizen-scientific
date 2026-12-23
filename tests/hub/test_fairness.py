@@ -159,7 +159,10 @@ def test_a_wide_choice_among_equally_urgent_tasks(world: World, monkeypatch: pyt
     monkeypatch.setattr(core, "LEASE_WINDOW", 20)
     world.submit(simple_graph(500))
     world.lease(world.join("alice", approved=True), 5)
-    assert [pool for (pool,) in world.rows("SELECT pool FROM leases ORDER BY pool")] == [196, 197, 198, 199, 200]
+    pools = "SELECT pool FROM leases WHERE worker = ? ORDER BY pool"
+    assert [pool for (pool,) in world.rows(pools, world.people["alice"].id)] == [196, 197, 198, 199, 200]
+    world.lease(world.join("new"), 2)
+    assert [pool for (pool,) in world.rows(pools, world.people["new"].id)] == [19, 20], "whom others soon confirm"
 
 
 def test_urgent_tasks_do_not_drown_in_a_wide_choice(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -39,11 +39,12 @@ ERROR_WORKERS: Final = 3  # computers that failed to run a task before the refer
 MAX_ERRORS_PER_WORKER: Final = 2  # attempts at one task by a computer that keeps failing to run it
 MAX_PAUSE_SECONDS: Final = 3600.0
 LEASE_WINDOW: Final = 256  # tasks to choose from at random, the most urgent ones
-WIDE_WINDOW: Final = 2048  # including others that are just as urgent as the last of these
+WIDE_WINDOW: Final = 2048  # for established volunteers, including others that are just as urgent as the last of these
 MAX_GRANT_BYTES: Final = 2**22  # no more tasks in one answer once their descriptions are this long; see csci.client
 IDLE_POLLS_PER_SECOND: Final = 20  # what volunteers who find nothing to do may cost this hub together
 MAX_NEW_WORKERS_PER_NETWORK: Final = 100  # per day
-MAX_NEWCOMER_LEASES_PER_NETWORK: Final = 16  # and never more than a quarter of the places there are
+MAX_NEWCOMER_LEASES_PER_NETWORK: Final = 64  # a classroom, or the volunteers of a whole university
+TASKS_PER_ESTABLISHED: Final = 16  # with this many on offer for each of them, there is plenty for newcomers too
 CLOCK_JUMP_SECONDS: Final = 30.0
 UNREFERENCED_BLOB_SECONDS: Final = 24 * 3600
 OLD_LEASE_SECONDS: Final = 3600
@@ -160,7 +161,7 @@ class Hub(Decisions):
                 )
                 return LeaseReply(leases=[], retry_after=pause, waiting={f"paused, because {why}": 1}, drained=False)
             room = min(request.slots, self._allowance(tx, row, network))
-            grants = self._grant_work(tx, worker, network, request.memory_bytes, room)
+            grants = self._grant_work(tx, row, network, request.memory_bytes, room)
             if grants:
                 return LeaseReply(leases=grants, retry_after=0, waiting={}, drained=False)
         with self.db.read() as tx:  # counting takes a while when there is much to count; nobody else has to wait for it
@@ -185,8 +186,11 @@ class Hub(Decisions):
         """How many more tasks this volunteer may hold.
 
         Holding tasks costs nothing, so without a limit one account could take everything and return nothing. The limit
-        grows with accepted results. Newcomers share a limited number of places, so that a flood of free accounts cannot
-        keep established volunteers from working; as long as there are none of those, everybody may start.
+        grows with accepted results.
+
+        A flood of free accounts must not take the work away from established volunteers. As long as there is plenty for
+        them, or there are none of them, everybody may start. Otherwise newcomers share a limited number of places. No network
+        may then hold more of them than it leaves free, so that there is always one for somebody else.
         """
         held = tx.execute("SELECT count(*) FROM leases WHERE worker = ? AND state = 'active'", (worker["id"],))
         most = self.config.max_leases_per_worker
@@ -205,21 +209,29 @@ class Hub(Decisions):
             f"SELECT count(*) FROM workers w WHERE w.status = 'active' AND w.seen_at > :recent AND NOT ({newcomer})",
             bind,
         ).fetchone()[0]
-        places = max(4 * self.config.referee_cores, established) if established else most * 1000
-        share = min(MAX_NEWCOMER_LEASES_PER_NETWORK, max(1, places // 4))
-        return min(limit, share - here, places - everywhere)
+        limit = min(limit, MAX_NEWCOMER_LEASES_PER_NETWORK - here)
+        plenty = TASKS_PER_ESTABLISHED * max(4, established)
+        on_offer = "SELECT 1 FROM jobs INDEXED BY jobs_to_lease WHERE state = 'open' AND wanted > 0 LIMIT ?"
+        if not established or tx.execute(f"SELECT count(*) FROM ({on_offer})", (plenty,)).fetchone()[0] == plenty:
+            return limit
+        free = max(4 * self.config.referee_cores, established) - everywhere
+        return min(limit, (free - here + 1) // 2)
 
     def _grant_work(
-        self, tx: sqlite3.Connection, worker: str, network: str, memory: int, room: int
+        self, tx: sqlite3.Connection, volunteer: sqlite3.Row, network: str, memory: int, room: int
     ) -> list[LeaseGrant]:
         """Pick tasks one by one: from the run with the fewest volunteers, at random within it.
 
         Random on purpose. If the next task were predictable, two colluding volunteers could ask at the same moment and
         reliably be dealt the same one. Asking for many at the same moment still improves their chances. That is why results
         are audited, however many volunteers agree on them.
+
+        Newcomers choose among fewer tasks, so that they soon meet somebody who confirms their first results. That helps
+        nobody to collude, because whatever newcomers agree on is checked anyway.
         """
         grants: list[LeaseGrant] = []
-        bind = {"worker": worker, "network": network, "memory": memory}
+        worker, window = volunteer["id"], WIDE_WINDOW if self._is_established(volunteer) else LEASE_WINDOW
+        bind = {"worker": worker, "network": network, "memory": memory, "window": window}
         effort, described = self._effort_per_run(tx), 0
         pools: dict[str, tuple[list[int], list[int]]] = {}
         while len(grants) < room and effort and described < MAX_GRANT_BYTES:
@@ -266,7 +278,7 @@ class Hub(Decisions):
             "SELECT j.id, j.height, EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.network = :network "
             "AND l.state IN ('active', 'voted')) AS neighbour FROM jobs j WHERE j.run = :run AND j.state = 'open' "
             f"AND j.wanted > 0 AND {_MAY_TAKE} ORDER BY j.height DESC, j.id LIMIT :window",
-            {**bind, "run": run, "window": WIDE_WINDOW},
+            {**bind, "run": run},
         ).fetchall()
         if len(rows) > LEASE_WINDOW:
             last = rows[LEASE_WINDOW - 1]["height"]

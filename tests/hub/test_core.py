@@ -591,24 +591,38 @@ def test_lease_limits_grow_with_accepted_results(world: World) -> None:
     assert len(world.lease(world.join("friend", approved=True), 256)) == 64
 
 
-def test_a_flood_of_newcomers_leaves_room_for_everybody_else(world: World) -> None:
-    world.submit(simple_graph(300))
-    assert sum(len(world.lease(world.join(f"first{n}"), 2)) for n in range(50)) == 100, "a new hub welcomes everybody"
-    world.join("veteran", streak=100)
-    assert sum(len(world.lease(world.join(f"flood{n}"), 2)) for n in range(50)) == 0
-    assert len(world.lease(world.people["veteran"], 10)) == 10
-    reply = world.ask(world.people["flood0"])
-    assert "new volunteers start with a few tasks" in next(iter(reply.waiting))
+def test_a_flood_of_newcomers_leaves_work_for_everybody_else(world: World) -> None:
+    world.submit(simple_graph(100))
+    on_offer = "SELECT count(*) FROM jobs WHERE state = 'open' AND wanted > 0"
+    assert sum(len(world.lease(world.join(f"first{n}"), 2)) for n in range(10)) == 20, "a new hub welcomes everybody"
+    veteran = world.join("veteran", streak=100)
+    flood = [world.join(f"flood{n}") for n in range(150)]
+    assert sum(len(world.lease(who, 2)) for who in flood) > 50, "and so does one with plenty of work"
+    assert world.one(on_offer) in (62, 63), "which now is no longer the case"
+    assert "new volunteers start with a few tasks" in next(iter(world.ask(flood[-1]).waiting))
+    assert len(world.lease(veteran, 10)) == 10
 
 
 def test_one_network_cannot_take_all_places_for_newcomers(world: World) -> None:
     """Otherwise a single prankster could keep a young project from ever getting new volunteers."""
-    world.submit(simple_graph(300))
+    world.submit(simple_graph(100))
     for index in range(8):
         world.join(f"veteran{index}", streak=100)
-    ring = [world.join(f"ring{n}", network="one place") for n in range(8)]
-    assert sum(len(world.lease(who, 2)) for who in ring) == 2, "a quarter of the eight places"
-    assert len(world.lease(world.join("somebody else"), 2)) == 2
+
+    def lease(network: str) -> int:
+        return sum(len(world.lease(world.join(f"{network}{n}", network=network), 2)) for n in range(8))
+
+    assert [lease(place) for place in ("first", "second", "third", "fourth", "fifth")] == [4, 2, 1, 1, 0], "of eight"
+
+
+def test_a_classroom_can_start_together(world: World) -> None:
+    """They are all behind one address. It used to be one or two of them, and the others waited for hours."""
+    world.submit(simple_graph(300))
+    for index in range(4):
+        world.join(f"veteran{index}", streak=100)
+    pupils = [world.join(f"pupil{n}", network="school") for n in range(40)]
+    assert [len(world.lease(pupil, 1)) for pupil in pupils] == [1] * 40
+    assert sum(len(world.lease(pupil, 1)) for pupil in pupils) == 24, "64 is the most for one network"
 
 
 def test_taking_and_returning_tasks_leaves_nothing_behind(world: World) -> None:
