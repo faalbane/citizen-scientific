@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import tomllib
+from collections.abc import Sequence
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 from typing import Annotated, Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from csci.canonical import canonical_json
 from csci.model import MAX_FUEL, Line
 
 GIB: Final = 2**30
@@ -64,14 +66,34 @@ class HubConfig(BaseModel):
     @classmethod
     def load(cls, path: Path) -> Self:
         try:
-            return cls.model_validate(tomllib.loads(path.read_text(encoding="utf-8")))
+            return cls._parse(path.read_text(encoding="utf-8"), str(path))
         except FileNotFoundError:
             raise ConfigError(f"{path} does not exist; create a hub with `csci hub init`") from None
-        except (tomllib.TOMLDecodeError, ValidationError) as exc:
-            raise ConfigError(f"{path}: {exc}") from exc
+        except UnicodeDecodeError as exc:
+            raise ConfigError(f"{path} is not UTF-8 text") from exc
+
+    @classmethod
+    def _parse(cls, text: str, where: str) -> Self:
+        try:
+            return cls.model_validate(tomllib.loads(text))
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{where}: {exc}") from exc
+        except ValidationError as exc:
+            problem = exc.errors(include_url=False, include_input=False)[0]
+            setting = ".".join(str(part) for part in problem["loc"])
+            raise ConfigError(f"{where}, {setting}: {str(problem['msg']).removeprefix('Value error, ')}") from exc
+
+    @classmethod
+    def first_file(cls, name: str, trusted_proxies: Sequence[str] = ()) -> str:
+        """The settings file of a new hub, with everything explained and set to its default."""
+        # JSON strings and arrays of strings are written the same way in TOML.
+        given = {"name": name, "trusted_proxies": list(trusted_proxies)}
+        text = _TEMPLATE.format(**{key: canonical_json(value).decode("utf-8") for key, value in given.items()})
+        cls._parse(text, "these settings are not possible")
+        return text
 
 
-TEMPLATE: Final = """\
+_TEMPLATE: Final = """\
 # Settings of this csci hub. Restart `csci hub serve` after changing them.
 
 # Shown to volunteers.
@@ -105,5 +127,5 @@ min_free_bytes = 1073741824
 
 # If a reverse proxy sits in front of this hub, list its address here (for example ["127.0.0.1/32"] or a Docker
 # network). Without it, every volunteer appears to come from the proxy's address.
-trusted_proxies = []
+trusted_proxies = {trusted_proxies}
 """

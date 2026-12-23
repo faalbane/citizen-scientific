@@ -8,7 +8,7 @@ import random
 import secrets
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from ipaddress import IPv6Address, ip_address, ip_network
 from pathlib import Path
 from typing import Final
@@ -17,8 +17,8 @@ from pydantic import TypeAdapter
 
 from csci import __version__
 from csci.blobs import BlobStore
-from csci.canonical import canonical_json, parse_json
-from csci.hub.config import TEMPLATE, HubConfig
+from csci.canonical import parse_json
+from csci.hub.config import HubConfig
 from csci.hub.db import Database, row_or_none
 from csci.hub.log import TransparencyLog
 from csci.identity import Identity
@@ -89,15 +89,15 @@ class HubState:
             self._publish_blob(tx, self.blobs.put(b""))  # every empty stdout and stderr
 
     @staticmethod
-    def create(root: Path, name: str) -> Identity:
+    def create(root: Path, name: str, trusted_proxies: Sequence[str] = ()) -> Identity:
         """Set up a new hub directory. Refuses to touch an existing one."""
+        settings = HubConfig.first_file(name, trusted_proxies)
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if any(root.iterdir()):
             raise Conflict(f"{root} is not empty")
         identity = Identity.generate()
         identity.save(root / "hub.pem")
-        quoted = canonical_json(name).decode("utf-8")  # a JSON string is a valid TOML basic string
-        (root / "hub.toml").write_text(TEMPLATE.format(name=quoted), encoding="utf-8")
+        (root / "hub.toml").write_text(settings, encoding="utf-8")
         return identity
 
     def close(self) -> None:
