@@ -1,14 +1,14 @@
 """Load a graph from a Python file, with parameters from the command line.
 
-A graph file defines either a module-level :class:`~csci.Graph` named ``graph``, or a function ``graph(...)`` that returns
-one. Parameters of the function become ``-p name=value`` options, converted to the type of their default::
+A graph file defines either a module-level :class:`~csci.Graph` named ``graph``, or a function ``graph(...)`` that
+returns one. Parameters of the function become ``-p name=value`` options, converted to the type of their default::
 
     def graph(limit: int = 10**8, segments: int = 32) -> Graph: ...
 
     $ csci run primes/graph.py -p limit=1000000000
 
-Loading a graph file runs it. That is fine for your own files, which is the only thing this is for: volunteers never load
-graph files, they receive WebAssembly.
+Loading a graph file runs it. That is fine for your own files, which is the only thing this is for: volunteers never
+load graph files, they receive WebAssembly.
 """
 
 from __future__ import annotations
