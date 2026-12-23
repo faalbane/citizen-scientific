@@ -106,6 +106,17 @@ def test_corrupted_proofs_fail(size: int, data: st.DataObject) -> None:
         assert not verify_inclusion(index, size, leaf, broken, log.root())
 
 
+def test_a_short_proof_does_not_vouch_for_a_long_log() -> None:
+    """The size is signed next to the root. A proof cannot tell 5 entries from 8, but it can tell 8 from 9 and from a million."""
+    log = tree(33)
+    for size in range(2, 34):
+        for older in range(1, size):
+            proof = consistency_proof(older, size, log.read)
+            for claimed in (*range(older, 70), 10**6):
+                if (claimed - 1).bit_length() != (size - 1).bit_length():
+                    assert not verify_consistency(older, claimed, log.root(older), log.root(size), proof)
+
+
 def test_edge_cases() -> None:
     log = tree(5)
     assert verify_consistency(0, 5, EMPTY_ROOT, log.root(), [])

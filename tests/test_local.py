@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from csci import Graph, Limits, certificate
 from csci.blobs import BlobStore
 from csci.local import NodeResult, run_graph
+from csci.model import CHALLENGE_ENV, Unit
+from csci.runtime import sandbox
+from csci.runtime.sandbox import SandboxResult
 from tests.conftest import HELLO, wat
 
 FAIL = wat('(module (memory (export "memory") 1) (func (export "_start") unreachable))')
@@ -87,3 +91,22 @@ def test_host_problems_are_reported(tmp_path: Path) -> None:
     result = run(graph, tmp_path, wall_seconds=1)["slow"]
     assert (result.state, result.outcome) == ("failed", None)
     assert "timeout" in result.detail
+
+
+def test_every_run_of_a_checker_gets_another_challenge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whoever develops a checker that samples should see it accept under more than one."""
+    original, challenges = sandbox.run, []
+
+    def note(unit: Unit, *args: Any, **options: Any) -> SandboxResult:
+        challenges.append(unit.env.get(CHALLENGE_ENV))
+        return original(unit, *args, **options)
+
+    monkeypatch.setattr("csci.local.sandbox.run", note)
+    graph = Graph("g")
+    kernel = graph.kernel("k", HELLO)
+    for number in range(3):
+        graph.task(f"t{number}", kernel, args=[number], verify=certificate(kernel, outputs=["stdout"]))
+    results = run(graph, tmp_path)
+    assert {result.state for result in results.values()} == {"done"}
+    given = [challenge for challenge in challenges if challenge is not None]
+    assert len(set(given)) == len(given) == 3

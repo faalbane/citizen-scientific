@@ -109,6 +109,22 @@ def test_a_checker_that_changes_its_mind_proves_nothing(bench: Bench) -> None:
     assert bench.verify(parts).problems == ["the checker rejects the result of task factor"]
 
 
+def test_a_checker_never_gets_the_same_challenge_twice(bench: Bench) -> None:
+    """Otherwise anybody could search at leisure for a false claim that happens to pass."""
+    parts, execute = Forge().run(factoring()), bench.execute
+    challenges: list[str] = []
+
+    def note(unit: Unit, *args: Any, **options: Any) -> SandboxResult:
+        if CHALLENGE_ENV in unit.env:
+            challenges.append(unit.env[CHALLENGE_ENV])
+        return execute(unit, *args, **options)
+
+    bench.execute = note
+    for _ in range(3):
+        assert bench.verify(parts, replay=0).levels["factor"] == "rechecked"
+    assert len(set(challenges)) == len(challenges) == 3
+
+
 # --- unable -------------------------------------------------------------------------------------------------
 
 
