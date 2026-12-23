@@ -68,7 +68,12 @@ class BlobWriter:
             os.fsync(self._handle.fileno())
         self._handle.close()
         self._target.parent.mkdir(exist_ok=True)
-        self._partial.replace(self._target)
+        try:
+            self._partial.replace(self._target)
+        except PermissionError:
+            # Windows does not replace a file that somebody is reading. But then it is there, and its name says what is in it.
+            if not self._target.is_file():
+                raise
         if self._durable:
             _sync_directory(self._target.parent)  # the name, too, has to survive a power cut
             _sync_directory(self._target.parent.parent)
@@ -177,6 +182,7 @@ class BlobStore:
             if total - freed <= max_bytes:
                 break
             if digest not in keep:
-                self.delete(digest)
-                freed += size
+                with contextlib.suppress(PermissionError):  # Windows does not delete a file that somebody is reading
+                    self.delete(digest)
+                    freed += size
         return freed

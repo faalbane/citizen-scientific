@@ -69,3 +69,20 @@ def test_trim_drops_least_recently_used(store: BlobStore) -> None:
     store.get(digests[0])  # touching a blob makes it recent
     assert store.trim(250, keep={digests[1]}) == 300
     assert set(store) == {digests[0], digests[1]}
+
+
+def test_a_file_that_windows_will_not_touch_while_it_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two tasks need the same input: one has it and reads it when the other one has finished downloading it."""
+    store = BlobStore(tmp_path)
+
+    def refuse(*_: object, **__: object) -> None:
+        raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+
+    digest = store.put(b"shared input")
+    monkeypatch.setattr(Path, "replace", refuse)
+    store.put_stream([b"shared input"], digest, 100)
+    assert store.get(digest) == b"shared input"
+    with pytest.raises(PermissionError):
+        store.put(b"something that is not there yet")
+    monkeypatch.setattr(Path, "unlink", refuse)
+    assert store.trim(0) == 0
