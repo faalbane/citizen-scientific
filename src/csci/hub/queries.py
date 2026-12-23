@@ -136,6 +136,10 @@ def run(hub: Hub, run_id: str) -> Json:
             "WHERE n.run = ? AND n.state = 'done') j",
             (run_id,),
         ).fetchone()
+        earlier = tx.execute(
+            "SELECT count(*) FROM nodes n JOIN jobs j ON j.id = n.job WHERE n.run = ? AND n.state = 'done' AND j.receipt < ?",
+            (run_id, row["log_index"]),
+        ).fetchone()[0]
         results = [
             {"node": item["id"], "receipt": item["receipt"], "outputs": _outputs(tx, item["outcome"])}
             for item in tx.execute(
@@ -150,6 +154,7 @@ def run(hub: Hub, run_id: str) -> Json:
             **about,
             "manifest": row["manifest"],
             "log_index": row["log_index"],
+            "known_before": earlier,  # results that were in the log already when this was submitted
             "states": states,
             "progress": letters,
             "evidence": dict(evidence),

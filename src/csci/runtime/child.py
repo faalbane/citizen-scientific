@@ -58,9 +58,12 @@ def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
     # From here on, assume the module is hostile.
     room = binary.room_to_grow(wasm, unit.limits.memory_bytes)
     prepared = engine.make_engine(room, parallel_compilation=False)
-    fresh = b""
-    if header["keep_compiled"] and not (compiled and _loadable(prepared, compiled)):
-        fresh = compiled = engine.precompile(prepared, wasm) or b""
+    if header["only_compile"]:
+        write_frame(replies, {"lockdown": active}, [engine.precompile(prepared, wasm) or b""])
+        return
+    if compiled and not _loadable(prepared, compiled):
+        write_frame(replies, {"stale": True, "lockdown": active}, [])
+        return
     try:
         execution = engine.execute(unit, wasm, files, engine=prepared, compiled=compiled or None)
     except HostError as exc:
@@ -77,7 +80,7 @@ def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
         "refused_files": list(hints.refused_files),
         "unused_inputs": list(hints.unused_inputs[:20]),
     }
-    write_frame(replies, reply, [fresh, *(execution.outputs[name] for name in names)])
+    write_frame(replies, reply, [execution.outputs[name] for name in names])
 
 
 def _fail_stop(_: object) -> None:
@@ -88,6 +91,7 @@ def main() -> None:
     # An exception that strikes in the instant before a host function's own error handling would be printed, dropped, and
     # reported to the guest as a successful call. Die instead: no answer is better than a wrong one.
     sys.unraisablehook = _fail_stop
+    lockdown.end_with_the_harness()
     lockdown.lower_priority()
     # Keep the reply pipe to ourselves: anything that prints must not corrupt the protocol.
     replies = os.fdopen(os.dup(1), "wb")

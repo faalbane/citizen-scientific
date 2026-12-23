@@ -332,12 +332,12 @@ def _near_limit(shares: Mapping[str, float], threshold: float, whose: str, resou
 
 
 def guessable(plan: Plan, results: Mapping[str, NodeResult]) -> list[str]:
-    """Warn about different tasks with identical outcomes.
+    """Warn about different tasks with identical outputs.
 
     If "nothing found" looks the same everywhere, a volunteer can return it without having searched, and a quorum of such
-    volunteers will agree.
+    volunteers will agree. The fuel belongs to an outcome, too, but that of a simple loop can be worked out.
     """
-    tasks: dict[str, dict[str, str]] = defaultdict(dict)
+    tasks: dict[frozenset[tuple[str, str]], dict[str, str]] = defaultdict(dict)
     for task in plan.order:
         result = results[task]
         if (
@@ -346,9 +346,9 @@ def guessable(plan: Plan, results: Mapping[str, NodeResult]) -> list[str]:
             and result.unit is not None
             and result.outcome is not None
         ):
-            tasks[result.outcome.digest].setdefault(result.unit.core_key, task)
+            tasks[frozenset(result.outcome.outputs.items())].setdefault(result.unit.core_key, task)
     return [
-        f"{some_of(list(alike.values()))} are different tasks with exactly the same outcome. An answer that is always the "
+        f"{some_of(list(alike.values()))} are different tasks with exactly the same output. An answer that is always the "
         'same, such as "nothing found", can be given without computing it. Let the kernel fold every case it examines into '
         "a checksum and print that as well."
         for alike in tasks.values()

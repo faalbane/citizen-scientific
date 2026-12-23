@@ -152,6 +152,36 @@ def test_the_memory_limit_holds_for_all_tasks_together(fake: FakeHub, volunteer:
     assert (harness.finished, most) == (4, 2)
 
 
+def test_results_that_wait_for_the_network_take_memory_too(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:
+    """With a hub that did not answer, 1.8 GiB of them lay around on a computer that had allowed 1.3 for everything."""
+    begun: list[_Task] = []
+
+    def compute(task: _Task) -> SandboxResult:
+        begun.append(task)
+        data = b"x" * MIB
+        outputs = {"stdout": digest_bytes(data), "stderr": digest_bytes(b"")}
+        return result_of(Outcome(status="ok", reason="exit", exit_code=0, fuel=1, outputs=outputs), data)
+
+    limits = Limits(memory_bytes=MIB, output_bytes=MIB)
+    enough_for_one = memory_needed(limits, len(b"kernel")) + MIB - 1
+    fake.replies["leases"] = [fake.offer(grant(0, limits=limits), grant(1, limits=limits))]
+    gate = Gate("outputs")
+    harness = volunteer(compute, gate, slots=2, memory_bytes=enough_for_one).start()
+    assert gate.reached.wait(10)
+    time.sleep(0.2)
+    assert (len(begun), harness._memory_used) == (1, MIB), "its sandbox has ended, but the result is still here"
+    gate.open.set()
+    assert (harness.finish().finished, len(begun), harness._memory_used) == (2, 2, 0)
+
+
+def test_it_asks_for_what_fits_next_to_each_other_with_everything_that_takes_memory(
+    fake: FakeHub, volunteer: Callable[..., Volunteer]
+) -> None:
+    volunteer(slots=4, memory_bytes=2000 * MIB).start().finish()
+    asked = [(heard.message["slots"], heard.message["memory_bytes"]) for heard in fake.named("leases")]
+    assert asked[:2] == [(4, 500 * MIB), (1, 2000 * MIB)]
+
+
 # --- what it signs --------------------------------------------------------------------------------------
 
 

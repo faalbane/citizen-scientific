@@ -12,6 +12,7 @@ from csci.runtime import abi
 _HEADER_BYTES: Final = 8  # magic number and version
 _TABLES: Final = 4  # section numbers
 _MEMORIES: Final = 5
+_NULLABLE: Final = 0x63  # begins the long form of a type: 63 70 is what 70 (funcref) abbreviates
 
 
 class _Section(NamedTuple):
@@ -80,9 +81,9 @@ def with_fixed_tables(wasm: bytes) -> bytes:
     count, at = _number(wasm, section.start)
     content = bytearray(wasm[section.start : at])
     for _ in range(count):
-        element_type, has_maximum = wasm[at], wasm[at + 1]
-        _, end = _number(wasm, at + 2)
-        size = wasm[at + 2 : end]
-        content += bytes([element_type, 1]) + size + size
-        at = _number(wasm, end)[1] if has_maximum else end
+        flags_at = at + (2 if wasm[at] == _NULLABLE else 1)
+        _, end = _number(wasm, flags_at + 1)
+        size = wasm[flags_at + 1 : end]
+        content += wasm[at:flags_at] + b"\1" + size + size
+        at = _number(wasm, end)[1] if wasm[flags_at] else end  # behind the maximum, if there was one
     return wasm[: section.size_field] + _encoded(len(content)) + bytes(content) + wasm[section.end :]

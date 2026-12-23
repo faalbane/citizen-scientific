@@ -22,6 +22,7 @@ from csci.hub.graphs import START_BATCH
 from csci.identity import Identity
 from csci.model import Outcome, Unit
 from csci.protocol import RegisterRequest
+from csci.runtime.sandbox import memory_needed
 from csci.sdk import Output
 from tests.hub.world import GIB, World, outcome_with, output_of, simple_graph, truth
 
@@ -803,11 +804,20 @@ def test_untouched_work_waits_patiently_for_volunteers(world: World) -> None:
 
 
 def test_memory_requirements_are_respected_and_explained(world: World) -> None:
-    world.submit(simple_graph(2, limits=Limits(memory_bytes=GIB)))
+    """The hub compared the memory limit alone. Harnesses need room for the compiler and all files, too, so those with little
+    memory took one task after the other, downloaded its files, and gave it back.
+    """
+    graph = Graph("large")
+    kernel, data = graph.kernel("k", b"k" * 100_000), b"d" * 300_000
+    limits = Limits(memory_bytes=GIB, output_bytes=2**20)
+    for name in ("a", "b"):
+        graph.task(name, kernel, args=[name], files={"in/x": data, "in/same": data, "in/y": b"y"}, limits=limits)
+    world.submit(graph)
+    needed = memory_needed(limits, 100_000, 300_001)
     small = world.join("small")
-    reply = world.ask(small, memory=GIB - 1)
+    reply = world.ask(small, memory=needed - 1)
     assert (reply.leases, reply.waiting, reply.drained) == ([], {"needs more memory than you offer": 2}, False)
-    assert len(world.lease(small, 5, memory=GIB)) == 2
+    assert len(world.lease(small, 5, memory=needed)) == 2
 
 
 def test_a_crowd_with_nothing_to_do_does_not_swamp_the_hub(world: World) -> None:
@@ -946,7 +956,9 @@ def test_tasks_that_this_machine_cannot_run_are_refused(tmp_path: Path, monkeypa
     with pytest.raises(HubError, match=r"this hub can only check tasks of up to \d+"):
         world.submit(simple_graph(limits=Limits(memory_bytes=900 * 2**20)))
     world.submit(simple_graph(limits=Limits(memory_bytes=500 * 2**20)))
-    with pytest.raises(HubError, match="this hub's computer does not have enough memory"):
+    with pytest.raises(
+        HubError, match=r"checking task 't0' can take \d+ bytes of memory, and this hub's computer has \d+"
+    ):
         world.submit(simple_graph(limits=Limits(memory_bytes=2**20, output_bytes=2**30)))
 
 

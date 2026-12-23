@@ -120,6 +120,9 @@ def make_engine(room_to_grow: int, *, parallel_compilation: bool = True) -> wasm
     config.wasm_reference_types = True
     config.wasm_simd = True
 
+    # For references to outside objects, the engine would reserve as much memory again as the guest may use. No kernel has any
+    # outside objects, because all it can import are functions of numbers.
+    _set(config, "gc_support", ctypes.c_bool, False)
     config.wasm_threads = False
     config.shared_memory = False
     config.wasm_relaxed_simd = False
@@ -143,8 +146,12 @@ def _compile(engine: wasmtime.Engine, wasm: bytes) -> wasmtime.Module:
         raise _Verdict("invalid_module") from exc
     try:
         return wasmtime.Module(engine, binary.with_fixed_tables(wasm))
-    except wasmtime.WasmtimeError as exc:  # valid, yet this host's compiler gave up
-        raise HostError("engine", f"compilation failed: {exc}") from exc
+    except ValueError as exc:  # a number that is longer than allowed, which validate() does not notice
+        raise _Verdict("invalid_module") from exc
+    except wasmtime.WasmtimeError as exc:
+        if "failed to parse WebAssembly module" in str(exc):  # nor does it know everything that the compiler refuses
+            raise _Verdict("invalid_module") from exc
+        raise HostError("engine", f"compilation failed: {exc}") from exc  # valid, yet this host's compiler gave up
 
 
 def _check_interface(module: wasmtime.Module) -> None:

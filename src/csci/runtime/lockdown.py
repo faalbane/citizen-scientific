@@ -16,12 +16,14 @@ import ctypes
 import errno
 import os
 import platform
+import signal
 import struct
 import sys
 import time
 from pathlib import Path
 from typing import Final
 
+_PR_SET_PDEATHSIG = 1
 _PR_SET_NO_NEW_PRIVS = 38
 _SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 1, 1
 _SYS_LANDLOCK_CREATE_RULESET, _SYS_LANDLOCK_RESTRICT_SELF = 444, 446  # same numbers on every architecture
@@ -216,6 +218,12 @@ def lower_priority() -> None:
             os.nice(19)
     elif sys.platform != "win32":
         os.nice(19)
+
+
+def end_with_the_harness() -> None:
+    """Have the system end this process when the thread that started it is gone, even if this process is paused then."""
+    if sys.platform == "linux":
+        _libc().prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
 
 
 def limit_memory(cap: int) -> None:

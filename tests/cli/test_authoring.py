@@ -326,14 +326,17 @@ def test_what_python_always_looks_for_is_not_worth_a_hint() -> None:
     ]
 
 
-def test_identical_outcomes_of_different_tasks_can_be_guessed() -> None:
+def test_identical_outputs_of_different_tasks_can_be_guessed() -> None:
+    """Usually only the fuel differs. The warning looked at that as well, and so nobody ever saw it."""
     plan = small_graph(["a", "b", "c"], verify=quorum(2))
-    same, other = (outcome(), Diagnostics()), (outcome(11), Diagnostics())
-    (warning,) = authoring.guessable(plan, results_of(plan, a=same, b=other, c=same))
-    assert warning.startswith("a, c are different tasks with exactly the same outcome.")
+    nothing = (outcome(), Diagnostics())
+    nothing_found_later = (outcome(11), Diagnostics())
+    something = (outcome().model_copy(update={"outputs": {"stdout": digest_bytes(b"something")}}), Diagnostics())
+    (warning,) = authoring.guessable(plan, results_of(plan, a=nothing, b=something, c=nothing_found_later))
+    assert warning.startswith("a, c are different tasks with exactly the same output.")
     assert "checksum" in warning
-    third = (outcome(12), Diagnostics())
-    assert authoring.guessable(plan, results_of(plan, a=same, b=other, c=third)) == []
+    plan = small_graph(["a", "b"], verify=quorum(2))
+    assert authoring.guessable(plan, results_of(plan, a=nothing, b=something)) == []
 
 
 def test_equal_tasks_and_checked_results_may_be_identical() -> None:
@@ -355,7 +358,7 @@ def test_the_warning_reaches_the_author(cli: Cli, tmp_path: Path) -> None:
     )
     result = cli("run", write_graph(tmp_path, source))
     assert result.status == 0
-    assert "Warning: range-0, range-1 are different tasks with exactly the same outcome." in result.err
+    assert "Warning: range-0, range-1 are different tasks with exactly the same output." in result.err
 
 
 def test_tasks_side_by_side_fit_into_memory(monkeypatch: pytest.MonkeyPatch) -> None:

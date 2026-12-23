@@ -93,7 +93,8 @@ class PythonKernel:
         The script is mounted in ``/script`` under its own name. Modules it imports go next to it:
         ``files={"script/helper.py": Path("helper.py")}``. The default limits are ample for getting started: the
         interpreter itself needs 20 MB of memory and 2 * 10**8 fuel. Modules are compiled anew by every task that
-        imports them, which takes about 2 * 10**9 fuel for ``pathlib`` or ``json``.
+        imports them, which takes about 2 * 10**9 fuel for ``pathlib`` or ``json``. The default for memory is 256 MiB,
+        half as much as elsewhere, so that computers with little memory can take part.
         """
         if not isinstance(script, Path):
             raise TypeError(f"the script of task {id!r} must be a pathlib.Path, not {type(script).__name__}")
@@ -107,7 +108,7 @@ class PythonKernel:
             args=[f"/{guest_path}", *args],
             env={**_ENVIRONMENT, **(env or {})},
             files={**own, **(files or {})},
-            limits=limits,
+            limits=limits or Limits(memory_bytes=2**28),
             verify=verify,
         )
 

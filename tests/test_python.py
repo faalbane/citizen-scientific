@@ -281,7 +281,7 @@ def test_a_script_becomes_an_ordinary_task(archive: bytes, monkeypatch: pytest.M
     assert one.env == {"PYTHONHOME": "/", "PYTHONHASHSEED": "0"}
     assert one.files.keys() == {"lib/python313.zip", "script/count.py"}
     assert one.files["script/count.py"] == BlobRef(blob=digest_bytes(b"pass"))
-    assert (one.limits, one.policy) == (Limits(), QuorumPolicy())
+    assert (one.limits, one.policy) == (Limits(memory_bytes=2**28), QuorumPolicy())
     library = one.files["lib/python313.zip"]
     assert isinstance(library, BlobRef)
     with zipfile.ZipFile(io.BytesIO(graph.blobs[library.blob])) as stdlib:

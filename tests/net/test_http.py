@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import socket
 import threading
 from collections.abc import Iterator
@@ -106,7 +107,8 @@ def test_odd_methods(server: tuple[Hub, str], method: str) -> None:
         server[1], f"{method} /v1/hub HTTP/1.1\r\nHost: x\r\nCookie: secret\r\nConnection: close\r\n\r\n".encode()
     )
     assert status_of(answer) == 405
-    assert b"allow: get" in answer.lower()
+    (allowed,) = re.findall(rb"(?im)^allow: (.*?)\r$", answer)
+    assert set(allowed.split(b", ")) == {b"GET", b"HEAD"}
     assert b"secret" not in answer, "nothing is echoed"
 
 

@@ -61,6 +61,22 @@ jobs:
         run: uv run python -c "from csci import Graph; from csci.python import PythonKernel; PythonKernel(Graph('cache'))"
       - run: uv run pytest
 
+  # Whoever installs csci next to other programs gets whatever versions those need. pyproject.toml says from which one on.
+  oldest-libraries:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv venv oldest
+      - run: uv pip install --python oldest --resolution lowest-direct -e . --group dev
+      - run: oldest/bin/python -c "from csci import Graph; from csci.python import PythonKernel; PythonKernel(Graph('cache'))"
+      - run: oldest/bin/python -m pytest
+
   # What people actually install: the wheel, first as a volunteer without any extras, then with a hub.
   package:
     runs-on: ubuntu-24.04

@@ -15,7 +15,7 @@ import ctypes
 import hashlib
 import heapq
 import struct
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, Final
 
 import wasmtime
@@ -97,6 +97,7 @@ _SUBCLOCK_ABSTIME: Final = 1
 _OFFSET_MAX: Final = (1 << 63) - 1
 _TIME_MAX: Final = (1 << 64) - 1
 _RANDOM_PORTION: Final = 1 << 16
+_COPY_PORTION: Final = 1 << 20
 _MAX_NOTED_FILES: Final = 20
 
 
@@ -401,13 +402,19 @@ class Wasi:
 
     # --- reading and writing ---------------------------------------------------------------------------
 
-    def _gather(self, iovecs: int, count: int) -> bytes:
+    def _gather(self, iovecs: int, count: int) -> tuple[int, Iterator[bytes]]:
+        """How many bytes there are to write, and these bytes in portions. All at once, they would take their space again."""
         vectors = self._iovecs(iovecs, count)
         total = sum(length for _, length in vectors)
         self.charge_fuel(total * abi.HOSTCALL_FUEL_PER_BYTE)
         # The same guest bytes may be listed many times; check the budget before copying anything.
         Budget(self._fs.budget.limit).check(total)
-        return b"".join(self._read(address, length) for address, length in vectors)
+        portions = (
+            self._read(address + start, min(length - start, _COPY_PORTION))
+            for address, length in vectors
+            for start in range(0, length, _COPY_PORTION)
+        )
+        return total, portions
 
     def _scatter(self, file: File, offset: int, iovecs: int, count: int) -> int:
         vectors = self._iovecs(iovecs, count)
@@ -415,11 +422,13 @@ class Wasi:
         self.charge_fuel(min(wanted, max(file.size - offset, 0)) * abi.HOSTCALL_FUEL_PER_BYTE)
         done = 0
         for address, length in vectors:
-            data = file.read(offset + done, length)
-            self._write(address, data)
-            done += len(data)
-            if len(data) < length:
-                break
+            for start in range(0, length, _COPY_PORTION):  # all at once, it would take the space of the file again
+                wanted = min(length - start, _COPY_PORTION)
+                data = file.read(offset + done, wanted)
+                self._write(address + start, data)
+                done += len(data)
+                if len(data) < wanted:
+                    return done
         return done
 
     def _fd_read(self, fd: int, iovecs: int, count: int, result: int) -> None:
@@ -447,30 +456,34 @@ class Wasi:
         handle = self._handle(fd)
         if not handle.rights & _RIGHT_FD_WRITE:
             raise WasiError(errno.BADF)
-        data = self._gather(iovecs, count)
+        total, portions = self._gather(iovecs, count)
         if isinstance(handle.target, _Stream):
             assert handle.target.buffer is not None
-            self._fs.budget.charge(len(data))
-            handle.target.buffer += data
+            self._fs.budget.charge(total)
+            for data in portions:
+                handle.target.buffer += data
         else:
             handle, file = self._file(fd)
             offset = file.size if handle.append else handle.offset
-            self._store(file, offset, data)
-            handle.offset = offset + len(data)
-        self._write_u32(result, len(data))
+            self._store(file, offset, total, portions)
+            handle.offset = offset + total
+        self._write_u32(result, total)
 
     def _fd_pwrite(self, fd: int, iovecs: int, count: int, offset: int, result: int) -> None:
         handle, file = self._file(fd)
         if not handle.rights & _RIGHT_FD_WRITE:
             raise WasiError(errno.BADF)
-        data = self._gather(iovecs, count)
-        self._store(file, offset, data)
-        self._write_u32(result, len(data))
+        total, portions = self._gather(iovecs, count)
+        self._store(file, offset, total, portions)
+        self._write_u32(result, total)
 
-    def _store(self, file: File, offset: int, data: bytes) -> None:
-        if data:
+    def _store(self, file: File, offset: int, total: int, portions: Iterator[bytes]) -> None:
+        if total:
             self._extend(file, offset)
-            file.write(offset, data)
+            self._fs.budget.check(max(offset + total - file.size, 0))  # all of it fits, or nothing is written
+            for data in portions:
+                file.write(offset, data)
+                offset += len(data)
 
     def _extend(self, file: File, size: int) -> None:
         """Make a file that is shorter than ``size`` longer, with zeros. They cost as much as writing them would."""

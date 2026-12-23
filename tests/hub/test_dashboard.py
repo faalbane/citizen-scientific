@@ -252,3 +252,16 @@ def test_the_policy_of_a_task_is_known_before_it_starts(tmp_path: Path) -> None:
         ("scheduled", "quorum", 3),
         ("waiting", "certificate", None),
     ]
+
+
+def test_results_that_were_known_before_a_computation_was_submitted(tmp_path: Path) -> None:
+    """The page said of every computation that it was in the log before any of its results. That is the point of the log."""
+    world = World(tmp_path, audit_rate=0)
+    first = world.submit(simple_graph(2))
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
+    second = world.submit(simple_graph(3, name="larger"))
+    for who in list(world.people.values()):
+        world.work(who)
+    assert world.run_state(second) == "succeeded"
+    assert [queries.run(world.hub, run)["known_before"] for run in (first, second)] == [0, 2]

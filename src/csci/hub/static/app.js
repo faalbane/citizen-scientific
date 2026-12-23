@@ -1007,6 +1007,7 @@ function contributors(everybody) {
 
 function background(run) {
   const { contact, license, url, kernels, manifest, submitter, log_index: index, created_at: created } = run.about;
+  const known = run.about.known_before;
   const [programs, button] = atFirst(10, "programs", Object.entries(kernels));
   const row = ([name, { digest, source }]) =>
     h("li", { key: name }, fileLink(name, digest, `${name}.wasm`), " ",
@@ -1017,7 +1018,9 @@ function background(run) {
     url && fact("Website", webLink(url, url)),
     fact("Programs", h("ul", null, programs.map(row)), button),
     fact("Submitted", ago(created), " by ", code(shortId(submitter), { title: submitter }),
-      ", and written to the log as ", entryLink(index), " before any result existed"),
+      ", and written to the log as ", entryLink(index), known
+        ? `. ${plural(known, "result")} ${known === 1 ? "was" : "were"} there already, from an earlier computation`
+        : " before any result existed"),
     fact("Definition", fileLink("manifest.json", manifest, `${run.id}.json`), ", with all tasks and their parameters"));
 }
 

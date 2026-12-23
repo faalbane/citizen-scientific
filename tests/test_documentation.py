@@ -49,6 +49,7 @@ from csci.protocol import (
     VoteRequest,
 )
 from csci.runtime import abi
+from csci.runtime.sandbox import memory_needed
 from csci.text import is_plain
 
 ROOT = Path(__file__).parents[1]
@@ -197,6 +198,7 @@ def test_a_new_hub_accepts_what_the_examples_suggest_to_submit(page: Path) -> No
 # --- docs/protocol.md -----------------------------------------------------------------------------------
 
 PROTOCOL = (ROOT / "docs" / "protocol.md").read_text(encoding="utf-8")
+VOLUNTEERING = (ROOT / "docs" / "volunteering.md").read_text(encoding="utf-8")
 
 
 def test_the_protocol_page_lists_the_characters_that_are_refused() -> None:
@@ -236,6 +238,24 @@ def test_the_protocol_page_states_the_limits_that_apply() -> None:
     assert bounds(Limits, "fuel") == (1, 10**15)
     assert bounds(Limits, "memory_bytes") == (65_536, 2**32)
     assert bounds(Limits, "output_bytes") == (0, 2**30)
+
+
+def test_the_pages_state_how_much_memory_a_task_takes() -> None:
+    """Hub and harness reckon with the same numbers, or volunteers get tasks that they have to give back."""
+    text = r"A task needs (\d+) MiB, its memory limit, (\d+) times the size of its kernel, ([\d.]+) times that of its input"
+    (numbers,) = re.findall(text + r" files and ([\d.]+) times its output limit", PROTOCOL)
+    base, kernel, inputs, outputs = map(float, numbers)
+    limits = Limits(memory_bytes=10**8, output_bytes=10**6)
+    expected = base * 2**20 + 10**8 + kernel * 10**5 + inputs * 10**7 + outputs * 10**6
+    assert memory_needed(limits, 10**5, 10**7) == expected
+    (small, python) = re.findall(r"Each needs (\d+) MiB more than its author allows it, or (\d+) MiB if", VOLUNTEERING)[
+        0
+    ]
+    assert memory_needed(Limits(), 100_000) - Limits().memory_bytes == pytest.approx(int(small) * 2**20, rel=0.02)
+    interpreter, library = 28_920_176, 9_822_077  # see csci.python
+    assert memory_needed(Limits(), interpreter, library) - Limits().memory_bytes == pytest.approx(
+        int(python) * 2**20, rel=0.02
+    )
 
 
 def test_the_protocol_page_names_everything_that_can_be_sent() -> None:

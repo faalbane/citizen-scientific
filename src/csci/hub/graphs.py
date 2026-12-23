@@ -158,19 +158,20 @@ class Graphs(HubState):
             if self.blobs.size(info.digest) > self.config.max_kernel_bytes:
                 raise HubError(f"kernel {info.digest} is larger than this hub's {self.config.max_kernel_bytes} bytes")
         for node in manifest.nodes:
-            limits = [node.limits]
+            programs = [(node.kernel, node.limits)]
             if isinstance(node.policy, CertificatePolicy):
-                limits.append(node.policy.checker.limits)
-            for limit in limits:
+                programs.append((node.policy.checker.kernel, node.policy.checker.limits))
+            for kernel, limit in programs:
                 if limit.memory_bytes > self.max_memory_bytes:
                     raise HubError(
                         f"task {node.id!r} may use {limit.memory_bytes} bytes of memory; this hub can only check "
                         f"tasks of up to {self.max_memory_bytes}"
                     )
-                if memory_needed(limit) > self.memory_for_referee:  # which has to hold a task's files as well
+                needed = memory_needed(limit, self.blobs.size(kernel))  # with what compiling and the outputs take
+                if needed > self.memory_for_referee:
                     raise HubError(
-                        f"task {node.id!r} may write {limit.output_bytes} bytes and use {limit.memory_bytes} bytes of memory; "
-                        "to check that, this hub's computer does not have enough memory"
+                        f"checking task {node.id!r} can take {needed} bytes of memory, and this hub's computer has "
+                        f"{self.memory_for_referee} for that. Lower the limits for memory or output"
                     )
                 if limit.fuel > self.config.max_fuel:
                     raise HubError(
@@ -257,7 +258,7 @@ class Graphs(HubState):
                 unit.to_canonical().decode("utf-8"),
                 policy.to_canonical().decode("utf-8"),
                 policy.mode,
-                unit.limits.memory_bytes,
+                self._memory_needed(tx, unit),
                 height,
                 now,
                 now,
@@ -269,6 +270,16 @@ class Graphs(HubState):
         else:
             self._evaluate(tx, job)
         return job, None
+
+    @staticmethod
+    def _memory_needed(tx: sqlite3.Connection, unit: Unit) -> int:
+        """What a harness sets aside for ``unit``. One that has less would take the task, and give it back."""
+
+        def size(digest: str) -> int:
+            row = row_or_none(tx.execute("SELECT size FROM public_blobs WHERE digest = ?", (digest,)))
+            return 0 if row is None else int(row["size"])
+
+        return memory_needed(unit.limits, size(unit.kernel), sum(map(size, set(unit.files.values()))))
 
     def _forget_votes(self, tx: sqlite3.Connection, job: int, *, only_incomplete: bool) -> None:
         """Clear a job's history so that everybody may work on it again."""

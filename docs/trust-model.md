@@ -106,8 +106,9 @@ What to do about it:
   finds every lie, whoever agreed on it.
 
 A quorum is also worth nothing if the answer can be guessed. A search that finds nothing gives the same output for every
-range, so a volunteer could skip the work and say "nothing". Kernels should fold every case they examine into a checksum
-and print it with the result. `csci run` warns when different tasks produce identical results.
+range, so a volunteer could skip the work and say "nothing". They would have to state the fuel it took as well, but for simple
+loops that can be predicted. Kernels should fold every case they examine into a checksum and print it with the result.
+`csci run` warns when different tasks have the same output.
 
 ## What a certificate shows
 
@@ -121,8 +122,9 @@ and nobody can search in advance for a false claim that happens to pass.
 ## The log
 
 Every submission, acceptance, audit and retraction becomes an entry in an append-only log: a Merkle tree as used for web
-certificates, with a signed checkpoint. Submissions are logged before any result exists, so nobody can later present only
-the computations that worked out.
+certificates, with a signed checkpoint. Submissions are logged before the hub hands out any of their tasks, so nobody can later
+present only the computations that worked out. If some results were known before, from an earlier computation, `csci verify` and
+the run page say how many.
 
 Every volunteer's harness remembers the last checkpoint it saw and accepts a new one only with proof that it extends the
 old. It also signs its view of the log into every result. A hub that rewrites history, or shows different histories to

@@ -41,7 +41,7 @@ from csci.protocol import (
 from csci.runtime import sandbox
 from csci.runtime.abi import RUNTIME_ID
 from csci.runtime.errors import HostError
-from csci.runtime.sandbox import OVERHEAD_BYTES, CompileCache, SandboxResult, memory_needed
+from csci.runtime.sandbox import CompileCache, SandboxResult, memory_needed
 from csci.worker.disk import COMPILED_SHARE, Announce, NoRoom, Shelf
 from csci.worker.platform import platform_name
 from csci.worker.witness import Witness
@@ -89,6 +89,7 @@ class _Task:
     grant: LeaseGrant
     cancel: threading.Event = field(default_factory=threading.Event)
     unwanted: str = ""  # why the hub told us to stop, if it did
+    held_bytes: int = 0  # results that wait to be delivered
 
     @property
     def label(self) -> str:
@@ -223,10 +224,9 @@ class Agent:
 
     def _ask(self, slots: int, memory: int) -> LeaseReply:
         """Ask for as many tasks as fit side by side, or failing that for one that may use everything left."""
-        share = memory // slots - OVERHEAD_BYTES
-        reply = self._lease(slots, share)
+        reply = self._lease(slots, memory // slots)
         if not reply.leases and slots > 1:
-            return self._lease(1, memory - OVERHEAD_BYTES)
+            return self._lease(1, memory)
         return reply
 
     def _lease(self, slots: int, memory: int) -> LeaseReply:
@@ -309,6 +309,7 @@ class Agent:
             self._give_back(task, "cancelled", f"this computer has a problem: {problem}", private=True)
         finally:
             self._shelf.release(task.grant.lease)
+            self._use_memory(-task.held_bytes)
 
     def _compute(self, task: _Task) -> SandboxResult:
         self._accept_locally(task.grant.unit)
@@ -316,7 +317,10 @@ class Agent:
             try:
                 need = self._fetch(task)
                 with self._memory_for(task, need):
-                    return self._execute(task)
+                    result = self._execute(task)
+                    task.held_bytes = sum(map(len, result.execution.outputs.values()))
+                    self._use_memory(task.held_bytes)  # delivering them may take hours
+                    return result
             except (BlobMissing, BlobMismatch):
                 pass  # tidied up by another harness that shares the cache, or damaged on disk: fetch it again
         raise _Declined("its inputs do not survive in the cache")
@@ -382,9 +386,12 @@ class Agent:
         try:
             yield
         finally:
-            with self._memory_freed:
-                self._memory_used -= need
-                self._memory_freed.notify_all()
+            self._use_memory(-need)
+
+    def _use_memory(self, amount: int) -> None:
+        with self._memory_freed:
+            self._memory_used += amount
+            self._memory_freed.notify_all()
 
     def _execute(self, task: _Task) -> SandboxResult:
         unit = task.grant.unit

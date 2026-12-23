@@ -85,7 +85,7 @@ class CompileCache:
     a single bit that changed on the disk could otherwise change results, on a hub even those of the referee.
     """
 
-    MIN_KERNEL_BYTES: Final = 2**20  # smaller kernels compile faster than they could be read back
+    MIN_KERNEL_BYTES: Final = 2**16  # smaller kernels compile faster than they could be read back
     MAX_ENTRY_BYTES: Final = 512 * 2**20
 
     def __init__(self, root: Path, max_bytes: int = 2**30) -> None:
@@ -95,13 +95,13 @@ class CompileCache:
         with contextlib.suppress(OSError):
             self._tidy()
 
-    def _tidy(self) -> None:
+    def _tidy(self, room_for: int = 0) -> None:
         """Delete what was used longest ago until the rest fits, and what a process that was killed left half written."""
         for leftover in self._root.glob("*.partial"):
             if leftover.stat().st_mtime < time.time() - 86400:
                 leftover.unlink(missing_ok=True)
         entries = [(path.stat().st_mtime, path.stat().st_size, path) for path in self._root.glob("*.cwasm")]
-        total = 0
+        total = room_for
         for _, size, path in sorted(entries, reverse=True):
             total += size
             if total > self._max_bytes:
@@ -122,13 +122,16 @@ class CompileCache:
         return compiled if hashlib.sha256(compiled).digest() == checksum else b""
 
     def put(self, kernel: str, compiled: bytes) -> None:
+        size = _CHECKSUM_BYTES + len(compiled)
+        if size > self._max_bytes:
+            return
         partial = self._root / f"{secrets.token_hex(8)}.partial"
         try:
+            self._tidy(room_for=size)
             with partial.open("wb") as file:
                 file.write(hashlib.sha256(compiled).digest())
                 file.write(compiled)
             partial.replace(self._path(kernel))
-            self._tidy()
         except OSError:
             pass  # a cache that cannot be written only costs time
         finally:
@@ -149,10 +152,10 @@ def _command() -> list[str]:
 class _Watchdog:
     """Kills the child when time is up or the caller gives up, and makes it give way to other programs."""
 
-    def __init__(self, process: subprocess.Popen[bytes], seconds: float, cancel: threading.Event | None) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], deadline: float, cancel: threading.Event | None) -> None:
         self.reason: HostErrorCode | None = None
         self._process = process
-        self._deadline = time.monotonic() + seconds
+        self._deadline = deadline
         self._cancel = cancel
         self._done = threading.Event()
         self._thread = threading.Thread(target=self._watch, name="csci-watchdog", daemon=True)
@@ -164,7 +167,7 @@ class _Watchdog:
             gives_way = gives_way or lower_group_priority(self._process.pid)
             if self._cancel is not None and self._cancel.is_set():
                 self.reason = "cancelled"
-            elif time.monotonic() >= self._deadline:
+            elif _awake() >= self._deadline:
                 self.reason = "timeout"
             else:
                 continue
@@ -178,17 +181,26 @@ class _Watchdog:
 
 _running: Final[set[subprocess.Popen[bytes]]] = set()
 _running_lock: Final = threading.Lock()
+_paused_seconds: Final = [0.0]  # in a list because it changes
+
+
+def _awake() -> float:
+    """Seconds on a clock that stands still during :func:`paused`."""
+    with _running_lock:
+        return time.monotonic() - _paused_seconds[0]
 
 
 @contextlib.contextmanager
 def paused() -> Iterator[None]:
     """Stop all sandbox processes that this process has started, and let them go on when the block ends. POSIX only."""
     with _running_lock:
+        began = time.monotonic()
         for process in _running:
             process.send_signal(signal.SIGSTOP)
         try:
             yield
         finally:
+            _paused_seconds[0] += time.monotonic() - began
             for process in _running:
                 process.send_signal(signal.SIGCONT)
 
@@ -202,21 +214,55 @@ def run(
     cancel: threading.Event | None = None,
     cache: CompileCache | None = None,
 ) -> SandboxResult:
-    """Execute ``unit`` in a fresh sandbox process, or raise :class:`HostError`. Takes up to :func:`memory_needed`."""
+    """Execute ``unit`` in a fresh sandbox process, or raise :class:`HostError`. Takes up to :func:`memory_needed`.
+
+    A large kernel is compiled before that, in a process of its own. Much of what the compiler uses is not given back before
+    the process ends, and then the kernel's own memory, which is reserved as a whole, would not fit next to it.
+    """
     if unit.runtime != abi.RUNTIME_ID:
         raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
-    started = time.monotonic()
-    keep_compiled = cache is not None and len(wasm) >= CompileCache.MIN_KERNEL_BYTES
-    compiled = cache.get(unit.kernel) if cache is not None and keep_compiled else b""
+    started = _awake()
     distinct = {unit.files[path]: data for path, data in files.items()}  # one file may have many names
     position = {digest: index for index, digest in enumerate(distinct)}
     cap = _for_sandbox(unit.limits, len(wasm), sum(map(len, distinct.values())))
     header = {
         "unit": unit.to_wire(),
         "files": {path: position[unit.files[path]] for path in files},
-        "keep_compiled": keep_compiled,
+        "only_compile": False,
         "memory_bytes": cap,
     }
+
+    is_large = len(wasm) >= CompileCache.MIN_KERNEL_BYTES
+    compiled = cache.get(unit.kernel) if cache is not None and is_large else b""
+    for _ in range(2):
+        if is_large and not compiled:
+            request = {**header, "files": {}, "only_compile": True}
+            _, answer = _ask(request, [wasm, b""], CompileCache.MAX_ENTRY_BYTES, started, wall_seconds, cancel)
+            if len(answer) != 1:
+                raise HostError("protocol", "malformed answer from sandbox")
+            compiled = answer[0]
+            if cache is not None and compiled:
+                cache.put(unit.kernel, compiled)
+        contents = [wasm, compiled, *distinct.values()]
+        # Machine code exists once more here, and once more there, where the system does not count it.
+        request = {**header, "memory_bytes": max(cap - 2 * len(compiled), 0)}
+        reply, answer = _ask(request, contents, unit.limits.output_bytes, started, wall_seconds, cancel)
+        if "stale" not in reply:
+            execution, lockdown = _parse_reply(unit, reply, answer)
+            return SandboxResult(execution, _awake() - started, lockdown)
+        compiled = b""  # it was made for another processor, or by another build of the engine
+    raise HostError("engine", "this computer cannot load what it has just compiled")
+
+
+def _ask(
+    header: dict[str, Any],
+    blobs: list[bytes],
+    ceiling: int,
+    started: float,
+    wall_seconds: float,
+    cancel: threading.Event | None,
+) -> tuple[dict[str, Any], list[bytes]]:
+    """Give ``header`` and ``blobs`` to a new sandbox process and return its answer, of up to ``ceiling`` bytes."""
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
@@ -233,12 +279,12 @@ def run(
         _running.add(process)
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
-    watchdog = _Watchdog(process, wall_seconds, cancel)
+    watchdog = _Watchdog(process, started + wall_seconds, cancel)
     diagnostics = bytearray()
 
     def feed() -> None:
         with contextlib.suppress(OSError):  # the child died; reading its reply reports that properly
-            write_frame(stdin, header, [wasm, compiled, *distinct.values()])
+            write_frame(stdin, header, blobs)
             stdin.flush()  # and keep it open: the child takes a closed stdin as the harness being gone
 
     def drain() -> None:
@@ -249,14 +295,12 @@ def run(
     helpers = [threading.Thread(target=target, daemon=True) for target in (feed, drain)]
     for helper in helpers:
         helper.start()
-    ceiling = unit.limits.output_bytes + (CompileCache.MAX_ENTRY_BYTES if keep_compiled else 0)
     try:
-        reply, blobs = read_frame(stdout, max_blob_bytes=ceiling)
+        reply, answer = read_frame(stdout, max_blob_bytes=ceiling)
         if process.wait(timeout=30) != 0:
             raise FrameError("the sandbox process failed after answering")
-        fresh, execution, lockdown = _parse_reply(unit, reply, blobs)
-    except HostError as exc:
-        raise HostError(exc.code, _explained(exc.message, cap)) from exc
+        _check_for_errors(reply, header)
+        return reply, answer
     except (FrameError, subprocess.TimeoutExpired) as exc:
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=1)  # to see how it ended, if it did so by itself
@@ -265,13 +309,13 @@ def run(
         process.wait()
         watchdog.stop()
         if watchdog.reason is not None:
-            raise HostError(watchdog.reason, f"stopped after {time.monotonic() - started:.0f} s") from exc
+            raise HostError(watchdog.reason, f"stopped after {_awake() - started:.0f} s") from exc
         for helper in helpers:
             helper.join(1)
         detail = diagnostics.decode("utf-8", "replace").strip()
         if sys.platform != "win32" and status == -signal.SIGKILL:
             detail = "the system killed the sandbox process, probably because this computer ran out of memory"
-        raise HostError("crashed", _explained(detail or f"exit status {status}", cap)) from exc
+        raise HostError("crashed", _explained(detail or f"exit status {status}", header)) from exc
     finally:
         with _running_lock:
             _running.discard(process)
@@ -283,18 +327,19 @@ def run(
         for stream in (stdin, stdout, stderr):
             with contextlib.suppress(OSError):
                 stream.close()
-    if fresh and cache is not None:
-        cache.put(unit.kernel, fresh)
-    return SandboxResult(execution, time.monotonic() - started, lockdown)
 
 
-def _explained(detail: str, cap: int) -> str:
+def _explained(detail: str, request: dict[str, Any]) -> str:
     """``detail`` as it is, unless it is one of the many ways to say that the sandbox process ran into its memory limit."""
     for line in detail.splitlines():
         if any(sign in line for sign in _OUT_OF_MEMORY):
+            most = (
+                f"the {request['memory_bytes'] // 2**20} MiB that the sandbox gets for this task ({line.strip()[:200]})"
+            )
+            if request["only_compile"]:
+                return f"compiling the kernel takes more than {most}. A higher memory limit for the task helps"
             return (
-                f"the sandbox needs more than the {cap // 2**20} MiB it gets for this task ({line.strip()[:200]}). If compiling "
-                "the kernel takes that much, a higher memory limit for the task helps"
+                f"this takes more than {most}. If it was compiling the kernel, a higher memory limit for the task helps"
             )
     return detail
 
@@ -306,22 +351,24 @@ def _strings(header: dict[str, Any], name: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _parse_reply(unit: Unit, header: dict[str, Any], blobs: list[bytes]) -> tuple[bytes, Execution, tuple[str, ...]]:
-    active = _strings(header, "lockdown")
+def _check_for_errors(header: dict[str, Any], request: dict[str, Any]) -> None:
     if "error" in header:
         code, message = header["error"], str(header.get("message"))[:_STDERR_TAIL]
         for known in _CHILD_ERRORS:
             if code == known:
-                raise HostError(known, message)
+                raise HostError(known, _explained(message, request))
         raise HostError("protocol", "unknown error code from sandbox")
+
+
+def _parse_reply(unit: Unit, header: dict[str, Any], contents: list[bytes]) -> tuple[Execution, tuple[str, ...]]:
+    active = _strings(header, "lockdown")
     try:
         outcome = Outcome.from_wire(header.get("outcome"))
     except ValidationError as exc:
         raise HostError("protocol", "malformed outcome from sandbox") from exc
     names = _strings(header, "outputs")
-    if len(blobs) != len(names) + 1 or len(set(names)) != len(names) or set(names) != outcome.outputs.keys():
+    if len(contents) != len(names) or len(set(names)) != len(names) or set(names) != outcome.outputs.keys():
         raise HostError("protocol", "outputs do not match the outcome")
-    fresh, *contents = blobs
     outputs = dict(zip(names, contents, strict=True))
     if sum(map(len, contents)) > unit.limits.output_bytes:
         raise HostError("protocol", "outputs exceed the unit's limit")
@@ -336,4 +383,4 @@ def _parse_reply(unit: Unit, header: dict[str, Any], blobs: list[bytes]) -> tupl
         refused_files=_strings(header, "refused_files"),
         unused_inputs=_strings(header, "unused_inputs"),
     )
-    return fresh, Execution(outcome, outputs, hints), active
+    return Execution(outcome, outputs, hints), active

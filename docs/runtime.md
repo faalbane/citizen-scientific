@@ -12,8 +12,9 @@ A kernel is a WebAssembly module that
 
 * exports a function `_start` without parameters or results, and its memory as `memory`;
 * imports nothing but `wasi_snapshot_preview1`;
-* uses WebAssembly 2.0 including SIMD, and extended constant expressions, but not threads, relaxed SIMD, 64-bit or multiple
-  memories, tail calls, exceptions, garbage collection or function references.
+* uses WebAssembly 2.0 including SIMD, and extended constant expressions, but not `externref`, threads, relaxed SIMD, 64-bit or
+  multiple memories, tail calls, exceptions, garbage collection or function references;
+* has at most 16 tables of at most 1,000,000 elements each. Otherwise the outcome is `memory_limit`.
 
 That is what `wasm32-wasip1` toolchains produce. C, Rust, Go and CPython have been tested.
 
@@ -53,9 +54,9 @@ canonical one. Mathematical functions such as `sin` are part of the kernel, so t
   allowance is reserved before the kernel starts, so a computer that is short of memory cannot influence the result.
 * **Output**: standard output, standard error and all files the kernel created, including those in `/tmp`. Writing more ends
   the unit. Silently shortened output would be worse. At most 1,024 files may be left in `/out`, with names of up to 1,000
-  characters.
-* A kernel can have 1,024 files open, create 10,000 files and directories, and keep listings of 100,000 entries. Trying more is
-  an error it can handle.
+  characters, `out/` included.
+* A kernel can have 1,024 descriptors open, including the standard streams and `/`, create 10,000 files and directories, and keep
+  listings of 100,000 entries. Trying more is an error it can handle.
 
 ## Outcomes
 
@@ -65,7 +66,7 @@ canonical one. Mathematical functions such as `sin` are part of the kernel, so t
 |---|---|
 | `exit` | the kernel ended by itself; see `exit_code` |
 | `out_of_fuel`, `output_limit` | it hit that limit |
-| `memory_limit` | it needs more memory than allowed even to start |
+| `memory_limit` | it needs more memory than allowed even to start, or too many or too large tables |
 | `trap:…` | it crashed: `unreachable`, `memory_out_of_bounds`, `table_out_of_bounds`, `indirect_call_to_null`, `bad_signature`, `integer_overflow`, `integer_division_by_zero` or `bad_conversion_to_integer` |
 | `null_write` | it ended normally but wrote to the first 1,024 bytes of memory |
 | `invalid_module`, `bad_import`, `bad_export` | it is not a kernel as described above |

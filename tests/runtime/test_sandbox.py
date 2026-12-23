@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import io
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -14,6 +17,7 @@ import pytest
 
 from csci.canonical import digest_bytes
 from csci.runtime import sandbox, selftest
+from csci.runtime.engine import Execution
 from csci.runtime.errors import HostError
 from csci.runtime.frames import FrameError, read_frame, write_frame
 from tests.conftest import HELLO, SPIN, make_unit, run_wasm, wat
@@ -130,9 +134,11 @@ os._exit(0)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="uses /proc")
-def test_no_orphans_when_the_harness_dies() -> None:
+@pytest.mark.parametrize("paused", [False, True])
+def test_no_orphans_when_the_harness_dies(paused: bool) -> None:
+    """Nor if somebody pressed Ctrl-Z before. A paused process cannot notice that it is alone, and would stay for ever."""
     script = """
-import glob, os, sys, threading, time
+import glob, os, signal, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 from csci.runtime import sandbox
 from tests.conftest import HELLO, SPIN, make_unit
@@ -140,18 +146,100 @@ unit = make_unit(SPIN, fuel=10**15)
 threading.Thread(target=lambda: sandbox.run(unit, SPIN, {}, wall_seconds=60), daemon=True).start()
 time.sleep(1.5)
 print(*(open(path).read() for path in glob.glob("/proc/self/task/*/children")), flush=True)
+if sys.argv[2] == "True":
+    pause = sandbox.paused()
+    pause.__enter__()
+    time.sleep(0.3)
 os.kill(os.getpid(), 9)
 """
     root = str(Path(__file__).parents[2])
     completed = subprocess.run(
-        [sys.executable, "-c", script, root], capture_output=True, text=True, check=False, timeout=60
+        [sys.executable, "-c", script, root, str(paused)], capture_output=True, text=True, check=False, timeout=60
     )
     children = completed.stdout.split()
     assert children, completed.stderr
     deadline = time.monotonic() + 5
-    while any(Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes() for pid in children):
-        assert time.monotonic() < deadline, "the sandbox process outlived its harness"
-        time.sleep(0.05)
+    try:
+        while any(
+            Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes() for pid in children
+        ):
+            assert time.monotonic() < deadline, "the sandbox process outlived its harness"
+            time.sleep(0.05)
+    finally:
+        for pid in children:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid), signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX only")
+def test_a_pause_does_not_count_against_the_time_limit() -> None:
+    """Ctrl-Z over night cost all running tasks, at the moment of `fg`."""
+    failed: list[HostError] = []
+
+    def compute() -> None:
+        try:
+            sandbox.run(make_unit(SPIN, fuel=10**15), SPIN, {}, wall_seconds=2.5)
+        except HostError as error:
+            failed.append(error)
+
+    started = time.monotonic()
+    thread = threading.Thread(target=compute)
+    thread.start()
+    time.sleep(1)
+    with sandbox.paused():
+        time.sleep(3)
+    time.sleep(0.5)
+    assert not failed
+    thread.join(20)
+    assert [error.code for error in failed] == ["timeout"]
+    assert failed[0].message in ("stopped after 2 s", "stopped after 3 s")
+    assert time.monotonic() - started > 5.4
+
+
+@pytest.mark.parametrize("call", ["fd_read", "fd_write"])
+def test_large_files_are_read_and_written_in_one_go(call: str) -> None:
+    """Most programs do that. With copies of the whole on the way, it took more memory than had been set aside."""
+    size = 160 * 2**20
+    path, flags, rights = ("in/data", 0, 2) if call == "fd_read" else ("out/dat", 1, 64)
+    kernel = wat(f"""
+    (module
+      (import "wasi_snapshot_preview1" "path_open"
+        (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "{call}" (func $transfer (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") {size // 65536 + 2})
+      (data (i32.const 2000) "{path}")
+      (func (export "_start")
+        (i32.store (i32.const 4000) (i32.const 65536)) (i32.store (i32.const 4004) (i32.const {size}))
+        (if (call $open (i32.const 3) (i32.const 0) (i32.const 2000) (i32.const 7) (i32.const {flags})
+                        (i64.const {rights}) (i64.const 0) (i32.const 0) (i32.const 3000)) (then (call $exit (i32.const 1))))
+        (if (call $transfer (i32.load (i32.const 3000)) (i32.const 4000) (i32.const 1) (i32.const 5000))
+          (then (call $exit (i32.const 2))))
+        (if (i32.ne (i32.load (i32.const 5000)) (i32.const {size})) (then (call $exit (i32.const 3))))))
+    """)
+    files = {"in/data": bytes(size + 1)} if call == "fd_read" else {}
+    limits = {"memory_bytes": size + 2**20, "output_bytes": 2**20 if files else size}
+    execution = sandbox.run(make_unit(kernel, files=files, **limits), kernel, files, wall_seconds=60).execution
+    assert execution.outcome.exit_code == 0
+    assert files or len(execution.outputs["out/dat"]) == size
+
+
+def test_machine_code_is_part_of_what_was_set_aside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It can be many times as large as the kernel. The system does not count it, nor the copy that the harness holds."""
+    requests: list[dict[str, Any]] = []
+
+    def ask(header: dict[str, Any], blobs: list[bytes], *_: Any) -> tuple[dict[str, Any], list[bytes]]:
+        requests.append(header)
+        return ({"lockdown": []}, [bytes(5000)]) if header["only_compile"] else answer()
+
+    monkeypatch.setattr(sandbox, "_ask", ask)
+    kernel = HELLO + bytes(2**16)
+    unit = make_unit(kernel, output_bytes=1000)
+    for _ in range(2):
+        assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=sandbox.CompileCache(tmp_path)).execution == HONEST
+    first, second, third = requests
+    assert (first["only_compile"], second["only_compile"], third["only_compile"]) == (True, False, False)
+    assert second["memory_bytes"] == third["memory_bytes"] == first["memory_bytes"] - 2 * 5000
 
 
 def test_large_kernels_are_compiled_once(tmp_path: Path) -> None:
@@ -165,12 +253,33 @@ def test_large_kernels_are_compiled_once(tmp_path: Path) -> None:
     second = sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache)
     assert first.execution == second.execution == run_wasm(kernel)
     assert entry.read_bytes() == written
-    entry.write_bytes(b"corrupt")
-    assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache).execution == first.execution
-    assert entry.stat().st_size == len(written), "an unusable entry is replaced"
+    for unusable in (b"corrupt", hashlib.sha256(b"for another processor").digest() + b"for another processor"):
+        entry.write_bytes(unusable)
+        assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache).execution == first.execution
+        assert entry.stat().st_size == len(written), "an unusable entry is replaced"
     another_limit = make_unit(kernel, memory_bytes=2**20)
     assert sandbox.run(another_limit, kernel, {}, wall_seconds=60, cache=cache).execution == first.execution
     assert list(tmp_path.glob("*.cwasm")) == [entry], "the code is the same whatever the limits"
+
+
+def test_the_compilers_memory_does_not_count_against_the_kernels() -> None:
+    """The compiler takes half a gigabyte for this one, as for every program in Go, and does not give it back.
+
+    The kernel's own gigabyte is reserved before it starts. With whatever limit, the two never fitted next to each other.
+    """
+    steps = "".join(
+        f"(block (br_if 0 (local.get {n % 200})) "
+        f"(local.set {(n * 7 + 1) % 200} (i32.add (local.get {n * 3 % 200}) (i32.const {n}))))"
+        for n in range(20_000)
+    )
+    kernel = wat(f"""
+    (module
+      (memory (export "memory") 17)
+      (data (i32.const 1024) "{"x" * 2**20}")
+      (func (export "_start") (local {"i32 " * 200}) {steps}))
+    """)
+    outcome = sandbox.run(make_unit(kernel, memory_bytes=2**30), kernel, {}, wall_seconds=100).execution.outcome
+    assert (outcome.status, outcome.reason) == ("ok", "exit")
 
 
 def test_one_wrong_bit_in_the_compile_cache_changes_nothing(tmp_path: Path) -> None:
@@ -207,6 +316,9 @@ def test_the_compile_cache_tidies_up_when_it_is_opened(tmp_path: Path) -> None:
         os.utime(tmp_path / name, (time.time() - age, time.time() - age))
     cache = sandbox.CompileCache(tmp_path, max_bytes=1200)
     assert [cache.get(name) for name in ("oldest", "older", "newest")] == [b"", b"older" * 100, b"newest" * 100]
+    cache.put("larger than everything it may hold", bytes(1200))
+    assert [bool(cache.get(name)) for name in ("older", "newest")] == [True, True]
+    assert len(list(tmp_path.glob("*.cwasm"))) == 2
     assert [path.name for path in tmp_path.glob("*.partial")] == ["now.partial"], (
         "another harness may still be writing it"
     )
@@ -262,8 +374,8 @@ print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 < sandbox.me
     explanation, within_limits = (
         completed.stdout.splitlines()
     )  # one line: the rest of what a compiler says helps nobody
-    assert explanation.startswith("the sandbox needs more than the "), completed.stderr
-    assert explanation.endswith("a higher memory limit for the task helps")
+    assert explanation.startswith("compiling the kernel takes more than the "), completed.stderr
+    assert explanation.endswith("A higher memory limit for the task helps")
     assert within_limits == "True"
 
 
@@ -387,27 +499,31 @@ def answer(**changes: Any) -> tuple[dict[str, Any], list[bytes]]:
         "refused_files": [],
         "unused_inputs": [],
     }
-    blobs = changes.pop("blobs", [b"", HONEST.outputs["stderr"], HONEST.outputs["stdout"]])
+    blobs = changes.pop("blobs", [HONEST.outputs["stderr"], HONEST.outputs["stdout"]])
     outcome = changes.pop("outcome_changes", {})
     return {**header, "outcome": {**header["outcome"], **outcome}, **changes}, blobs
 
 
+def accept(header: dict[str, Any], blobs: list[bytes]) -> tuple[Execution, tuple[str, ...]]:
+    sandbox._check_for_errors(header, {"memory_bytes": 2**30, "only_compile": False})
+    return sandbox._parse_reply(UNIT, header, blobs)
+
+
 def test_an_honest_answer() -> None:
-    fresh, execution, lockdown = sandbox._parse_reply(UNIT, *answer())
-    assert (fresh, execution, lockdown) == (b"", HONEST, ("seccomp",))
+    assert accept(*answer()) == (HONEST, ("seccomp",))
 
 
 LIES: dict[str, dict[str, Any]] = {
-    "output bytes that are not what was reported": {"blobs": [b"", b"", b"no"]},
+    "output bytes that are not what was reported": {"blobs": [b"", b"no"]},
     "more output than allowed": {
-        "blobs": [b"", b"", b"x" * 1001],
+        "blobs": [b"", b"x" * 1001],
         "outcome_changes": {"outputs": {"stderr": digest_bytes(b""), "stdout": digest_bytes(b"x" * 1001)}},
     },
     "more fuel than allowed": {"outcome_changes": {"fuel": UNIT.limits.fuel + 1}},
-    "an output that was not sent": {"outputs": ["stderr"], "blobs": [b"", b""]},
-    "an output that was not reported": {"outputs": ["out/x", "stderr", "stdout"], "blobs": [b"", b"", b"", b"ok"]},
+    "an output that was not sent": {"outputs": ["stderr"], "blobs": [b""]},
+    "an output that was not reported": {"outputs": ["out/x", "stderr", "stdout"], "blobs": [b"", b"", b"ok"]},
     "one output under two names": {"outputs": ["stdout", "stdout"]},
-    "more names than files": {"blobs": [b"", b""]},
+    "more names than files": {"blobs": [b""]},
     "an outcome that contradicts itself": {"outcome_changes": {"exit_code": 1}},
     "no outcome": {"outcome": None},
     "no list of names": {"outputs": "stdout"},
@@ -425,20 +541,20 @@ def test_hostile_answers(lie: str) -> None:
     if lie == "no outcome":
         header["outcome"] = None
     with pytest.raises(HostError) as caught:
-        sandbox._parse_reply(UNIT, header, blobs)
+        accept(header, blobs)
     assert caught.value.code == "protocol"
 
 
 def test_errors_of_the_sandbox_are_passed_on_but_not_at_any_length() -> None:
     header, _ = answer(error="stack_overflow", message="too deep " * 1000)
     with pytest.raises(HostError) as caught:
-        sandbox._parse_reply(UNIT, header, [])
+        accept(header, [])
     assert caught.value.code == "stack_overflow"
     assert len(caught.value.message) == 2000
 
 
 def test_hints_that_make_no_sense_are_ignored() -> None:
-    _, execution, _ = sandbox._parse_reply(UNIT, *answer(peak_memory_bytes="a lot"))
+    execution, _ = accept(*answer(peak_memory_bytes="a lot"))
     assert execution.diagnostics.peak_memory_bytes == 0
 
 

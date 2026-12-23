@@ -102,7 +102,8 @@ room: running out of fuel fails the task. Raising fuel or output limits later do
 * `malloc` rounds large blocks up to a power of two, so allow up to twice the memory you ask for.
 * A task can leave at most 1,024 files in `/out`.
 * Compiling has to fit into the memory limit plus 160 MiB plus 14 times the size of the kernel. That is ample for C, Rust and
-  Python. Programs in Go need more than a gigabyte and a minute for it, however small: give them `memory_bytes=2 * 2**30`.
+  Python. Programs in Go, however small, take up to a minute and need a limit of `memory_bytes=2**30` or more. Kernels of more
+  than a megabyte are compiled only once on every computer.
 
 ## Before you submit
 
