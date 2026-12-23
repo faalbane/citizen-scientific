@@ -181,7 +181,7 @@ def test_a_rewritten_log_ends_everything(cli: Cli, world: World, home: Path) -> 
     world.submit(simple_graph())
     assert cli("work", "--tasks", "1", "--until-idle", ANYWHERE).status == 0
     (seen,) = (home / "hub-logs").glob("*.checkpoint")
-    seen.write_text(Checkpoint(world.hub.id, 1, b"\7" * 32).sign(world.hub.identity), encoding="utf-8")
+    seen.write_bytes(Checkpoint(world.hub.id, 1, b"\7" * 32).sign(world.hub.identity).encode("utf-8"))
     result = cli("work", ANYWHERE)
     assert result.status == 2
     assert "rewritten" in result.err

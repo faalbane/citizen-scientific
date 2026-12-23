@@ -970,6 +970,19 @@ def test_retraction_entries_can_be_checked_by_anyone(tmp_path: Path) -> None:
     assert retraction.outcome == truth(wrong.unit)[0] != wrong.outcome
 
 
+def test_a_cancelled_task_whose_answer_was_published_in_the_meantime(world: World) -> None:
+    """Volunteers could only copy it. So the hub computes it itself, and asks nobody."""
+    cancelled = world.submit(simple_graph(verify=quorum(3)))
+    world.hub.cancel(cancelled, world.scientist.id)
+    world.submit(simple_graph(name="same-work", verify=quorum(2)))
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
+    again = world.submit(simple_graph(verify=quorum(3)))
+    assert world.lease(world.join("carol")) == []
+    assert world.referee() == 1
+    assert world.run_state(again) == "succeeded"
+
+
 def test_liars_do_not_vouch_for_each_other(world: World) -> None:
     """Three volunteers agreed on a result, so without one of them there is still a quorum. Without two there is not."""
     keep_busy = world.submit(simple_graph(name="busy"))
