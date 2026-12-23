@@ -1,0 +1,16 @@
+range 8333333 9166666
+gap 8 after 8333363
+gap 16 after 8333371
+gap 24 after 8333407
+gap 42 after 8333489
+gap 46 after 8333911
+gap 72 after 8334101
+gap 82 after 8335909
+gap 90 after 8337517
+gap 100 after 8350483
+gap 120 after 8367397
+gap 152 after 8421251
+primes 52127
+twins 4367
+first 8333363
+last 9166649

@@ -1,0 +1,19 @@
+range 6666666 7500000
+gap 4 after 6666679
+gap 6 after 6666683
+gap 30 after 6666689
+gap 36 after 6666797
+gap 42 after 6666841
+gap 48 after 6666883
+gap 58 after 6667069
+gap 68 after 6668273
+gap 78 after 6670109
+gap 84 after 6682609
+gap 116 after 6695747
+gap 126 after 6726821
+gap 134 after 6958667
+gap 148 after 7230331
+primes 52880
+twins 4424
+first 6666679
+last 7499981

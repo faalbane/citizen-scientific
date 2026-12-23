@@ -1,0 +1,16 @@
+range 7500000 8333333
+gap 16 after 7500013
+gap 20 after 7500029
+gap 22 after 7500091
+gap 42 after 7500127
+gap 48 after 7500223
+gap 80 after 7501217
+gap 96 after 7502881
+gap 98 after 7522643
+gap 100 after 7554367
+gap 112 after 7565191
+gap 140 after 7621259
+primes 52429
+twins 4437
+first 7500013
+last 8333329

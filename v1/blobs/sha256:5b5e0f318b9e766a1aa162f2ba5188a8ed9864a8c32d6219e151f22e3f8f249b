@@ -1,0 +1,17 @@
+range 2500000 3333333
+gap 18 after 2500009
+gap 22 after 2500027
+gap 34 after 2500117
+gap 60 after 2500213
+gap 82 after 2500441
+gap 84 after 2502833
+gap 90 after 2527823
+gap 96 after 2565463
+gap 110 after 2597981
+gap 112 after 2637799
+gap 120 after 2898239
+gap 122 after 3117299
+primes 56047
+twins 4998
+first 2500009
+last 3333331

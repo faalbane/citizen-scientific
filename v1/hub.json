@@ -1,0 +1,1 @@
+{"heartbeat_seconds":20,"hub":"ed25519:b6db49e6da2b44011ea806778390820f2e795390ca873c0f3fd0384da8210dcf","max_fuel":10000000000000,"max_memory_bytes":2147483648,"name":"Demo hub","registration":"open","runtime":"csci-wasi-1+wasmtime-51.0.0","time":1798052585,"version":"0.1.0"}

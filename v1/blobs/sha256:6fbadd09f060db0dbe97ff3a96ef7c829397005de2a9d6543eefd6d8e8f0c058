@@ -1,0 +1,18 @@
+range 9166666 10000000
+gap 14 after 9166667
+gap 16 after 9166693
+gap 18 after 9166709
+gap 20 after 9166727
+gap 30 after 9166789
+gap 36 after 9167077
+gap 66 after 9167203
+gap 72 after 9167699
+gap 84 after 9167839
+gap 98 after 9171131
+gap 102 after 9251059
+gap 112 after 9285049
+gap 136 after 9286663
+primes 51762
+twins 4264
+first 9166667
+last 9999991

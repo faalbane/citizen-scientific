@@ -1,0 +1,23 @@
+range 0 833333
+gap 1 after 2
+gap 2 after 3
+gap 4 after 7
+gap 6 after 23
+gap 8 after 89
+gap 14 after 113
+gap 18 after 523
+gap 20 after 887
+gap 22 after 1129
+gap 34 after 1327
+gap 36 after 9551
+gap 44 after 15683
+gap 52 after 19609
+gap 72 after 31397
+gap 86 after 155921
+gap 96 after 360653
+gap 112 after 370261
+gap 114 after 492113
+primes 66419
+twins 7001
+first 2
+last 833309

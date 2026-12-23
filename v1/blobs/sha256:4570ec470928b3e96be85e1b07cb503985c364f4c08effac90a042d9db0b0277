@@ -1,0 +1,11 @@
+range 5000000 5833333
+gap 66 after 5000011
+gap 98 after 5001809
+gap 104 after 5137547
+gap 108 after 5178193
+gap 112 after 5516281
+gap 130 after 5518687
+primes 53609
+twins 4526
+first 5000011
+last 5833277

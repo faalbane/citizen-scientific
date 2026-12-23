@@ -1,0 +1,18 @@
+range 3333333 4166666
+gap 10 after 3333373
+gap 18 after 3333401
+gap 30 after 3333439
+gap 66 after 3333527
+gap 70 after 3333823
+gap 72 after 3333977
+gap 74 after 3347087
+gap 78 after 3350029
+gap 80 after 3353927
+gap 108 after 3359113
+gap 110 after 3453833
+gap 112 after 3583417
+gap 138 after 3826019
+primes 55022
+twins 4905
+first 3333373
+last 4166651
