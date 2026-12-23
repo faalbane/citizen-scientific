@@ -74,6 +74,7 @@ def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
         "lockdown": active,
         "peak_memory_bytes": hints.peak_memory_bytes,
         "missing_files": list(hints.missing_files),
+        "refused_files": list(hints.refused_files),
         "unused_inputs": list(hints.unused_inputs[:20]),
     }
     write_frame(replies, reply, [fresh, *(execution.outputs[name] for name in names)])

@@ -321,6 +321,16 @@ def test_evidence_that_is_in_doubt_is_said_to_be(cli: Cli, world: World, tmp_pat
     assert "the hub still wants to audit 1 result behind this run" in downloaded.err
 
 
+def test_two_sets_of_results_in_one_directory(cli: Cli, world: World, tmp_path: Path) -> None:
+    (tmp_path / "out" / "old" / "out").mkdir(parents=True)
+    run = world.submit(simple_graph(1))
+    for name in ("alice", "bob"):
+        world.work(world.join(name, approved=True))
+    result = cli("results", run, "-o", tmp_path / "out")
+    assert result.status == 0
+    assert "still holds results of an earlier computation: old." in result.err
+
+
 def test_a_hub_that_needs_its_operator(cli: Cli, world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(world.hub, "needs_operator", lambda: True)
     assert "waits for its operator" in cli("status").err

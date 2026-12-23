@@ -154,7 +154,7 @@ def test_nan_bits_are_canonical() -> None:
     assert run_wasm(module).outcome.exit_code == 0x7FC00000
 
 
-def test_output_limit_covers_streams_files_and_tmp() -> None:
+def test_output_limit_covers_streams() -> None:
     outcome = run_wasm(HELLO, output_bytes=1).outcome
     assert (outcome.status, outcome.reason) == ("failed", "output_limit")
     assert run_wasm(HELLO, output_bytes=2).outcome.status == "ok"

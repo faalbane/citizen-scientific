@@ -368,6 +368,7 @@ def answer(**changes: Any) -> tuple[dict[str, Any], list[bytes]]:
         "lockdown": ["seccomp"],
         "peak_memory_bytes": 65536,
         "missing_files": [],
+        "refused_files": [],
         "unused_inputs": [],
     }
     blobs = changes.pop("blobs", [b"", HONEST.outputs["stderr"], HONEST.outputs["stdout"]])

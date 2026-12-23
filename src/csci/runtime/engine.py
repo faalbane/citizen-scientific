@@ -46,6 +46,7 @@ class Diagnostics:
 
     peak_memory_bytes: int = 0
     missing_files: tuple[str, ...] = ()  # paths the kernel tried to open that do not exist
+    refused_files: tuple[str, ...] = ()  # paths it tried to create or change where it may not
     unused_inputs: tuple[str, ...] = ()  # inputs it never opened
 
 
@@ -264,6 +265,7 @@ def _run(
     diagnostics = Diagnostics(
         peak_memory_bytes=memory.data_len(store) if memory is not None else 0,
         missing_files=tuple(wasi.missing_files),
+        refused_files=tuple(wasi.refused_files),
         unused_inputs=tuple(path for path, ino in fs.inputs.items() if ino not in wasi.opened_inputs),
     )
     return Execution(outcome, outputs, diagnostics)

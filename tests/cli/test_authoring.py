@@ -7,6 +7,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from csci.cli.console import Console
 from csci.cli.outputs import OutputFile, as_text, show
 from csci.dag import Plan, resolve
 from csci.loader import example_path
-from csci.local import NodeResult
+from csci.local import Check, NodeResult
 from csci.model import Outcome
 from csci.runtime.engine import Diagnostics
 from tests.cli.conftest import GRAPH, Cli, process, read_until, write_graph
@@ -51,6 +52,22 @@ def test_outputs_can_be_written_to_a_directory(cli: Cli, graph: Path, tmp_path: 
     assert (tmp_path / "deep" / "results" / "total" / "stdout").read_bytes() == b"ok"
     assert f"Wrote {tmp_path / 'deep' / 'results' / 'total' / 'stdout'}" in result.out
     assert "\n  ok\n" not in result.out
+
+
+def test_results_of_an_earlier_computation_are_not_mixed_up_with_new_ones(
+    cli: Cli, graph: Path, tmp_path: Path
+) -> None:
+    """Whoever sums up all files in the directory gets a wrong answer, and no sign of it."""
+    out = tmp_path / "results"
+    (out / "chunk-7").mkdir(parents=True)
+    (out / "chunk-7" / "stdout").write_text("from another graph")
+    (out / "notes").mkdir()
+    first, second = cli("run", graph, "-o", out), cli("run", graph, "-o", out)
+    for result in (first, second):
+        assert result.status == 0
+        assert f"Warning: {out} still holds results of an earlier computation: chunk-7." in result.err
+    (out / "chunk-7" / "stdout").unlink()
+    assert "earlier computation" not in cli("run", graph, "-o", out).err
 
 
 def test_an_impossible_target_is_noticed_before_anything_is_computed(cli: Cli, graph: Path, tmp_path: Path) -> None:
@@ -139,8 +156,28 @@ def test_failures_are_explained(cli: Cli, tmp_path: Path) -> None:
             "line 4: gone.wasm: No such file or directory",
         ),
         ("from csci import Graph\ng = Graph('g')\nk = g.kernel('k', b'')\ng.task('not ok', k)\n", [], "line 4: id: "),
-        ("from csci import Graph\ngraph = Graph('not ok')\ngraph.kernel('k', b'')", [], "name: String should match"),
-        ("from csci import Graph\ngraph = Graph('empty')\n", [], "kernels: "),
+        (
+            "from csci import Graph\ngraph = Graph('not ok')\ngraph.task('a', graph.kernel('k', b''))\n",
+            [],
+            "name: String should match",
+        ),
+        ("from csci import Graph\ngraph = Graph('empty')\n", [], "the graph 'empty' has no tasks"),
+        (
+            "from csci import Graph\ngraph = Graph('g')\nk = graph.kernel('k', b'')\ngraph.task('a', 'k')\n",
+            [],
+            "the kernel of task 'a' must be what graph.kernel(...) returned, not 'k'",
+        ),
+        (
+            "from csci import Graph\ngraph = Graph('g')\nk = graph.kernel('k', b'')\ngraph.task('a', k, args='10')\n",
+            [],
+            "the arguments of task 'a' must be a list, not the text '10'",
+        ),
+        (
+            "from csci import Graph\ngraph = Graph('g')\nk = graph.kernel('k', b'')\ngraph.task('a', k, args=[1, None])\n",
+            [],
+            "an argument of task 'a' must be text or a number, not None",
+        ),
+        ("def graph(sizes=[1, 2]): pass\n", ["-p", "sizes=3"], "parameter 'sizes' has the default [1, 2]"),
         (
             "from csci import Graph, certificate\ngraph = Graph('g')\nk = graph.kernel('k', b'')\n"
             "a = graph.task('a', k, verify=certificate(k, outputs=['stdout']))\n"
@@ -173,7 +210,7 @@ def test_a_missing_interpreter_is_explained(cli: Cli, tmp_path: Path, monkeypatc
 # --- advice ---------------------------------------------------------------------------------------------
 
 
-def outcome(fuel: int = 10, output: bytes = b"") -> Outcome:
+def outcome(fuel: int = 10, output: bytes = b"42") -> Outcome:
     digests = {"stdout": digest_bytes(output), "stderr": digest_bytes(b"")}
     return Outcome(status="ok", reason="exit", exit_code=0, fuel=fuel, outputs=digests)
 
@@ -211,9 +248,9 @@ def test_hints_name_what_is_worth_fixing() -> None:
     assert authoring.hints(plan, results) == [
         "a, b, c looked for /in/typo.txt, which does not exist.",
         "a, b, c never opened the input /in/data.txt.",
-        "a, b, c used up to 100% of the memory limit. A task that reaches it fails, so leave more room with "
+        "a, b, c used up to 100% of the memory limit. Whatever reaches it fails, so leave more room with "
         "Limits(memory_bytes=...).",
-        "b, c, a used up to 90% of the fuel limit. A task that reaches it fails, so leave more room with Limits(fuel=...).",
+        "b, c, a used up to 90% of the fuel limit. Whatever reaches it fails, so leave more room with Limits(fuel=...).",
     ]
 
 
@@ -226,9 +263,47 @@ def test_hints_do_not_drown_the_reader() -> None:
     assert lines[-1] == "The same goes for 15 other files."
 
 
+def test_tasks_without_a_result_and_files_in_the_wrong_place_are_mentioned() -> None:
+    """Both look like success: one kernel has nothing to say, the other ignored that it could not write its table."""
+    plan = small_graph(["a", "b", "c"])
+    nothing, strayed = (outcome(output=b""), Diagnostics()), Diagnostics(refused_files=("results/table.csv",))
+    assert authoring.hints(plan, results_of(plan, a=nothing, b=(outcome(), strayed), c=(outcome(), Diagnostics()))) == [
+        "a printed nothing and wrote no file to /out, so there is no result.",
+        "b tried to write /results/table.csv. Only files in /out and /tmp can be written.",
+    ]
+
+
+def test_checkers_get_hints_as_well() -> None:
+    """One that never opens the result accepts everything. Its author has to hear that before anybody computes."""
+    graph = Graph("g")
+    kernel = graph.kernel("k", HELLO)
+    policy = certificate(kernel, outputs=["out/x"], limits=Limits(fuel=100))
+    for task in ("a", "b", "c"):
+        graph.task(task, kernel, args=[task], verify=policy)
+    plan = graph.plan()
+    results = results_of(plan, **dict.fromkeys("abc", (outcome(), Diagnostics())))
+    careless = Diagnostics(unused_inputs=("claim/out/x", "in/not-needed"))
+    results["a"] = replace(results["a"], check=Check(outcome(), careless))
+    failed = Outcome(status="failed", reason="trap:unreachable", exit_code=None, fuel=90, outputs=outcome().outputs)
+    lost = Diagnostics(missing_files=("result/out/x",), unused_inputs=("claim/out/x",))
+    results["b"] = replace(results["b"], state="failed", check=Check(failed, lost))
+    results["c"] = replace(results["c"], check=Check(outcome(), Diagnostics()))
+    assert authoring.hints(plan, results) == [
+        "The checker of a accepted /claim/out/x without opening it. Anybody could make that up.",
+        "The checker of b looked for /result/out/x, which does not exist.",
+        "The checker of b used 90% of the fuel limit. Whatever reaches it fails, so leave more room with Limits(fuel=...).",
+    ]
+
+
 def test_what_python_always_looks_for_is_not_worth_a_hint() -> None:
     plan = small_graph(["a"])
-    routine = ("pybuilddir.txt", "script/__pycache__/helper.cpython-313.pyc", "in/pybuilddir.txt.bak")
+    routine = (
+        "pybuilddir.txt",
+        "script/__pycache__/helper.cpython-313.pyc",
+        "<string>",
+        "<frozen os>",
+        "in/pybuilddir.txt.bak",
+    )
     assert authoring.hints(plan, results_of(plan, a=(outcome(), Diagnostics(missing_files=routine)))) == [
         "a looked for /in/pybuilddir.txt.bak, which does not exist."
     ]

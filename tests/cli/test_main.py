@@ -112,6 +112,8 @@ def test_an_unfinished_command_gets_help(cli: Cli, arguments: tuple[str, ...]) -
         (["work", "--name", "x" * 41], "a name is one line of 1 to 40 printable characters"),
         (["verify", "x.zip", "--replay", "some"], "'some' is neither 'all' nor a number of tasks"),
         (["verify", "x.zip", "--hub-key", "abc"], "'abc' is not a key"),
+        (["verify", "x.zip", "--hub-key", "ed25519:" + "AB" * 32], "64 hexadecimal digits, all in lower case"),
+        (["verify", "x.zip", "--hub-key", "ed25519:" + "00" * 32], "for which anybody can make signatures"),
         (["logs", "../etc", "x"], "cannot be the id of a run"),
         (["hub", "serve", "x", "--port", "99999"], "'99999' is not a port number"),
         (["hub", "suspend", "x", "y"], "--reason"),

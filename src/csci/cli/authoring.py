@@ -11,6 +11,7 @@ import time
 import traceback
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -21,15 +22,16 @@ from csci.bundle import first_problem
 from csci.canonical import digest_bytes
 from csci.cli.console import Console
 from csci.cli.errors import BAD, FINE, CliError, explain, gist
-from csci.cli.outputs import MAX_SHOWN_BYTES, OutputFile, as_text, save, show
+from csci.cli.outputs import MAX_SHOWN_BYTES, STREAMS, OutputFile, as_text, left_over, save, show
 from csci.cli.values import format_duration, format_fuel, format_size, plural, some_of
 from csci.dag import GraphError, Plan
 from csci.kernels import BuildError, build
 from csci.loader import LoadError, load_graph, parse_params
 from csci.local import NodeResult, run_graph
-from csci.model import QuorumPolicy
+from csci.model import CLAIM_ROOT, CertificatePolicy, Limits, Outcome, QuorumPolicy
 from csci.paths import cache_dir
 from csci.python import InterpreterError
+from csci.runtime.engine import Diagnostics
 from csci.runtime.sandbox import CompileCache, memory_needed
 from csci.sdk import Graph
 from csci.worker.platform import total_memory, usable_cores
@@ -38,9 +40,10 @@ from csci.worker.platform import total_memory, usable_cores
 HIGH_MEMORY: Final = 0.8
 HIGH_FUEL: Final = 0.5
 MAX_HINTS_OF_A_KIND: Final = 5
+LARGER_STACK: Final = "-Wl,-z,stack-size=16777216"
 
-# CPython looks for these whenever it starts or imports something, which says nothing about the author's script.
-_PYTHON_ROUTINE: Final = re.compile(r"(\A|/)(pybuilddir\.txt|__pycache__/.*)\Z", re.DOTALL)
+# CPython looks for these whenever it starts, imports something or reports an error, whatever the author's script does.
+_PYTHON_ROUTINE: Final = re.compile(r"(\A|/)(pybuilddir\.txt|__pycache__/.*|<[^/]*>)\Z", re.DOTALL)
 
 
 # --- loading graphs -------------------------------------------------------------------------------------
@@ -113,6 +116,8 @@ def run(args: argparse.Namespace, console: Console) -> int:
         if args.output is not None:
             for path in save(blobs, files, args.output):
                 tell(f"Wrote {path}")
+            if warning := left_over(args.output, files):
+                console.warn(warning)
         if args.json:
             console.json(_as_json(plan, results, files, blobs))
         else:
@@ -219,30 +224,93 @@ def _advise(console: Console, plan: Plan, results: Mapping[str, NodeResult]) -> 
         console.warn(warning)
 
 
+@dataclass(frozen=True)
+class _Run:
+    """One kernel, or one checker, at work."""
+
+    outcome: Outcome
+    fuel: int
+    limits: Limits
+    noted: Diagnostics
+
+
 def hints(plan: Plan, results: Mapping[str, NodeResult]) -> list[str]:
     """What an author may want to look into before asking volunteers to compute."""
-    missing: dict[str, list[str]] = defaultdict(list)
-    unused: dict[str, list[str]] = defaultdict(list)
-    memory: dict[str, float] = {}
-    fuel: dict[str, float] = {}
+    kernels: dict[str, _Run] = {}
+    checkers: dict[str, _Run] = {}
     for task in plan.order:
-        result = results[task]
-        if result.hints is None:
-            continue
-        for path in result.hints.missing_files:
-            if _PYTHON_ROUTINE.search(path) is None:
-                missing[path].append(task)
-        for path in result.hints.unused_inputs:
-            unused[path].append(task)
-        limits = plan.nodes[task].limits
-        memory[task] = result.hints.peak_memory_bytes / limits.memory_bytes
-        fuel[task] = result.fuel / limits.fuel
+        result, node = results[task], plan.nodes[task]
+        if result.hints is not None and result.outcome is not None:
+            kernels[task] = _Run(result.outcome, result.fuel, node.limits, result.hints)
+        if result.check is not None and isinstance(node.policy, CertificatePolicy):
+            verdict = result.check.outcome
+            checkers[task] = _Run(verdict, verdict.fuel, node.policy.checker.limits, result.check.hints)
+    silent = [task for task, run in kernels.items() if run.outcome.status == "ok" and _is_silent(run.outcome)]
+    unused = _by_file({task: run.noted.unused_inputs for task, run in kernels.items()})
+    # A checker has good reasons not to read everything if it finds a mistake, or if it does not need an input.
+    ignored = _by_file(
+        {
+            task: [path for path in run.noted.unused_inputs if path.startswith(f"{CLAIM_ROOT}/")]
+            for task, run in checkers.items()
+            if run.outcome.status == "ok"
+        }
+    )
     return [
-        *_per_file(missing, "{tasks} looked for /{path}, which does not exist."),
+        *([f"{some_of(silent)} printed nothing and wrote no file to /out, so there is no result."] if silent else []),
+        *_per_file(ignored, "The checker of {tasks} accepted /{path} without opening it. Anybody could make that up."),
+        *_troubles(kernels, ""),
+        *_troubles(checkers, "The checker of "),
         *_per_file(unused, "{tasks} never opened the input /{path}."),
-        *_near_limit(memory, HIGH_MEMORY, "memory", "memory_bytes"),
-        *_near_limit(fuel, HIGH_FUEL, "fuel", "fuel"),
+        *_near_limits(kernels, ""),
+        *_near_limits(checkers, "The checker of "),
     ]
+
+
+def _troubles(runs: Mapping[str, _Run], whose: str) -> list[str]:
+    """What may be why a kernel failed, or why its result is not what it should be."""
+    refused = _by_file({task: run.noted.refused_files for task, run in runs.items()})
+    missing = _by_file(
+        {
+            task: [path for path in run.noted.missing_files if _PYTHON_ROUTINE.search(path) is None]
+            for task, run in runs.items()
+        }
+    )
+    lost = [task for task, run in runs.items() if run.outcome.reason == "trap:memory_out_of_bounds"]
+    found = []
+    if lost:
+        found.append(
+            f"{whose}{some_of(lost)} used memory that is not there. In C, a large array inside a function or a deep "
+            "recursion does that as well, because the stack has only 1 MiB. Make such arrays static, or build the kernel "
+            f"with a larger stack: csci kernel build ... -- {LARGER_STACK}"
+        )
+    return [
+        *found,
+        *_per_file(refused, whose + "{tasks} tried to write /{path}. Only files in /out and /tmp can be written."),
+        *_per_file(missing, whose + "{tasks} looked for /{path}, which does not exist."),
+    ]
+
+
+def _near_limits(runs: Mapping[str, _Run], whose: str) -> list[str]:
+    memory = {task: run.noted.peak_memory_bytes / run.limits.memory_bytes for task, run in runs.items()}
+    fuel = {task: run.fuel / run.limits.fuel for task, run in runs.items()}
+    return [
+        *_near_limit(memory, HIGH_MEMORY, whose, "memory", "memory_bytes"),
+        *_near_limit(fuel, HIGH_FUEL, whose, "fuel", "fuel"),
+    ]
+
+
+def _by_file(noted: Mapping[str, Iterable[str]]) -> dict[str, list[str]]:
+    """From the files of each task to the tasks of each file."""
+    tasks: dict[str, list[str]] = defaultdict(list)
+    for task, paths in noted.items():
+        for path in paths:
+            tasks[path].append(task)
+    return tasks
+
+
+def _is_silent(outcome: Outcome) -> bool:
+    """Whether a task succeeded without producing anything at all."""
+    return set(outcome.outputs) <= set(STREAMS) and set(outcome.outputs.values()) <= {digest_bytes(b"")}
 
 
 def _per_file(found: Mapping[str, list[str]], sentence: str) -> list[str]:
@@ -252,13 +320,13 @@ def _per_file(found: Mapping[str, list[str]], sentence: str) -> list[str]:
     return lines
 
 
-def _near_limit(shares: Mapping[str, float], threshold: float, resource: str, parameter: str) -> list[str]:
+def _near_limit(shares: Mapping[str, float], threshold: float, whose: str, resource: str, parameter: str) -> list[str]:
     high = sorted((task for task, share in shares.items() if share > threshold), key=lambda task: -shares[task])
     if not high:
         return []
     used = f"{'up to ' if len(high) > 1 else ''}{shares[high[0]]:.0%}"
     return [
-        f"{some_of(high)} used {used} of the {resource} limit. A task that reaches it fails, so leave more room with "
+        f"{whose}{some_of(high)} used {used} of the {resource} limit. Whatever reaches it fails, so leave more room with "
         f"Limits({parameter}=...)."
     ]
 

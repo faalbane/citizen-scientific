@@ -97,7 +97,7 @@ _SUBCLOCK_ABSTIME: Final = 1
 _OFFSET_MAX: Final = (1 << 63) - 1
 _TIME_MAX: Final = (1 << 64) - 1
 _RANDOM_PORTION: Final = 1 << 16
-_MAX_MISSING_FILES: Final = 20
+_MAX_NOTED_FILES: Final = 20
 
 
 class GuestExit(Exception):
@@ -142,6 +142,7 @@ class Wasi:
     def __init__(self, args: Sequence[str], env: Mapping[str, str], fs: FileSystem, seed: bytes) -> None:
         # For the author's eyes only, never part of an outcome: the usual reasons a kernel misbehaves.
         self.missing_files: dict[str, None] = {}
+        self.refused_files: dict[str, None] = {}
         self.opened_inputs: set[int] = set()
         self._args = [arg.encode("utf-8") + b"\0" for arg in args]
         self._env = [f"{key}={env[key]}".encode() + b"\0" for key in sorted(env)]
@@ -635,8 +636,7 @@ class Wasi:
                 base, name, create=bool(oflags & _OFLAGS_CREAT), exclusive=bool(oflags & _OFLAGS_EXCL)
             )
         except WasiError as error:
-            if error.code == errno.NOENT and len(self.missing_files) < _MAX_MISSING_FILES:
-                self.missing_files[name.decode("utf-8")] = None
+            self._note(name, error)
             raise
         if isinstance(entry, Directory):
             if rights & _RIGHT_FD_WRITE or oflags & (_OFLAGS_CREAT | _OFLAGS_TRUNC):
@@ -647,6 +647,7 @@ class Wasi:
                 raise WasiError(errno.NOTDIR)
             if not entry.writable:
                 if rights & _RIGHT_FD_WRITE or oflags & _OFLAGS_TRUNC:
+                    self._note(name, WasiError(errno.ROFS))
                     raise WasiError(errno.ROFS)
                 rights &= ~_WRITE_RIGHTS
             if oflags & _OFLAGS_TRUNC:
@@ -657,6 +658,11 @@ class Wasi:
         new_fd = self._lowest_free_fd()
         self._fds[new_fd] = handle
         self._write_u32(result, new_fd)
+
+    def _note(self, name: bytes, error: WasiError) -> None:
+        notes = {errno.NOENT: self.missing_files, errno.ROFS: self.refused_files}.get(error.code)
+        if notes is not None and len(notes) < _MAX_NOTED_FILES:
+            notes[name.decode("utf-8")] = None
 
     def _path_filestat_get(self, fd: int, _lookup: int, path: int, path_length: int, result: int) -> None:
         self._write(result, _filestat(self._fs.lookup(self._directory(fd), self._path(path, path_length))))

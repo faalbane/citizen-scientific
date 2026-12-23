@@ -61,6 +61,18 @@ def test_bad_parameters_are_explained(path: Path, params: dict[str, str], messag
         load_graph(path, params)
 
 
+def test_parameters_that_cannot_be_given_as_text(path: Path) -> None:
+    """``sizes=1,2`` once arrived as text, and ``for size in sizes`` went through its characters."""
+    path.write_text(
+        "from csci import Graph\n"
+        "def graph(must, sizes=(1, 2), label=None):\n"
+        "    return Graph(f'g-{must}-{len(sizes)}-{label}')\n"
+    )
+    assert load_graph(path, {"must": "a", "label": "b"}).name == "g-a-2-b"
+    with pytest.raises(LoadError, match=r"'sizes' has the default \(1, 2\)\. Only text, numbers and true or false"):
+        load_graph(path, {"must": "a", "sizes": "1,2,3"})
+
+
 def test_bad_files(tmp_path: Path) -> None:
     with pytest.raises(LoadError, match="does not exist"):
         load_graph(tmp_path / "missing.py")

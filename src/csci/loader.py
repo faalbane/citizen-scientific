@@ -47,7 +47,11 @@ def _convert(name: str, text: str, default: object) -> object:
             return float(text)
         except ValueError:
             raise LoadError(f"parameter {name!r} must be a number, not {text!r}") from None
-    return text
+    if default in (None, inspect.Parameter.empty) or isinstance(default, str):
+        return text
+    raise LoadError(
+        f"parameter {name!r} has the default {default!r}. Only text, numbers and true or false can be given with -p"
+    )
 
 
 def parse_params(pairs: list[str]) -> dict[str, str]:

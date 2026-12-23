@@ -53,6 +53,25 @@ def test_a_stack_overflow_traps_instead_of_corrupting_data(tmp_path: Path) -> No
     assert (execution.outcome.status, execution.outcome.reason) == ("failed", "trap:memory_out_of_bounds")
 
 
+def test_a_failed_assertion_fails_the_task(tmp_path: Path) -> None:
+    """The compiler leaves out every assert() when it optimises, so checkers written with them accepted anything."""
+    source = tmp_path / "checker.c"
+    source.write_text(
+        "#include <assert.h>\n#include <stdio.h>\n"
+        'int main(int argc, char **argv) { (void)argv; assert(argc == 1); return puts("accepted") < 0; }\n'
+    )
+    for flags, sound in (((), True), (("-O3",), True), (("-DNDEBUG",), False)):
+        build([source], tmp_path / "checker.wasm", flags)
+        checker = (tmp_path / "checker.wasm").read_bytes()
+        assert run_wasm(checker).outputs["stdout"] == b"accepted\n"
+        execution = run_wasm(checker, args=["a wrong result"])
+        if sound:
+            assert (execution.outcome.status, execution.outcome.reason) == ("failed", "trap:unreachable")
+            assert b"Assertion failed: argc == 1" in execution.outputs["stderr"]
+        else:
+            assert execution.outcome.status == "ok", "whoever asks for it by name gets it"
+
+
 @pytest.mark.parametrize("call", ["malloc(1 << 28)", "calloc(1 << 14, 1 << 14)", "realloc(malloc(8), 1 << 28)"])
 def test_failed_allocations_stop_the_kernel_with_an_explanation(tmp_path: Path, call: str) -> None:
     source = f"""
@@ -89,6 +108,10 @@ def test_errors_are_explained(tmp_path: Path) -> None:
         build([tmp_path / "broken.c"], tmp_path / "broken.wasm")
     with pytest.raises(BuildError, match="no source files"):
         build([], tmp_path / "x.wasm")
+    with pytest.raises(BuildError, match=r"typo\.c does not exist"):
+        build([tmp_path / "broken.c", tmp_path / "typo.c"], tmp_path / "x.wasm")
     (tmp_path / "sub").mkdir()
+    for name in ("sub/a.c", "b.c"):
+        (tmp_path / name).touch()
     with pytest.raises(BuildError, match="in or below"):
         build([tmp_path / "sub" / "a.c", tmp_path / "b.c"], tmp_path / "x.wasm")

@@ -332,6 +332,7 @@ def _parse_reply(unit: Unit, header: dict[str, Any], blobs: list[bytes]) -> tupl
     hints = Diagnostics(
         peak_memory_bytes=peak if isinstance(peak, int) else 0,
         missing_files=_strings(header, "missing_files"),
+        refused_files=_strings(header, "refused_files"),
         unused_inputs=_strings(header, "unused_inputs"),
     )
     return fresh, Execution(outcome, outputs, hints), active

@@ -17,8 +17,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 
 from csci.canonical import digest_bytes
@@ -84,6 +85,22 @@ def quorum(size: int = 2) -> QuorumPolicy:
     return QuorumPolicy(quorum=size)
 
 
+def _arguments(args: Iterable[object], whose: str) -> list[str]:
+    """What the kernel gets as its arguments. A mistake here gives a wrong result and no error: C reads "None" as 0."""
+    if isinstance(args, str):
+        raise TypeError(f"the arguments of {whose} must be a list, not the text {args!r}")
+    for arg in args:
+        if isinstance(arg, bool) or not isinstance(arg, str | Real):
+            raise TypeError(f"an argument of {whose} must be text or a number, not {arg!r}")
+    return [str(arg) for arg in args]
+
+
+def _digest(kernel: object, whose: str) -> str:
+    if not isinstance(kernel, Kernel):
+        raise TypeError(f"the {whose} must be what graph.kernel(...) returned, not {kernel!r}")
+    return kernel.digest
+
+
 def certificate(
     checker: Kernel,
     *,
@@ -96,7 +113,7 @@ def certificate(
     ``outputs`` names what the checker examines, for example ``["out/fold.txt"]``. Only those outputs are accepted and
     can be used by other tasks: anything the checker does not look at, a volunteer could have made up.
     """
-    spec = Checker(kernel=checker.digest, args=[str(arg) for arg in args], limits=limits or Limits())
+    spec = Checker(kernel=_digest(checker, "checker"), args=_arguments(args, "a checker"), limits=limits or Limits())
     return CertificatePolicy(checker=spec, outputs=sorted(set(outputs)))
 
 
@@ -183,8 +200,8 @@ class Graph:
                 )
         self._nodes[id] = Node(
             id=id,
-            kernel=kernel.digest,
-            args=[str(arg) for arg in args],
+            kernel=_digest(kernel, f"kernel of task {id!r}"),
+            args=_arguments(args, f"task {id!r}"),
             env=dict(env or {}),
             files=sources,
             limits=limits or Limits(),
@@ -193,6 +210,8 @@ class Graph:
         return Task(id)
 
     def manifest(self) -> Manifest:
+        if not self._nodes:
+            raise ValueError(f"the graph {self.name!r} has no tasks")
         return Manifest(
             runtime=RUNTIME_ID,
             name=self.name,

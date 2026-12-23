@@ -20,7 +20,7 @@ from csci.bundle import MAX_BLOB_BYTES
 from csci.cli.authoring import load
 from csci.cli.console import Console
 from csci.cli.errors import BAD, FINE, INTERRUPTED, CliError
-from csci.cli.outputs import STREAMS, OutputFile, save
+from csci.cli.outputs import STREAMS, OutputFile, left_over, save
 from csci.cli.session import connected
 from csci.cli.values import format_size, format_time, plural
 from csci.client import HubClient, HubRefused, HubUnreachable, printable
@@ -338,7 +338,10 @@ def _why_no_logs(node: Json) -> str:
         return f"{node['id']} is verified by a checker that covers only {kept}. Nothing else it wrote was kept."
     if node["state"] in ("waiting", "scheduled"):
         return f"{node['id']} is not settled yet. What it printed becomes public together with its result."
-    return f"the hub has no output of {node['id']}, which is {node['state']}."
+    return (
+        f"the hub has no output of {node['id']}, which is {node['state']}. Use csci run with your graph to compute it here "
+        "and see everything it and its checker print."
+    )
 
 
 # --- csci results ---------------------------------------------------------------------------------------
@@ -361,6 +364,8 @@ def results(args: argparse.Namespace, console: Console) -> int:
                 client.download(file.digest, store, MAX_BLOB_BYTES)
             for path in save(store, files, args.output):
                 console.say(str(path))
+    if warning := left_over(args.output, files):
+        console.warn(warning)
     thanks = args.output / "CONTRIBUTORS.md"
     thanks.write_text(_acknowledgement(summary, info.name, client.url, contributors), encoding="utf-8")
     console.say(str(thanks))

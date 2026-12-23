@@ -13,7 +13,7 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from csci.identity import is_identity
+from csci.identity import IDENTITY_RE, is_identity
 from csci.model import Line, NodeId
 from csci.protocol import WorkerName
 
@@ -73,8 +73,12 @@ def parse_volunteer_name(text: str) -> str:
 def parse_key(text: str) -> str:
     """The public id of a volunteer, a scientist or a hub."""
     if not is_identity(text):
+        if IDENTITY_RE.match(text) is not None:
+            raise argparse.ArgumentTypeError(
+                f"{text!r} is a key for which anybody can make signatures, so it proves nothing"
+            )
         raise argparse.ArgumentTypeError(
-            f"{text[:80]!r} is not a key: keys are ed25519: followed by 64 hexadecimal digits"
+            f"{text[:80]!r} is not a key: keys are ed25519: followed by 64 hexadecimal digits, all in lower case"
         )
     return text
 

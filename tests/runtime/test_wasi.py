@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from csci.kernels import build
+from csci.runtime.abi import MAX_IOVECS, MAX_OPEN_FILES, MAX_OUTPUT_FILES
 from csci.runtime.engine import Execution
 from csci.runtime.wasi import MODULE, SIGNATURES
 from tests.conftest import make_unit, run_wasm, wat
@@ -273,3 +274,64 @@ def test_names_of_outputs_in_a_very_deep_directory() -> None:
     longest = run_wasm(performing(*nested, create(6000, 1000), data=names))
     assert (longest.outcome.status, max(map(len, longest.outputs))) == ("ok", 1000)
     assert run_wasm(performing(*nested, create(8000, 1002), data=names)).outcome.reason == "output_limit"
+
+
+def creating(path: bytes, *more: tuple[str, list[int]], show: tuple[int, int] | None = None) -> bytes:
+    """A kernel that opens ``path`` for writing, creating it if need be, and then performs ``more``."""
+    create = ("path_open", [3, 0, FILE, len(path), 1, 66, 0, 0, RESULT])
+    return performing(create, *more, data={FILE: path, BUFFERS: struct.pack("<II", 20000, 30)}, show=show)
+
+
+def test_files_that_may_not_be_written_are_noted() -> None:
+    """A program that ignores the error looks as if it had succeeded. This is how its author finds out."""
+    for path in (b"results/table.csv", b"table.csv", b"in/data"):
+        execution = run_wasm(creating(path), files={"in/data": b"x"})
+        assert returned(execution) != [0]
+        assert execution.outcome.status == "ok"
+        assert execution.diagnostics.refused_files + execution.diagnostics.missing_files == (path.decode(),)
+    for path in (b"out/table.csv", b"tmp/table.csv"):
+        execution = run_wasm(creating(path))
+        assert returned(execution) == [0]
+        assert execution.diagnostics.refused_files + execution.diagnostics.missing_files == ()
+
+
+@pytest.mark.parametrize("directory", [b"out", b"tmp"])
+def test_the_output_limit_covers_files(directory: bytes) -> None:
+    """Also those that nobody will ever see: they take the volunteer's memory all the same."""
+    kernel = creating(directory + b"/x", ("fd_write", [4, BUFFERS, 1, RESULT]))
+    assert run_wasm(kernel, output_bytes=30 + 8).outcome.status == "ok"
+    outcome = run_wasm(kernel, output_bytes=29).outcome
+    assert (outcome.status, outcome.reason) == ("failed", "output_limit")
+
+
+def test_the_number_of_output_files_is_limited() -> None:
+    """Every one of them is a record at the hub. Files in /tmp are not."""
+
+    def making(directory: bytes, count: int) -> bytes:
+        places = {30_000 + 16 * n: directory + b"/%04d" % n for n in range(count)}
+        calls = []
+        for place in places:
+            calls += [("path_open", [3, 0, place, 8, 1, 66, 0, 0, RESULT]), ("fd_close", [4])]
+        return performing(*calls, data=places, show=(RESULT, 4))
+
+    most = run_wasm(making(b"out", MAX_OUTPUT_FILES))
+    assert (most.outcome.status, len(most.outcome.outputs)) == ("ok", MAX_OUTPUT_FILES + 2)
+    assert run_wasm(making(b"out", MAX_OUTPUT_FILES + 1)).outcome.reason == "output_limit"
+    assert run_wasm(making(b"tmp", MAX_OUTPUT_FILES + 1)).outcome.status == "ok"
+
+
+def test_the_number_of_open_files_is_limited() -> None:
+    """Whatever the kernel holds open, the volunteer's computer has to remember."""
+    path = 30_000  # out of the way of a thousand results
+    calls = [("path_open", [3, 0, path, 5, 1, 66, 0, 0, RESULT])] * (MAX_OPEN_FILES + 1)
+    codes = returned(run_wasm(performing(*calls, data={path: b"tmp/a"})))
+    refused = [n for n, code in enumerate(codes) if code]
+    assert refused == list(range(MAX_OPEN_FILES - 4, MAX_OPEN_FILES + 1)), "0 to 3 are open from the beginning"
+    assert {codes[n] for n in refused} == {33}
+
+
+def test_the_number_of_buffers_in_one_call_is_limited() -> None:
+    for name in ("fd_write", "fd_read"):
+        fd = 1 if name == "fd_write" else 0
+        most, more = (run_wasm(performing((name, [fd, 4096, count, 1032]))) for count in (MAX_IOVECS, MAX_IOVECS + 1))
+        assert (returned(most)[-1], returned(more)[-1]) == (0, 28)

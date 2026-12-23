@@ -27,6 +27,8 @@ FLAGS: Final = (
     "-s",
     "-Wall",
     "-Wextra",
+    # This compiler removes every assert() from optimised code. A checker that is made of them would accept anything.
+    "-UNDEBUG",
     # Zig places the stack first in memory, so overflowing it is an out-of-bounds access that traps instead of silently
     # overwriting the kernel's data. tests/test_kernels.py checks that this stays true.
     "-Wl,-z,stack-size=1048576",
@@ -49,6 +51,9 @@ def build(sources: Sequence[Path], output: Path, extra_flags: Sequence[str] = ()
         raise BuildError(f"ziglang {COMPILER_VERSION} is required for reproducible kernels, found {installed}")
     if not sources:
         raise BuildError("no source files given")
+    for source in sources:
+        if not source.is_file():
+            raise BuildError(f"{source} does not exist")
     # Compile from inside the source directory with relative names, so absolute paths cannot reach the output.
     root = sources[0].resolve().parent
     try:

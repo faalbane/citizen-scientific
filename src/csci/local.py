@@ -18,11 +18,20 @@ from csci.blobs import BlobStore
 from csci.dag import MissingOutput, Plan, checker_unit, resolve
 from csci.model import CertificatePolicy, Node, Outcome, Unit
 from csci.runtime import sandbox
+from csci.runtime.abi import MAX_OUTPUT_FILES
 from csci.runtime.engine import Diagnostics
 from csci.runtime.errors import HostError
 from csci.text import made_plain
 
 DEFAULT_WALL_SECONDS: Final = 24 * 3600.0
+
+
+@dataclass(frozen=True)
+class Check:
+    """What a task's checker did."""
+
+    outcome: Outcome
+    hints: Diagnostics
 
 
 @dataclass(frozen=True)
@@ -38,6 +47,7 @@ class NodeResult:
     message: str = ""  # the last words of a kernel or checker that failed
     hints: Diagnostics | None = None
     fuel: int = 0  # what the kernel used, also where a certified outcome does not say
+    check: Check | None = None
 
 
 def execute_unit(
@@ -60,6 +70,8 @@ def execute_unit(
 def describe_failure(outcome: Outcome) -> str:
     if outcome.reason == "exit":
         return f"exited with status {outcome.exit_code}"
+    if outcome.reason == "output_limit":
+        return f"output limit: more bytes than output_bytes allows, or more than {MAX_OUTPUT_FILES:,} files in /out"
     return outcome.reason.replace("_", " ").replace("trap:", "crashed: ")
 
 
@@ -98,6 +110,7 @@ def _run_node(
             check_unit = checker_unit(unit, node.policy, outcome, secrets.token_hex(32))
             check = execute_unit(check_unit, blobs, wall_seconds=wall_seconds, cancel=cancel, cache=cache)
             verdict = check.execution.outcome
+            ended = partial(ended, check=Check(verdict, check.execution.diagnostics))
             if verdict.status != "ok":
                 detail = f"the checker rejected the output ({describe_failure(verdict)})"
                 message = last_words(check.execution.outputs["stderr"])

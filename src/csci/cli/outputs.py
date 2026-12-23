@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 from csci.blobs import BlobStore
 from csci.cli.console import Console
 from csci.cli.errors import CliError
-from csci.cli.values import format_size, plural
+from csci.cli.values import format_size, plural, some_of
 from csci.model import NodeId, OutputName
 from csci.text import is_plain
 
@@ -42,6 +42,22 @@ class OutputFile:
     def is_noise(self) -> bool:
         """Every task has a stdout and a stderr, and most are empty."""
         return self.size == 0 and self.name in STREAMS
+
+
+def left_over(directory: Path, files: Iterable[OutputFile]) -> str | None:
+    """A warning if ``directory`` holds results of tasks that are not among ``files``.
+
+    Results of two computations next to each other look like the results of one.
+    """
+    ours = {file.task for file in files}
+    others = [
+        path.name
+        for path in sorted(directory.iterdir())
+        if path.name not in ours and any((path / name).exists() for name in (*STREAMS, "out"))
+    ]
+    if not others:
+        return None
+    return f"{directory} still holds results of an earlier computation: {some_of(others)}."
 
 
 def save(store: BlobStore, files: Iterable[OutputFile], directory: Path) -> list[Path]:
