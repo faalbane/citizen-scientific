@@ -110,8 +110,10 @@ the computations that worked out.
 
 Every volunteer's harness remembers the last checkpoint it saw and accepts a new one only with proof that it extends the
 old. It also signs its view of the log into every result. A hub that rewrites history, or shows different histories to
-different people, is contradicted by its own volunteers. Checkpoints commit to the list of retractions, so a bundle cannot
-quietly leave one out.
+different people, is contradicted by its own volunteers.
+
+With every checkpoint, the hub also signs the list of all retractions. A bundle cannot leave out one that is on it. A hub could keep
+one off the list, but then it has signed something that its own log refutes, for everybody who reads all of it.
 
 ## Protecting volunteers
 

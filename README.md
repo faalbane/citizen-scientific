@@ -123,7 +123,7 @@ All of them reproduce independently known results, and their tests check that th
 * **No GPUs and no native code.** That is the price of bit-for-bit results. Kernels in C take about two to three times as long
   as native ones, and Python scripts about four times as long as usual, without NumPy.
 * **On macOS and Windows, volunteers are protected by WebAssembly alone.** The second wall, which takes away the sandbox
-  process's rights in the operating system, exists only for Linux.
+  process's rights in the operating system, exists only for Linux. csci was also developed on Linux and is little tried elsewhere.
 * **One hub is one server.** It has handled graphs of 40,000 tasks and hundreds of results per second in tests, not a crowd
   of real volunteers.
 * **Everything is public**: programs, inputs and results.

@@ -10,8 +10,8 @@ uv sync
 uv run pytest
 ```
 
-That installs everything, including the C compiler for kernels, and runs all tests in about two minutes. Before you send
-a change:
+That installs everything, including the C compiler for kernels, and runs all tests, which takes about five minutes. Before you
+send a change:
 
 ```bash
 uv run ruff check . && uv run ruff format . && uv run mypy
@@ -32,6 +32,9 @@ that after touching `src/csci/hub`.
 | `hub/referee.py`, `hub/log.py` | the hub checking for itself; the public log |
 | `worker/` | the volunteer's harness |
 | `verify.py`, `bundle.py` | checking a finished computation |
+| `client.py`, `transport.py`, `hub/app.py` | both ends of the network, and how neither trusts it |
+| `cli/`, `demo.py` | the command line |
+| `hub/static/` | the dashboard: plain JavaScript, no build step |
 
 ## What we care about
 

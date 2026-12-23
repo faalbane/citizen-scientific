@@ -25,7 +25,8 @@ hub.example.org {
 }
 ```
 
-Then tell the hub to believe what the proxy says about callers' addresses, in `hub.toml`:
+Then tell the hub to believe what the proxy says about callers' addresses, in `hub.toml` (or with `--trusted-proxy 127.0.0.1` when
+you create it):
 
 ```toml
 trusted_proxies = ["127.0.0.1/32"]
@@ -59,7 +60,8 @@ at `csci hub volunteers`: do the suspended ones share a kind of system? Then you
 reproducibility. Please report it, and do not proceed. If they look like one person with many accounts,
 `csci hub trust-referee` tells the hub to carry on.
 
-`csci hub suspend` and `reinstate` override the hub's own judgement about a volunteer.
+`csci hub suspend` and `reinstate` override the hub's own judgement about a volunteer, and `csci hub cancel` stops a run, whoever
+submitted it.
 
 ## Backups
 

@@ -27,8 +27,9 @@ small order are refused. Signatures are base64.
 ## Work
 
 A **unit** is `{runtime, kernel, args, env, files, limits: {fuel, memory_bytes, output_bytes}}`, with `files` mapping paths such as
-`in/part.txt` to digests. Its *key* is the digest of kind `unit`. Its *core key* leaves out `fuel` and `output_bytes`: a success
-that stayed within other limits is also a result for this unit.
+`in/part.txt` to digests. Its *key* is the digest of kind `unit`. Its *core key* leaves out `fuel` and `output_bytes`. A success
+is also the result of a unit with the same core key and other limits, if it would certainly have been the same: `output_bytes` is
+not lower, and `fuel` is not lower either, or is known to be more than what was used.
 
 An **outcome** is `{status, reason, exit_code, fuel, outputs}`; see [the runtime](runtime.md#outcomes).
 
@@ -89,9 +90,14 @@ except where noted.
 | `Csci-Body-Sha256` | hex digest of the body |
 | `Csci-Signature` | over kind `request`: `{hub, method, path, body_sha256, timestamp, nonce}` |
 
-**Answers** to any request with a `Csci-Nonce` carry `Csci-Hub-Signature`, over kind `response`: `{hub, nonce, status, body_sha256}`.
-A client that has pinned a hub's key treats everything else as a network failure. In particular, only a signed 410 ends a task.
-Files are the exception: their digest is their name.
+**Answers** to any request with a `Csci-Nonce` carry `Csci-Hub-Signature`, over kind `response`: `{hub, method, path, nonce,
+identity, status, body_sha256}`. `identity` is the request's `Csci-Identity`, or empty. The nonce alone would not do: somebody in
+between could put it on a question of their own and pass on the hub's genuine answer to that. A client that has pinned a hub's
+key treats everything else as a network failure. In particular, only a signed refusal (403, 404 or 410) ends a task. Files are the
+exception: their digest is their name.
+
+A signed 401, 408, 429 or 5xx is not a refusal. The caller signs the request again, after setting its clock by `GET /v1/hub` in the
+case of 401, or tries again later.
 
 Errors are `{"error": "…"}` with a suitable status.
 
@@ -110,7 +116,7 @@ Errors are `{"error": "…"}` with a suitable status.
 
 | | |
 |---|---|
-| `PUT /v1/blobs/{digest}` | upload a kernel or input file |
+| `PUT /v1/blobs/{digest}` | upload a kernel or input file. Files that are already public need not be uploaded |
 | `POST /v1/runs` | `{manifest, signature}`; the signature is over kind `submission`: `{hub, manifest}` |
 | `POST /v1/runs/{run}/cancel` | |
 
@@ -119,7 +125,10 @@ Errors are `{"error": "…"}` with a suitable status.
 | | |
 |---|---|
 | `GET /v1/hub` | `{hub, name, version, runtime, time, registration, heartbeat_seconds, max_fuel, max_memory_bytes}` |
-| `GET /v1/stats`, `/v1/runs`, `/v1/runs/{run}`, `/v1/runs/{run}/nodes/{offset}`, `/v1/runs/{run}/contributors` | progress and results |
+| `GET /v1/stats`, `/v1/runs` | what the hub is doing |
+| `GET /v1/runs/{run}` | one computation. `progress` has a letter for every task in topological order: `w` waiting, `p` in progress, `c` being checked by the hub, `d` done, `f` failed, `s` skipped, `x` cancelled |
+| `GET /v1/runs/{run}/nodes/{offset}` | up to 500 tasks from there on; `next` is where to go on, or `null` |
+| `GET /v1/runs/{run}/contributors` | who computed its accepted results |
 | `GET /v1/workers`, `/v1/workers/{id}` | volunteers |
 | `GET /v1/blobs/{digest}` | a file. Outputs that are not yet accepted do not exist here |
 | `GET /v1/log/checkpoint` | the current checkpoint (text) |
@@ -140,8 +149,22 @@ Errors are `{"error": "…"}` with a suitable status.
 ## Bundles
 
 A bundle is a zip archive of `bundle.json` (`{schema: "csci/bundle/v1", hub, run, nodes: {id: index}, retracted}`), `manifest.json`,
-`checkpoint`, `leaves`, `entries/{index}.json` and `blobs/{hex digest}`, and nothing else. A verifier checks, in this order: the
-shape and every file's digest; the checkpoint's signature and that the leaves give its root; the list of retractions; that every
-entry is in the tree; that the submission is signed and names this manifest; that every node, derived again from its checked
-predecessors, is what its receipt says, was verified under the scientist's policy and is not retracted; all signatures, distinct
-voters and their views of the log. Then it runs all checkers and as many tasks as it is told to.
+`checkpoint`, `leaves`, `entries/{index}.json` and `blobs/{hex digest}`. Whoever is told that a bundle is fine believes everything
+they find in it, so it must not hold anything that was not checked, and no program may find something else in it than the verifier
+did. Hence: only the entries and blobs that the computation needs; every member a regular file, stored or deflated; one directly
+after the other from the first byte on, without comments, extra fields (but for the offsets of files beyond 2 GiB) or other data
+in between, before or after.
+
+A verifier refuses anything else, and checks in this order:
+
+1. the checkpoint's signature, and that the leaves give its root;
+2. the list of retractions;
+3. that every entry is in the tree;
+4. that the submission is signed and names this manifest;
+5. every node, derived again from its checked predecessors: its receipt is for this work or for a success that certainly would
+   have been the same under this node's limits, it was verified under the scientist's policy, and it is not retracted;
+6. all votes, for and against: signatures, distinct voters, and their views of the log, which must be older than the receipt;
+7. that exactly the needed files are there, each with the digest it is named after.
+
+Then it runs all checkers and as many tasks as it is told to. Before it says that something is wrong, it must have got the same
+contradicting result twice and have passed its own self-test.

@@ -18,9 +18,10 @@ Then it fetches tasks until you stop it. Ctrl-C once finishes the current tasks.
 |---|---|---|
 | `--cores N` | half of them | tasks to run at the same time |
 | `--memory SIZE` | a quarter of yours | for all tasks together |
-| `--disk SIZE` | 2 GiB | for downloaded programs and data |
+| `--disk SIZE` | 2 GiB | for programs and data kept between tasks |
 | `--max-task-time TIME` | 6 hours | give a task back if it takes longer |
 | `--name NAME` | a random one | shown on the hub's public pages |
+| `--tasks N` | no limit | stop after that many |
 | `--until-idle` | | stop when the hub has nothing left to do |
 
 New volunteers get two tasks at a time. After a few accepted results that grows.
@@ -50,8 +51,10 @@ Results are public forever, signed by your key. Nothing connects the key to you 
 ## What the harness watches for you
 
 Hubs keep a public log of everything they accept. Your harness remembers how the log looked and checks that it only ever grows.
-If a hub rewrites it, the harness stops, tells you, and keeps the proof. The same happens if a different computer suddenly answers
-under the hub's address.
+If a hub rewrites it, the harness stops, tells you, and keeps the proof.
+
+It also remembers the hub's key. If somebody else answers under the hub's address, `csci work` will not start. If that happens while
+it is running, it takes the answers for a network problem, reports that it is offline, and waits for the real hub.
 
 ## If something is wrong
 
