@@ -166,6 +166,19 @@ def test_sdk_mistakes_are_explained() -> None:
     assert graph.manifest().blobs() == {kernel.digest}
 
 
+def test_arguments_can_come_from_anything_that_has_an_order() -> None:
+    graph = Graph("g")
+    kernel = graph.kernel("k", b"k")
+    graph.task("list", kernel, args=[1, 2.5, "x"])
+    graph.task("tuple", kernel, args=(1, 2.5, "x"))
+    graph.task("generator", kernel, args=(item for item in (1, 2.5, "x")))  # type: ignore[arg-type]
+    graph.task("map", kernel, args=map(str, (1, 2.5, "x")))  # type: ignore[arg-type]
+    assert {tuple(node.args) for node in graph.manifest().nodes} == {("1", "2.5", "x")}
+    for wrong in ({"a", "b"}, {"a": 1}, b"10"):
+        with pytest.raises(TypeError, match=f"must be a list, not {type(wrong).__name__}"):
+            graph.task("wrong", kernel, args=wrong)  # type: ignore[arg-type]
+
+
 def test_shared_blobs() -> None:
     graph = Graph("g")
     kernel, table = graph.kernel("k", b"k"), graph.blob(b"shared")

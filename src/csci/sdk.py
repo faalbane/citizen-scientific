@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
@@ -89,10 +89,14 @@ def _arguments(args: Iterable[object], whose: str) -> list[str]:
     """What the kernel gets as its arguments. A mistake here gives a wrong result and no error: C reads "None" as 0."""
     if isinstance(args, str):
         raise TypeError(f"the arguments of {whose} must be a list, not the text {args!r}")
-    for arg in args:
+    if isinstance(args, bytes | bytearray | Set | Mapping):  # these would give numbers, any order, or half of what is there
+        raise TypeError(f"the arguments of {whose} must be a list, not {type(args).__name__}")
+    texts = []
+    for arg in args:  # only once: it may be a generator
         if isinstance(arg, bool) or not isinstance(arg, str | Real):
             raise TypeError(f"an argument of {whose} must be text or a number, not {arg!r}")
-    return [str(arg) for arg in args]
+        texts.append(str(arg))
+    return texts
 
 
 def _digest(kernel: object, whose: str) -> str:
