@@ -23,7 +23,7 @@ from typing import Final, Literal
 from csci.evidence import MAX_VOTES, AcceptEntry, AuditEntry, Claims, RetractEntry, Vote
 from csci.hub.db import row_or_none
 from csci.hub.graphs import Graphs
-from csci.hub.state import MEGA, clean, outcome_of, policy_of, unit_of
+from csci.hub.state import MEGA, PATIENCE, RECENTLY_SEEN_SECONDS, clean, outcome_of, policy_of, unit_of
 from csci.identity import short_id
 from csci.model import CertificatePolicy, Outcome, QuorumPolicy, Unit
 
@@ -33,6 +33,7 @@ MIN_STRIKES: Final = 3
 EXPOSED_POOL: Final = 4
 AUDIT_QUEUE_LIMIT: Final = 1000
 AUDIT_RETRY_SECONDS: Final = 3600
+STALLED_SEARCH_SECONDS: Final = 10.0
 OWED: Final = 1.0  # audit priorities from here on are obligations and are never dropped
 DOUBTFUL: Final = 2.0
 
@@ -71,6 +72,8 @@ class Review:
 
 class Decisions(Graphs):
     """The part of the state machine that decides."""
+
+    _found_nothing_stalled_at = 0.0
 
     # --- weighing votes --------------------------------------------------------------------------------
 
@@ -412,6 +415,45 @@ class Decisions(Graphs):
             )
             if row is not None:
                 self._send_to_review(tx, row["id"], "audit")
+                return
+        self._volunteer_for_a_stalled_task()
+
+    def _volunteer_for_a_stalled_task(self) -> None:
+        """Give the missing opinion on something that has waited for too long.
+
+        Somebody has done their part and has nothing else to do. Others could do theirs, but they do not, because they are
+        slow, or want to hold everything up. Each of them could otherwise bring a small hub to a standstill.
+        """
+        if 0 <= self.now() - self._found_nothing_stalled_at < STALLED_SEARCH_SECONDS:
+            return
+        with self.db.read() as tx:  # there may be many votes to go through, and nobody has to wait for that
+            job = self._stalled(tx)
+        if job is None:
+            self._found_nothing_stalled_at = self.now()
+            return
+        with self.db.write() as tx:
+            if self._stalled(tx, job) is not None:
+                self._send_to_review(tx, job, "dispute")
+
+    def _stalled(self, tx: sqlite3.Connection, only: int | None = None) -> int | None:
+        """One of those tasks. What somebody has begun lately is spared, but not for ever: they could begin again and again."""
+        patience = PATIENCE.format(unit="j.unit")
+        long_ago, much_longer_ago = f"(:now - {patience})", f"(:now - 3 * {patience})"
+        begun = "SELECT 1 FROM leases l WHERE l.job = j.id AND l.state = 'active'"
+        which = f"AND v.job = {only} " if only is not None else ""
+        row = row_or_none(
+            tx.execute(
+                "WITH idle AS MATERIALIZED (SELECT w.id FROM workers w WHERE w.status = 'active' AND w.seen_at > :recent "
+                "  AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.worker = w.id AND l.state = 'active')) "
+                f"SELECT j.id FROM idle CROSS JOIN votes v ON v.worker = idle.id AND v.verdict = 'pending' {which}"
+                "JOIN jobs j ON j.id = v.job "
+                f"WHERE j.state = 'open' AND v.received_at < {long_ago} "
+                f"AND (v.received_at < {much_longer_ago} OR NOT EXISTS ({begun} AND l.issued_at > {long_ago})) "
+                f"ORDER BY EXISTS ({begun}), j.height DESC, v.id LIMIT 1",
+                {"now": self.now(), "recent": self.now() - RECENTLY_SEEN_SECONDS, **self.patience},
+            )
+        )
+        return None if row is None else int(row["id"])
 
     def claim_checked(self, review: Review, claim: Claim, *, valid: bool) -> None:
         """Record what the checker said about a certificate claim."""

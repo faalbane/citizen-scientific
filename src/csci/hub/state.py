@@ -30,6 +30,10 @@ from csci.text import made_plain
 from csci.worker.platform import total_memory
 
 MEGA: Final = 10**6
+RECENTLY_SEEN_SECONDS: Final = 600
+# After how many seconds a task is held or waits for suspiciously long, in SQL. It depends on the fuel that it may use.
+PATIENCE: Final = "min(:longest, max(:patience, json_extract({unit}, '$.limits.fuel') / 1e9))"
+MAX_PATIENCE_SECONDS: Final = 4 * 3600
 SPARE_MEMORY_BYTES: Final = (
     memory_needed(Limits(memory_bytes=WASM_PAGE)) + 2**27
 )  # around a task, and for the hub itself
@@ -129,6 +133,11 @@ class HubState:
 
     def close(self) -> None:
         self.db.close()
+
+    @property
+    def patience(self) -> dict[str, float]:
+        """What :data:`PATIENCE` refers to."""
+        return {"patience": self.config.straggler_seconds, "longest": MAX_PATIENCE_SECONDS}
 
     @property
     def id(self) -> str:

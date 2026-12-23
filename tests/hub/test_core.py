@@ -666,6 +666,59 @@ def test_runs_share_volunteers_fairly(world: World) -> None:
     assert shares == {small: 10, big: 10}
 
 
+@pytest.mark.parametrize("streak", [0, 20])
+def test_somebody_who_sits_on_tasks_does_not_hold_up_a_small_hub(world: World, streak: int) -> None:
+    """There are only two volunteers. One takes whatever they get, says every now and then that they are at it, and never is.
+
+    The hub kept hoping that they would do the other tasks as well, and nothing got done, for as long as they liked.
+    """
+    run = world.submit(simple_graph(6))
+    honest, sitter = world.join("honest", streak=20), world.join("sitter", streak=streak)
+    held = world.lease(sitter, 64)
+    world.work(honest)
+    for _ in range(250):
+        world.pass_time(20)
+        for grant in held:
+            with contextlib.suppress(Gone):
+                world.hub.heartbeat(sitter.id, grant.lease)
+        world.lease(sitter, 64)
+        world.ask(honest)
+        world.referee(1)
+    assert world.run_state(run) == "succeeded"
+
+
+def test_a_slow_volunteer_has_as_much_time_as_the_fuel_suggests(world: World) -> None:
+    """The fast one is done and waits, and the referee has nothing to do. But this is somebody else's task."""
+    world.submit(simple_graph(limits=Limits(fuel=2 * 10**12)))  # 2,000 seconds
+    fast, slow = world.join("fast", streak=20), world.join("slow", streak=20)
+    (task,) = world.lease(slow)
+    world.work(fast)
+    for _ in range(1900 // 20):
+        world.pass_time(20)
+        world.hub.heartbeat(slow.id, task.lease)
+        world.ask(fast)
+        assert world.referee() == 0
+    world.answer(slow, task)
+    assert about(world, slow, "accepted") == 21
+
+
+def test_a_task_that_waits_while_everybody_is_busy_is_not_stalled(world: World) -> None:
+    """There is no hurry, and with another volunteer's signature its result is worth more than with the hub's word."""
+    world.submit(simple_graph(3))
+    alice, bob = world.join("alice", streak=20), world.join("bob", streak=20)
+    (first, second), (third,) = world.lease(alice, 2), world.lease(bob)
+    world.answer(alice, first)
+    for _ in range(3600 // 20):
+        world.pass_time(20)
+        world.hub.heartbeat(alice.id, second.lease)
+        world.hub.heartbeat(bob.id, third.lease)
+        assert world.referee() == 0
+    world.answer(alice, second)
+    world.pass_time(20)
+    world.hub.heartbeat(bob.id, third.lease)
+    assert world.referee(1) == 1, "alice has nothing to do now, and bob does not take what is left"
+
+
 def test_accounts_that_nobody_uses_any_more_cost_nothing(world: World) -> None:
     """Looking for tasks that nobody can finish went through all accounts for each of them, every second, and held the lock."""
     world.submit(simple_graph(300))

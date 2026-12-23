@@ -17,6 +17,8 @@ from csci.canonical import digest_bytes
 from csci.hub.db import row_or_none
 from csci.hub.decisions import Claim, Decisions, Review
 from csci.hub.state import (
+    PATIENCE,
+    RECENTLY_SEEN_SECONDS,
     Conflict,
     Forbidden,
     Gone,
@@ -39,11 +41,9 @@ MAX_PAUSE_SECONDS: Final = 3600.0
 LEASE_WINDOW: Final = 256  # tasks to choose from at random, the most urgent ones
 WIDE_WINDOW: Final = 2048  # including others that are just as urgent as the last of these
 MAX_GRANT_BYTES: Final = 2**22  # no more tasks in one answer once their descriptions are this long; see csci.client
-RECENTLY_SEEN_SECONDS: Final = 600
 IDLE_POLLS_PER_SECOND: Final = 20  # what volunteers who find nothing to do may cost this hub together
 MAX_NEW_WORKERS_PER_NETWORK: Final = 100  # per day
 MAX_NEWCOMER_LEASES_PER_NETWORK: Final = 16  # and never more than a quarter of the places there are
-MAX_PATIENCE_SECONDS: Final = 4 * 3600
 CLOCK_JUMP_SECONDS: Final = 30.0
 UNREFERENCED_BLOB_SECONDS: Final = 24 * 3600
 OLD_LEASE_SECONDS: Final = 3600
@@ -283,14 +283,8 @@ class Hub(Decisions):
             tx.execute(
                 "SELECT j.id FROM jobs j INDEXED BY jobs_in_progress WHERE j.state = 'open' AND j.wanted = 0 AND "
                 "(SELECT max(l.issued_at) FROM leases l WHERE l.job = j.id AND l.state = 'active') < :now - "
-                "min(:longest, max(:patience, json_extract(j.unit, '$.limits.fuel') / 1e9)) "
-                f"AND {_MAY_TAKE} ORDER BY j.height DESC, j.id LIMIT 1",
-                {
-                    **bind,
-                    "now": self.now(),
-                    "patience": self.config.straggler_seconds,
-                    "longest": MAX_PATIENCE_SECONDS,
-                },
+                f"{PATIENCE.format(unit='j.unit')} AND {_MAY_TAKE} ORDER BY j.height DESC, j.id LIMIT 1",
+                {**bind, "now": self.now(), **self.patience},
             )
         )
         return None if row is None else int(row["id"])

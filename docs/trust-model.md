@@ -55,7 +55,9 @@ Then these rules apply:
    falls towards 5 % as they accumulate accepted results. It is high whenever only a few tasks were on offer, because that
    is when two colluding volunteers are likely to be handed the same one. With an approved volunteer among those who agree, it
    is 5 % from the start. An idle referee audits more.
-6. **Volunteers cannot make a task fail.** Errors, timeouts and nonsense only make the referee look sooner.
+6. **Volunteers cannot make a task fail, or hold it up for long.** Errors, timeouts and nonsense only make the referee look
+   sooner. If somebody has done their part and a task still waits long after its fuel limit suggests, an idle referee computes
+   it as well.
 7. **Tasks are dealt at random**, and whoever returns many more than they hand in has to pause, for longer each time.
    Otherwise colluding volunteers could return tasks until both of them hold the one they want.
 
