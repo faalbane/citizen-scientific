@@ -18,6 +18,7 @@ from csci.hub.db import row_or_none
 from csci.hub.state import Conflict, Forbidden, HubError, HubState, NotFound, outcome_of, unit_of
 from csci.model import CertificatePolicy, Manifest, Node, Outcome, QuorumPolicy, Unit, policy_digest
 from csci.runtime.abi import RUNTIME_ID
+from csci.runtime.sandbox import memory_needed
 
 MAX_NODE_BYTES: Final = 2**21
 START_BATCH: Final = 200
@@ -63,6 +64,7 @@ class Graphs(HubState):
         )
         if not entry.is_valid():
             raise Forbidden("the submission is not signed for this manifest and this hub")
+        self.check_disk()
         graph = self._acceptable(manifest, submitter)
         stored = self.blobs.put(manifest.to_canonical())
         position, nodes = {}, []
@@ -164,6 +166,11 @@ class Graphs(HubState):
                     raise HubError(
                         f"task {node.id!r} may use {limit.memory_bytes} bytes of memory; this hub can only check "
                         f"tasks of up to {self.max_memory_bytes}"
+                    )
+                if memory_needed(limit) > self.memory_for_referee:  # which has to hold a task's files as well
+                    raise HubError(
+                        f"task {node.id!r} may write {limit.output_bytes} bytes and use {limit.memory_bytes} bytes of memory; "
+                        "to check that, this hub's computer does not have enough memory"
                     )
                 if limit.fuel > self.config.max_fuel:
                     raise HubError(
@@ -395,6 +402,9 @@ class Graphs(HubState):
         # An iteration that seemed to have converged did the same work in every further step, so some of these tasks can depend
         # on others of them. With the right outcome they are something else, and start over like everything downstream.
         nodes = [seq for seq in nodes if seq not in downstream]
+        # Put these back to where they were just before the wrong outcome arrived. The right one is delivered below.
+        undo = "UPDATE nodes SET state = 'scheduled', detail = NULL WHERE run = ? AND seq = ?"
+        tx.executemany(undo, [(run, seq) for seq in nodes])
         abandoned = set()
         for seq in downstream:
             row = tx.execute("SELECT state, job FROM nodes WHERE run = ? AND seq = ?", (run, seq)).fetchone()
@@ -403,7 +413,7 @@ class Graphs(HubState):
             tx.execute(
                 "UPDATE nodes SET state = 'waiting', job = NULL, detail = NULL WHERE run = ? AND seq = ?", (run, seq)
             )
-        for seq in [*nodes, *downstream]:
+        for seq in downstream:
             tx.execute(
                 "UPDATE nodes SET waiting = (SELECT count(*) FROM edges e JOIN nodes p ON p.run = e.run AND p.seq = e.parent "
                 "WHERE e.run = nodes.run AND e.child = nodes.seq AND p.state != 'done') WHERE run = ? AND seq = ?",
@@ -432,21 +442,9 @@ class Graphs(HubState):
                 # The wrong outcome was within the limits of this task, which may be tighter than those it was computed
                 # under. The right one is not, so this task needs an answer of its own.
                 tx.execute("UPDATE nodes SET state = 'waiting', job = NULL WHERE run = ? AND seq = ?", (run, seq))
-                tx.execute(
-                    "UPDATE nodes SET waiting = waiting + 1 WHERE run = ? AND seq IN "
-                    "(SELECT child FROM edges WHERE run = ? AND parent = ?)",
-                    (run, run, seq),
-                )
                 ready.append(seq)
-                continue
-            # Put the node back to where it was just before the wrong outcome arrived, then deliver the right one.
-            tx.execute("UPDATE nodes SET state = 'scheduled' WHERE run = ? AND seq = ?", (run, seq))
-            tx.execute(
-                "UPDATE nodes SET waiting = waiting + 1 WHERE run = ? AND seq IN "
-                "(SELECT child FROM edges WHERE run = ? AND parent = ?)",
-                (run, run, seq),
-            )
-            ready += self._complete_node(tx, run, seq, outcome)
+            else:
+                ready += self._complete_node(tx, run, seq, outcome)
         for unneeded in abandoned:
             self._cancel_if_unneeded(tx, unneeded)
         self._schedule(tx, run, ready)

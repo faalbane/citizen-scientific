@@ -6,7 +6,6 @@ Every public method is one transaction. If the process dies, a change has happen
 from __future__ import annotations
 
 import secrets
-import shutil
 import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
@@ -176,11 +175,6 @@ class Hub(Decisions):
         """Seconds until an idle volunteer should ask again: soon, unless there is a crowd of them."""
         soon = 30 if drained else 5
         return min(max(soon, self._active_volunteers // IDLE_POLLS_PER_SECOND), 600)
-
-    def check_disk(self) -> None:
-        """Refuse whatever would need more space while there is still enough to finish what was begun."""
-        if shutil.disk_usage(self.root).free < self.config.min_free_bytes:
-            raise OutOfSpace("the hub is low on disk space")
 
     def _allowance(self, tx: sqlite3.Connection, worker: sqlite3.Row, network: str) -> int:
         """How many more tasks this volunteer may hold.

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import random
 import secrets
+import shutil
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
@@ -34,9 +35,8 @@ RECENTLY_SEEN_SECONDS: Final = 600
 # After how many seconds a task is held or waits for suspiciously long, in SQL. It depends on the fuel that it may use.
 PATIENCE: Final = "min(:longest, max(:patience, json_extract({unit}, '$.limits.fuel') / 1e9))"
 MAX_PATIENCE_SECONDS: Final = 4 * 3600
-SPARE_MEMORY_BYTES: Final = (
-    memory_needed(Limits(memory_bytes=WASM_PAGE)) + 2**27
-)  # around a task, and for the hub itself
+HUB_MEMORY_BYTES: Final = 2**27  # for everything but the referee's sandbox
+SPARE_MEMORY_BYTES: Final = memory_needed(Limits(memory_bytes=WASM_PAGE)) + HUB_MEMORY_BYTES
 _POLICY: Final[TypeAdapter[QuorumPolicy | CertificatePolicy]] = TypeAdapter(Policy)
 
 
@@ -94,9 +94,9 @@ class HubState:
         self.config = config or HubConfig.load(root / "hub.toml")
         # The largest task to accept. If this machine does not have what the operator allows, the system would stop the referee
         # in the middle of a task, again and again, and the computation would fail.
-        self.max_memory_bytes = max(
-            WASM_PAGE, min(self.config.referee_memory_bytes, total_memory() - SPARE_MEMORY_BYTES)
-        )
+        memory = total_memory()
+        self.max_memory_bytes = max(WASM_PAGE, min(self.config.referee_memory_bytes, memory - SPARE_MEMORY_BYTES))
+        self.memory_for_referee = memory - HUB_MEMORY_BYTES
         self.identity = Identity.load(root / "hub.pem")
         self.blobs = BlobStore(root / "blobs", durable=durable)
         self.now = clock
@@ -133,6 +133,11 @@ class HubState:
 
     def close(self) -> None:
         self.db.close()
+
+    def check_disk(self) -> None:
+        """Refuse whatever would need more space while there is still enough to finish what was begun."""
+        if shutil.disk_usage(self.root).free < self.config.min_free_bytes:
+            raise OutOfSpace("the hub is low on disk space")
 
     @property
     def patience(self) -> dict[str, float]:

@@ -22,7 +22,7 @@ from csci.blobs import ABANDONED_SECONDS, BlobStore
 from csci.canonical import digest_bytes
 from csci.client import HubClient, KnownHubs
 from csci.evidence import Submission
-from csci.hub import core, server
+from csci.hub import server, state
 from csci.hub.config import HubConfig
 from csci.hub.core import Hub
 from csci.hub.referee import Referee
@@ -89,7 +89,7 @@ def test_a_disk_that_is_nearly_full(service: Service, monkeypatch: pytest.Monkey
     """The hub stops handing out work while there is still room to finish what is under way."""
     usage, free = namedtuple("Usage", "free"), [999]
     monkeypatch.setattr(service.hub, "config", service.hub.config.model_copy(update={"min_free_bytes": 1000}))
-    monkeypatch.setattr(core.shutil, "disk_usage", lambda _: usage(free[0]))
+    monkeypatch.setattr(state.shutil, "disk_usage", lambda _: usage(free[0]))
     assert not checks(service)["disk"]
     free[0] = 1000
     assert checks(service)["disk"]

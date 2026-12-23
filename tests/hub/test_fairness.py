@@ -132,7 +132,10 @@ def test_nobody_is_called_a_liar_without_a_reason(tmp_path: Path) -> None:
 
 
 def test_audits_that_are_owed_do_not_push_out_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """While many results of newcomers waited for their audit, nothing that established volunteers agreed on was audited."""
+    """While many results of newcomers waited for their audit, nothing that established volunteers agreed on was audited.
+
+    And with many of these waiting, everybody could see that nothing would be added, so that lying was safe.
+    """
     monkeypatch.setattr(decisions, "AUDIT_QUEUE_LIMIT", 20)
     world = World(tmp_path, audit_rate=0.9)
     world.submit(simple_graph(100))
@@ -146,6 +149,8 @@ def test_audits_that_are_owed_do_not_push_out_the_others(tmp_path: Path, monkeyp
         world.work(who)
     assert world.one(f"{queued} >= 1") >= 50  # type: ignore[operator]
     assert world.one(f"{queued} < 1") == 20
+    latest = "SELECT id FROM jobs WHERE state = 'accepted' ORDER BY receipt DESC LIMIT 20"
+    assert 0 < world.one(f"{queued} < 1 AND job IN ({latest})") < 20  # type: ignore[operator]
 
 
 # --- which task ----------------------------------------------------------------------------------------------

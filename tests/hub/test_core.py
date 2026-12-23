@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from collections import namedtuple
 from collections.abc import Callable
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pytest
 from csci import Graph, Limits, certificate, quorum
 from csci.canonical import digest_bytes
 from csci.evidence import AcceptEntry, LogView, RetractEntry
-from csci.hub.core import Conflict, Forbidden, Gone, Hub, HubError, NotFound, TooMany
+from csci.hub.core import Conflict, Forbidden, Gone, Hub, HubError, NotFound, OutOfSpace, TooMany
 from csci.hub.decisions import DOUBTFUL
 from csci.hub.graphs import START_BATCH
 from csci.identity import Identity
@@ -932,6 +933,16 @@ def test_tasks_that_this_machine_cannot_run_are_refused(tmp_path: Path, monkeypa
     with pytest.raises(HubError, match=r"this hub can only check tasks of up to \d+"):
         world.submit(simple_graph(limits=Limits(memory_bytes=900 * 2**20)))
     world.submit(simple_graph(limits=Limits(memory_bytes=500 * 2**20)))
+    with pytest.raises(HubError, match="this hub's computer does not have enough memory"):
+        world.submit(simple_graph(limits=Limits(memory_bytes=2**20, output_bytes=2**30)))
+
+
+def test_no_new_computation_when_the_disk_is_nearly_full(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    usage = namedtuple("usage", "free")
+    monkeypatch.setattr("shutil.disk_usage", lambda _: usage(-1))
+    with pytest.raises(OutOfSpace):
+        world.submit(simple_graph())
+    assert world.rows("SELECT id FROM runs") == []
 
 
 def test_descriptions_have_to_fit_into_an_answer(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1100,6 +1111,49 @@ def test_retraction_entries_can_be_checked_by_anyone(tmp_path: Path) -> None:
     wrong = log[retraction.index]
     assert isinstance(wrong, AcceptEntry)
     assert retraction.outcome == truth(wrong.unit)[0] != wrong.outcome
+
+
+def test_what_a_wrong_failure_kept_from_starting_is_computed_after_all(tmp_path: Path) -> None:
+    """While the hub's computer had problems, volunteers said that a task fails. An audit found out later that it works, but
+    everything that needs its result stayed out of reach.
+    """
+
+    def crash(_: Unit) -> Result:
+        empty = digest_bytes(b"")
+        streams = {"stdout": empty, "stderr": empty}
+        return Outcome(status="failed", reason="exit", exit_code=1, fuel=10, outputs=streams), []
+
+    world = World(tmp_path, audit_rate=0)
+    graph = Graph("chain")
+    kernel = graph.kernel("k", b"kernel")
+    first = graph.task("first", kernel, args=["first"])
+    second = graph.task("second", kernel, files={"in/x": first.stdout})
+    graph.task("third", kernel, files={"in/x": second.stdout})
+    graph.task("unrelated", kernel, args=["unrelated"])
+    run = world.submit(graph)
+    for name in ("mallory", "marvin"):
+        who = world.join(name, approved=True)
+        for grant in world.lease(who, 2):
+            if grant.unit.args == ["first"]:
+                world.answer(who, grant, crash)
+    world.referee(3, broken=True)
+    assert world.node_states(run) == {
+        "first": "failed",
+        "second": "skipped",
+        "third": "skipped",
+        "unrelated": "scheduled",
+    }
+    audit_everything(world)
+    assert world.node_states(run) == {
+        "first": "done",
+        "second": "scheduled",
+        "third": "waiting",
+        "unrelated": "scheduled",
+    }
+    while world.run_state(run) == "running":
+        for name in ("alice", "bob"):
+            world.work(world.people.get(name) or world.join(name, approved=True))
+    assert world.run_state(run) == "succeeded"
 
 
 @pytest.mark.parametrize("steps", [2, 3, 5])

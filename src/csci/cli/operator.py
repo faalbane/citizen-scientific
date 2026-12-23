@@ -246,7 +246,7 @@ def status(args: argparse.Namespace, console: Console) -> int:
         console.say(f"Overruled    {plural(overruled.total(), 'volunteer')} within a day: {kinds}")
     console.say(f"Runs         {', '.join(f'{count:,} {state}' for state, count in runs.items() if count) or 'none'}")
     console.say(f"Tasks        {', '.join(f'{count:,} {state}' for state, count in tasks.items() if count) or 'none'}")
-    console.say(f"Owed audits  {stats['audits_owed']:,}")
+    console.say(f"Audits       {stats['audits_waiting']:,} waiting")
     console.say(f"Log entries  {stats['log_size']:,}, of which {stats['retracted']:,} are retracted")
     console.say(f"Disk         {format_size(free)} free")
     console.say("May submit")

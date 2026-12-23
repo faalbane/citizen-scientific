@@ -12,7 +12,7 @@ import pytest
 
 from csci.blobs import BlobWriter
 from csci.canonical import digest_bytes
-from csci.hub import app, core
+from csci.hub import app, state
 from csci.identity import Identity
 from csci.model import Limits
 from csci.protocol import LeaseGrant
@@ -306,7 +306,7 @@ def test_uploads_stop_before_the_disk_is_full(
 ) -> None:
     monkeypatch.setattr(app, "DISK_CHECK_BYTES", 10_000)
     free = [5000, 5000, 5000, -1]
-    monkeypatch.setattr(core.shutil, "disk_usage", lambda _: Usage(0, 0, free.pop(0)))
+    monkeypatch.setattr(state.shutil, "disk_usage", lambda _: Usage(0, 0, free.pop(0)))
     upload = begin(wire, alice, grant, b"whatever", endless(b"x" * 5000))
     answer = upload.answer()
     assert (answer.status, answer.error) == (507, "the hub is low on disk space")
@@ -349,7 +349,7 @@ def test_scientists_cannot_fill_the_disk_either(tmp_path: Path, monkeypatch: pyt
     data = b"x" * 1001
     path = f"/v1/blobs/{digest_bytes(data)}"
     assert wire.signed(world.scientist, "PUT", path, data).status == 413
-    monkeypatch.setattr(core.shutil, "disk_usage", lambda _: Usage(0, 0, -1))
+    monkeypatch.setattr(state.shutil, "disk_usage", lambda _: Usage(0, 0, -1))
     upload = wire.begin("PUT", path, b"x", wire.headers(world.scientist, "PUT", path, data))
     assert (upload.answer().status, upload.asked) == (507, False)
     wire.close()

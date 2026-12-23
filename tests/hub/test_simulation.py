@@ -68,6 +68,9 @@ def make_lie(flavour: str) -> Callable[[Unit], tuple[Outcome, list[bytes]]]:
     def lie(unit: Unit) -> tuple[Outcome, list[bytes]]:
         if unit.args[0] == "step":  # it has converged already, so all further steps are the same work as this one
             return outcome_with(STATES[state_of(unit)], fuel=100)
+        if unit.args[1] == "1":  # it cannot be computed at all, so whatever needs it is out of reach
+            streams = {"stdout": digest_bytes(b""), "stderr": digest_bytes(b"")}
+            return Outcome(status="failed", reason="exit", exit_code=9, fuel=100, outputs=streams), []
         name = "out/claim" if unit.args[:1] == ["claim"] else "stdout"
         # So little fuel that it would also be the result under every other limit, if it were true.
         return outcome_with(flavour.encode() + output_of(unit), fuel=100, name=name)
@@ -199,14 +202,20 @@ def check_results(world: World, run: str, graph: Plan) -> None:
     Results are shared between runs, and between tasks that differ in their limits only.
     """
     rows = world.rows(
-        "SELECT n.id, n.state, j.unit, j.outcome FROM nodes n LEFT JOIN jobs j ON j.id = n.job WHERE n.run = ?", run
+        "SELECT n.id, n.state, n.detail, j.unit, j.outcome FROM nodes n LEFT JOIN jobs j ON j.id = n.job WHERE n.run = ?",
+        run,
     )
-    found = {str(name): (state, unit, outcome) for name, state, unit, outcome in rows}
+    found = {str(name): columns for name, *columns in rows}
     done: dict[str, Outcome] = {}
     for name in graph.order:
-        state, computed, recorded = found[name]
+        state, detail, computed, recorded = found[name]
         if not graph.nodes[name].dependencies() <= done.keys():
             assert state == "skipped", name
+            continue
+        if str(detail).startswith(
+            "the hub cannot run this task"
+        ):  # when volunteers disagreed, its computer had problems
+            assert state == "failed", name
             continue
         unit = resolve(graph.nodes[name], graph.manifest.runtime, done)
         outcome = expected(unit)
@@ -249,6 +258,7 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
         max_overruled_per_day=1000,
         max_leases_per_newcomer=3,
     )
+    problems = rng.choice((0, 0, 60, 120))  # for so many steps, the hub's own computer cannot run anything
     networks = ["", "", "home", "office"]
     kinds = ["honest", "honest", "liar", "colluder", "colluder", "colluder", "saboteur", "sleeper", "hoarder"]
     people = []
@@ -272,6 +282,8 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
         event = rng.random()
         if event < 0.80:
             act(world, rng, rng.choice(people))
+        elif event < 0.90 and step < problems:
+            world.referee(rng.randint(1, 6), broken=True)
         elif event < 0.90:
             referee(rng.randint(0, 2))
         elif event < 0.96:
@@ -296,6 +308,7 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
         world.pass_time(120)
     else:
         pytest.fail(f"not finished: {world.rows('SELECT state, review, wanted, detail FROM jobs')}")
+    world.pass_time(3700)  # audits that the hub's computer failed at are due again by then
     referee(10**6)
     check_invariants(world)
 

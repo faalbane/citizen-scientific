@@ -251,9 +251,15 @@ class Decisions(Graphs):
 
     def _queue_audit(self, tx: sqlite3.Connection, job: int, priority: float) -> None:
         if priority < OWED:
-            optional = tx.execute("SELECT count(*) FROM audits WHERE priority < ?", (OWED,)).fetchone()[0]
-            if self._random.random() >= priority or optional >= AUDIT_QUEUE_LIMIT:
+            if self._random.random() >= priority:
                 return
+            optional = tx.execute("SELECT count(*) FROM audits WHERE priority < ?", (OWED,)).fetchone()[0]
+            if optional >= AUDIT_QUEUE_LIMIT:
+                # Another one has to go. If it were always the new one, everybody could see when lying is safe.
+                tx.execute(
+                    "DELETE FROM audits WHERE job = (SELECT job FROM audits WHERE priority < ? LIMIT 1 OFFSET ?)",
+                    (OWED, self._random.randrange(optional)),
+                )
         tx.execute(
             "INSERT INTO audits (job, priority, not_before) VALUES (?, ?, ?) "
             "ON CONFLICT (job) DO UPDATE SET priority = max(priority, excluded.priority)",

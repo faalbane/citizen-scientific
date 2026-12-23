@@ -62,7 +62,7 @@ def stats(hub: Hub) -> Json:
             "results": people["accepted"],
             "megafuel": people["megafuel"],
             "evidence": dict(evidence),
-            "audits_owed": tx.execute("SELECT count(*) FROM audits WHERE priority >= 1").fetchone()[0],
+            "audits_waiting": tx.execute("SELECT count(*) FROM audits").fetchone()[0],
             "needs_operator": hub.needs_operator(),
             "log_size": hub.log.size(tx),
             "retracted": tx.execute("SELECT count(*) FROM retracted").fetchone()[0],

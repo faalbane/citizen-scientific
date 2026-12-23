@@ -49,8 +49,9 @@ Tasks that are too big for it are refused when a graph is submitted. In `hub.tom
 * `audit_rate`: the share of established volunteers' results that is executed again;
 * `idle_audits`: whether to use spare time for more. Turn it off if you pay by the processor second.
 
-If `csci hub status` shows more and more owed audits, the referee does not keep up. Nothing goes wrong because of that, but
-false results are found later.
+If `csci hub status` shows more and more audits waiting, the referee does not keep up. Then false results are found later, and
+once a thousand random audits wait, each new one takes the place of another. Give the referee more cores, or let it catch up
+when there is less to do.
 
 A new hub has only newcomers, whose results all need checking. If you know some of your volunteers, speed things up with
 `csci hub approve /srv/csci ID`. Results on which approved volunteers agree are accepted at once, even if they share a network.
@@ -65,7 +66,8 @@ Once the hub has overruled `max_overruled_per_day` volunteers in a day who had r
 such volunteers and says that it needs you. Those on one network count as one, unless you approved them. Everything on which
 volunteers agree goes on. Look at `csci hub volunteers`: do those with rejected results share a kind of system? Then you have
 probably found a bug that breaks reproducibility. Please report it, and do not proceed. If they look like one person with many
-accounts, `csci hub trust-referee` tells the hub to carry on.
+accounts, `csci hub trust-referee` tells the hub to carry on. Newcomers are still overruled and suspended meanwhile. If it was a
+bug, reinstate them.
 
 As long as nearly all of your volunteers are new, the hub does not stop by itself, because anybody can make up new volunteers.
 `csci hub status` shows how many were overruled within a day, and on which kind of system.
