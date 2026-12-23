@@ -94,8 +94,9 @@ Aim for tasks of five minutes to an hour. Shorter ones spend their time on overh
 volunteer switches off. A task is one thread.
 
 `Limits(fuel=…, memory_bytes=…, output_bytes=…)` are promises to volunteers. The defaults are 10^12 fuel, which is two to
-eight minutes on a current laptop, 512 MiB and 16 MiB. `csci run` tells you what a task really used. Limits stop a kernel that goes wrong, so leave some
-room: running out of fuel fails the task. Raising fuel or output limits later does not invalidate finished results.
+eight minutes on a current laptop, 512 MiB (256 MiB in Python) and 16 MiB. `csci run` tells you what a task really used. Limits
+stop a kernel that goes wrong, so leave some room: running out of fuel fails the task. Raising fuel or output limits later does
+not invalidate finished results.
 
 * The stack of a C kernel has 1 MiB. Make large arrays `static`, or build with a larger one:
   `csci kernel build … -- -Wl,-z,stack-size=16777216`.

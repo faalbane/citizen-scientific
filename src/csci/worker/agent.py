@@ -84,11 +84,12 @@ class Options:
     until_idle: bool = False
 
 
-@dataclass
+@dataclass(eq=False)
 class _Task:
     grant: LeaseGrant
     cancel: threading.Event = field(default_factory=threading.Event)
     unwanted: str = ""  # why the hub told us to stop, if it did
+    memory_bytes: int | None = None  # what it needs, as soon as that is known
     held_bytes: int = 0  # results that wait to be delivered
 
     @property
@@ -127,6 +128,7 @@ class Agent:
         self._lock = threading.Lock()
         self._memory_freed = threading.Condition(self._lock)
         self._memory_used = 0
+        self._waiting_for_memory: list[_Task] = []
         self._tasks: dict[str, _Task] = {}
         self._witnessed_at = 0.0
         self._offline = False
@@ -182,7 +184,10 @@ class Agent:
         while True:
             with self._lock:
                 running = len(self._tasks)
-                reserved = sum(memory_needed(task.grant.unit.limits) for task in self._tasks.values())
+                reserved = sum(
+                    memory_needed(task.grant.unit.limits) if task.memory_bytes is None else task.memory_bytes
+                    for task in self._tasks.values()
+                )
                 rest = self._rest_until - time.monotonic()
             free = self._options.slots - running
             if self._options.max_tasks is not None:
@@ -318,7 +323,7 @@ class Agent:
                 need = self._fetch(task)
                 with self._memory_for(task, need):
                     result = self._execute(task)
-                    task.held_bytes = sum(map(len, result.execution.outputs.values()))
+                    task.memory_bytes = task.held_bytes = sum(map(len, result.execution.outputs.values()))
                     self._use_memory(task.held_bytes)  # delivering them may take hours
                     return result
             except (BlobMissing, BlobMismatch):
@@ -377,12 +382,22 @@ class Agent:
         """
         if need > self._options.memory_bytes:
             raise _Declined("needs more memory than allowed here, inputs included")
+        task.memory_bytes = need
         with self._memory_freed:
-            while self._memory_used + need > self._options.memory_bytes and not task.cancel.is_set():
-                self._memory_freed.wait(1.0)
-            if task.cancel.is_set():
-                raise HostError("cancelled", "stopped before it began")
-            self._memory_used += need
+            self._waiting_for_memory.append(
+                task
+            )  # in a line, or many small tasks would keep a large one from ever starting
+            try:
+                while not task.cancel.is_set() and (
+                    self._waiting_for_memory[0] is not task or self._memory_used + need > self._options.memory_bytes
+                ):
+                    self._memory_freed.wait(1.0)
+                if task.cancel.is_set():
+                    raise HostError("cancelled", "stopped before it began")
+                self._memory_used += need
+            finally:
+                self._waiting_for_memory.remove(task)
+                self._memory_freed.notify_all()
         try:
             yield
         finally:

@@ -174,12 +174,52 @@ def test_results_that_wait_for_the_network_take_memory_too(fake: FakeHub, volunt
     assert (harness.finish().finished, len(begun), harness._memory_used) == (2, 2, 0)
 
 
+def test_a_large_task_gets_its_turn(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:
+    """It needs nearly all the memory. As long as small ones came in, there was never enough at one moment."""
+    order: list[str] = []
+    first_done = threading.Event()
+
+    def compute(task: _Task) -> SandboxResult:
+        order.append(task.grant.unit.args[0])
+        if task.grant.unit.args[0] == "0":
+            first_done.wait(20)
+        return honest(task.grant.unit)
+
+    small, large = Limits(memory_bytes=MIB, output_bytes=0), Limits(memory_bytes=200 * MIB, output_bytes=0)
+    kinds = [(0, small), (1, large), *((number, small) for number in range(2, 8))]
+    offers = [grant(number, limits=limits, args=[str(number)]) for number, limits in kinds]
+    fake.replies["leases"] = [fake.offer(offers[0]), fake.offer(offers[1]), fake.offer(*offers[2:])]
+    memory = memory_needed(large, len(b"kernel")) + 100 * MIB
+    harness = volunteer(compute, slots=8, memory_bytes=memory).start()
+    eventually(lambda: len(harness._tasks) == 8)
+    time.sleep(0.2)
+    assert order == ["0"], "the others fit next to it, but the large one was here before them"
+    first_done.set()
+    assert harness.finish().finished == 8
+    assert order[1] == "1"
+
+
 def test_it_asks_for_what_fits_next_to_each_other_with_everything_that_takes_memory(
     fake: FakeHub, volunteer: Callable[..., Volunteer]
 ) -> None:
     volunteer(slots=4, memory_bytes=2000 * MIB).start().finish()
     asked = [(heard.message["slots"], heard.message["memory_bytes"]) for heard in fake.named("leases")]
     assert asked[:2] == [(4, 500 * MIB), (1, 2000 * MIB)]
+
+
+def test_it_reckons_with_what_its_tasks_really_need(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:
+    """With the size of the kernel and the inputs, which it knows by then. Otherwise it gets more than fits side by side."""
+    data, done = b"x" * 40 * MIB, threading.Event()
+    fake.blobs[digest_bytes(data)] = data
+    limits = Limits(memory_bytes=MIB, output_bytes=0)
+    fake.replies["leases"] = [fake.offer(grant(files={"in/x": digest_bytes(data)}, limits=limits))]
+    harness = volunteer(until(done), slots=2, memory_bytes=1000 * MIB)
+    fake.usual["leases"] = lambda _: {"leases": [], "retry_after": 0, "waiting": {}, "drained": bool(harness.finished)}
+    harness.start()
+    left = 1000 * MIB - memory_needed(limits, len(b"kernel"), len(data))
+    eventually(lambda: left in [heard.message["memory_bytes"] for heard in fake.named("leases")])
+    done.set()
+    harness.finish()
 
 
 # --- what it signs --------------------------------------------------------------------------------------
