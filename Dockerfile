@@ -2,10 +2,8 @@
 #   docker run --rm -it -v csci:/data IMAGE work https://hub.example.org
 #   docker run -d -p 8765:8765 -v hub:/data IMAGE hub serve /data/hub --host 0.0.0.0
 FROM python:3.13-slim AS build
-COPY --from=ghcr.io/astral-sh/uv:0.11.32 /uv /bin/uv
-WORKDIR /src
-COPY . .
-RUN uv build --wheel --out-dir /dist
+COPY . /src
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /dist /src
 
 FROM python:3.13-slim
 COPY --from=build /dist /dist
