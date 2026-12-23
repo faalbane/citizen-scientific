@@ -1,0 +1,96 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "citizen-scientific"
+version = "0.1.0"
+description = "Folding@home for verifiable computational science: a task-DAG orchestrator and volunteer worker harness whose results anyone can check."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Citizen Scientific contributors" }]
+requires-python = ">=3.11"
+keywords = ["volunteer-computing", "distributed-computing", "reproducibility", "webassembly", "dag", "citizen-science"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering",
+  "Topic :: System :: Distributed Computing",
+  "Typing :: Typed",
+]
+# What a volunteer installs. Kept deliberately small: every dependency here runs on strangers' machines.
+dependencies = [
+  # Exact pin. The engine's fuel schedule is part of the result consensus (see docs/runtime.md),
+  # so a different version is a different runtime id, not a routine upgrade.
+  "wasmtime==51.0.0",
+  "cryptography>=43",
+  "httpx>=0.27",
+  "pydantic>=2.9",
+]
+
+[project.optional-dependencies]
+hub = ["fastapi>=0.115", "uvicorn>=0.32"]
+kernels = ["ziglang==0.17.1"]
+all = ["citizen-scientific[hub,kernels]"]
+
+[project.scripts]
+csci = "csci.cli:main"
+
+[dependency-groups]
+dev = [
+  "citizen-scientific[all]",
+  "hypothesis>=6.115",
+  "mypy>=1.13",
+  "pytest>=8.3",
+  "pytest-timeout>=2.3",
+  "ruff>=0.8",
+]
+
+[tool.uv.sources]
+citizen-scientific = { workspace = true }
+
+[tool.uv.workspace]
+members = ["."]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/csci"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "examples", "docs", "README.md", "LICENSE", "CHANGELOG.md", "CITATION.cff"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "C4", "SIM", "RUF", "PTH", "PL", "ASYNC", "DTZ"]
+ignore = [
+  "PLR0911", "PLR0912", "PLR0913", "PLR0915", # complexity counters: judged in review instead
+  "PLR2004",  # magic values: protocol constants are named where they matter
+  "S603", "S607", # subprocess: every call site uses a fixed argv, never a shell
+  "S101",    # asserts state internal invariants and narrow types; input validation always raises
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "S108", "S311", "PLC0415"]
+"examples/**" = ["INP001"]
+"src/csci/runtime/wasi.py" = ["PLR0917"] # parameter lists are fixed by the WASI specification
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["src/csci"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+timeout = 180
+markers = ["slow: runs real multi-process end-to-end scenarios"]

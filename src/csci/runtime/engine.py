@@ -1,0 +1,248 @@
+"""Run one unit in this process and return its deterministic outcome.
+
+This is the pure function at the centre of the project: ``(unit, files) -> outcome``. It performs no isolation
+beyond WebAssembly itself; :mod:`csci.runtime.sandbox` runs it in a locked-down child process.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from functools import cache
+from importlib import metadata
+from typing import Final
+
+import wasmtime
+from wasmtime import _ffi as wasmtime_ffi
+
+from csci.canonical import digest_bytes
+from csci.model import Outcome, Reason, Unit
+from csci.runtime import abi
+from csci.runtime.errors import HostError
+from csci.runtime.vfs import Budget, FileSystem, OutputLimitExceeded
+from csci.runtime.wasi import MODULE, SIGNATURES, GuestExit, GuestOutOfFuel, Wasi
+
+# Traps whose occurrence is defined by the WebAssembly specification. Anything else is about this host.
+_DETERMINISTIC_TRAPS: Final[dict[wasmtime.TrapCode, Reason]] = {
+    wasmtime.TrapCode.MEMORY_OUT_OF_BOUNDS: "trap:memory_out_of_bounds",
+    wasmtime.TrapCode.TABLE_OUT_OF_BOUNDS: "trap:table_out_of_bounds",
+    wasmtime.TrapCode.INDIRECT_CALL_TO_NULL: "trap:indirect_call_to_null",
+    wasmtime.TrapCode.BAD_SIGNATURE: "trap:bad_signature",
+    wasmtime.TrapCode.INTEGER_OVERFLOW: "trap:integer_overflow",
+    wasmtime.TrapCode.INTEGER_DIVISION_BY_ZERO: "trap:integer_division_by_zero",
+    wasmtime.TrapCode.BAD_CONVERSION_TO_INTEGER: "trap:bad_conversion_to_integer",
+    wasmtime.TrapCode.UNREACHABLE: "trap:unreachable",
+}
+# Messages of the store limiter, which fails for reasons fixed by the unit, unlike other instantiation errors.
+_LIMITER_MESSAGES: Final = ("exceeds memory limits", "exceeds table limits", "resource limit exceeded")
+
+
+@dataclass(frozen=True)
+class Execution:
+    """An outcome together with the bytes its output digests refer to."""
+
+    outcome: Outcome
+    outputs: dict[str, bytes]
+
+
+class _Verdict(Exception):
+    """A deterministic failure found before the guest started."""
+
+    def __init__(self, reason: Reason) -> None:
+        super().__init__(reason)
+        self.reason: Reason = reason
+
+
+@cache
+def check_engine_version() -> None:
+    installed = metadata.version("wasmtime")
+    if installed != abi.ENGINE_VERSION:
+        raise HostError(
+            "unsupported",
+            f"wasmtime {abi.ENGINE_VERSION} is required for runtime {abi.RUNTIME_ID}, but {installed} is installed",
+        )
+
+
+def make_engine(*, parallel_compilation: bool = True) -> wasmtime.Engine:
+    """The one engine configuration. Every feature is set explicitly so engine defaults can never matter."""
+    config = wasmtime.Config()
+    config.strategy = "cranelift"
+    config.cranelift_opt_level = "speed"
+    config.parallel_compilation = parallel_compilation
+    config.consume_fuel = True
+    # The engine rejects a WASM stack larger than its async stack, and the Python binding turns that rejection into
+    # a null pointer and later a segfault. Raise both; the setter exists in the C library but not in the binding.
+    set_async_stack_size = wasmtime_ffi.dll.wasmtime_config_async_stack_size_set
+    set_async_stack_size.argtypes = [ctypes.POINTER(wasmtime_ffi.wasm_config_t), ctypes.c_uint64]
+    set_async_stack_size.restype = None
+    set_async_stack_size(config.ptr(), abi.MAX_WASM_STACK)
+    config.max_wasm_stack = abi.MAX_WASM_STACK
+    # NaN bit patterns differ between CPU families; canonicalisation makes float results identical everywhere.
+    config.cranelift_nan_canonicalization = True
+
+    config.wasm_multi_value = True
+    config.wasm_bulk_memory = True
+    config.wasm_reference_types = True
+    config.wasm_simd = True
+
+    config.wasm_threads = False
+    config.shared_memory = False
+    config.wasm_relaxed_simd = False
+    config.wasm_memory64 = False
+    config.wasm_multi_memory = False
+    config.wasm_tail_call = False
+    config.wasm_exceptions = False
+    config.wasm_function_references = False
+    config.wasm_gc = False
+    config.wasm_stack_switching = False
+    config.wasm_wide_arithmetic = False
+    config.wasm_custom_page_sizes = False
+    config.wasm_component_model = False
+    return wasmtime.Engine(config)
+
+
+def _compile(engine: wasmtime.Engine, wasm: bytes) -> wasmtime.Module:
+    try:
+        wasmtime.Module.validate(engine, wasm)
+    except wasmtime.WasmtimeError as exc:
+        raise _Verdict("invalid_module") from exc
+    try:
+        return wasmtime.Module(engine, wasm)
+    except wasmtime.WasmtimeError as exc:  # valid, yet this host's compiler gave up
+        raise HostError("engine", f"compilation failed: {exc}") from exc
+
+
+def _check_interface(module: wasmtime.Module) -> None:
+    for item in module.imports:
+        signature = SIGNATURES.get(item.name or "") if item.module == MODULE else None
+        if signature is None or not isinstance(item.type, wasmtime.FuncType):
+            raise _Verdict("bad_import")
+        params = "".join({"i32": "i", "i64": "I"}.get(str(param), "?") for param in item.type.params)
+        results = [str(result) for result in item.type.results]
+        if params != signature or results != ([] if item.name == "proc_exit" else ["i32"]):
+            raise _Verdict("bad_import")
+    exports = {item.name: item.type for item in module.exports}
+    start = exports.get("_start")
+    if not isinstance(start, wasmtime.FuncType) or start.params or start.results:
+        raise _Verdict("bad_export")
+    if not isinstance(exports.get("memory"), wasmtime.MemoryType):
+        raise _Verdict("bad_export")
+
+
+def _run(unit: Unit, files: Mapping[str, bytes], wasm: bytes, engine: wasmtime.Engine) -> Execution:
+    limits = unit.limits
+    budget = Budget(limits.output_bytes)
+    fs = FileSystem(files, budget)
+    wasi = Wasi(["kernel", *unit.args], unit.env, fs, bytes.fromhex(unit.key.removeprefix("sha256:")))
+
+    store = wasmtime.Store(engine)
+    store.set_fuel(limits.fuel)
+    store.set_limits(
+        memory_size=limits.memory_bytes,
+        table_elements=abi.MAX_TABLE_ELEMENTS,
+        tables=abi.MAX_TABLES,
+        instances=1,
+        memories=1,
+    )
+
+    reason: Reason = "exit"
+    exit_code: int | None = None
+    fuel = 0
+    try:
+        module = _compile(engine, wasm)
+        _check_interface(module)
+        linker = wasmtime.Linker(engine)
+        wasi.define(linker)
+        try:
+            instance = linker.instantiate(store, module)
+        except wasmtime.WasmtimeError as exc:
+            if any(message in str(exc) for message in _LIMITER_MESSAGES):
+                raise _Verdict("memory_limit") from exc
+            raise HostError("engine", f"instantiation failed: {exc}") from exc
+        start = instance.exports(store)["_start"]
+        assert isinstance(start, wasmtime.Func)
+        start(store)
+        exit_code, fuel = 0, limits.fuel - store.get_fuel()
+    except GuestExit as exc:
+        exit_code, fuel = exc.code, limits.fuel - store.get_fuel()
+    except GuestOutOfFuel:
+        reason, fuel = "out_of_fuel", limits.fuel
+    except OutputLimitExceeded:
+        reason = "output_limit"
+    except _Verdict as exc:
+        reason = exc.reason
+    except wasmtime.Trap as exc:
+        code = exc.trap_code
+        if code == wasmtime.TrapCode.OUT_OF_FUEL:
+            reason, fuel = "out_of_fuel", limits.fuel
+        elif code == wasmtime.TrapCode.STACK_OVERFLOW:
+            raise HostError("stack_overflow", "the kernel recursed deeper than this machine allows") from exc
+        elif code in _DETERMINISTIC_TRAPS:
+            # The engine does not flush its fuel counter before every trapping instruction, so the count is not
+            # well defined here. Report zero rather than a number that merely looks precise.
+            reason = _DETERMINISTIC_TRAPS[code]
+        else:
+            raise HostError("engine", f"unexpected trap: {exc}") from exc
+    except wasmtime.WasmtimeError as exc:
+        raise HostError("engine", str(exc)) from exc
+
+    outputs = {"stdout": bytes(wasi.stdout), "stderr": bytes(wasi.stderr)}
+    ok = reason == "exit" and exit_code == 0
+    if ok:
+        produced = dict(fs.output_files())
+        if len(produced) > abi.MAX_OUTPUT_FILES:
+            ok, reason, exit_code, fuel = False, "output_limit", None, 0
+        else:
+            outputs |= produced
+    outcome = Outcome(
+        status="ok" if ok else "failed",
+        reason=reason,
+        exit_code=exit_code,
+        fuel=fuel,
+        outputs={name: digest_bytes(data) for name, data in sorted(outputs.items())},
+    )
+    return Execution(outcome, outputs)
+
+
+def execute(unit: Unit, wasm: bytes, files: Mapping[str, bytes], *, engine: wasmtime.Engine | None = None) -> Execution:
+    """Run ``unit`` here and now.
+
+    ``files`` maps every guest path in ``unit.files`` to its content. Raises :class:`HostError` when this machine
+    cannot produce a verdict; every other result, including a crashing kernel, is a deterministic outcome.
+    """
+    if unit.runtime != abi.RUNTIME_ID:
+        raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
+    check_engine_version()
+    if digest_bytes(wasm) != unit.kernel:
+        raise HostError("mismatch", "kernel bytes do not match the unit's kernel digest")
+    if files.keys() != unit.files.keys():
+        raise HostError("mismatch", "the supplied files are not the files the unit names")
+    for path, data in files.items():
+        if digest_bytes(data) != unit.files[path]:
+            raise HostError("mismatch", f"content of {path} does not match its digest")
+    return _on_big_stack(lambda: _run(unit, files, wasm, engine or make_engine()))
+
+
+def _on_big_stack(run: Callable[[], Execution]) -> Execution:
+    """Call ``run`` on a thread whose native stack is certainly larger than the engine's own limit."""
+    results: list[Execution] = []
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            results.append(run())
+        except BaseException as exc:
+            errors.append(exc)
+
+    previous = threading.stack_size(abi.THREAD_STACK)
+    try:
+        thread = threading.Thread(target=target, name="csci-guest")
+        thread.start()
+    finally:
+        threading.stack_size(previous)
+    thread.join()
+    if errors:
+        raise errors[0]
+    return results[0]
