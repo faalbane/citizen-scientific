@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="Volunteers lend their computers to science, and anybody can check the results.">
+  <title>Citizen Scientific</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a id="skip" href="#content">Skip to the content</a>
+
+  <header>
+    <a class="brand" href="#"><img src="/static/favicon.svg" alt="" width="24" height="24">Citizen Scientific</a>
+    <nav aria-label="Sections">
+      <a href="#computations">Computations</a>
+      <a href="#volunteers">Volunteers</a>
+      <a href="#log">Log</a>
+    </nav>
+  </header>
+
+  <div id="notices" role="status"></div>
+  <p id="announcement" class="unseen" aria-live="polite"></p>
+  <noscript>
+    <p class="notice">This page needs JavaScript. The same information is available as JSON, for example at
+      <a href="/v1/stats">/v1/stats</a> and <a href="/v1/runs">/v1/runs</a>.</p>
+  </noscript>
+
+  <main id="content" tabindex="-1">
+    <div id="home" hidden>
+      <section class="pair" aria-labelledby="hub-name">
+        <div>
+          <h1 id="hub-name">A csci hub</h1>
+          <p class="lead">Scientists describe computations as graphs of small programs, volunteers run them on their own
+            computers, and anybody can check every result.</p>
+          <p id="hub-facts" class="muted small"></p>
+        </div>
+        <div class="join">
+          <h2>Lend your computer to this hub</h2>
+          <div class="command">
+            <code id="join">csci work</code>
+            <button type="button" data-copy="join">Copy</button>
+          </div>
+          <p>This runs programs from the scientists on this hub, at the lowest priority, within the limits you set, and
+            in a sandbox that gives them no files and no network. Your results are public, under a name you choose.
+            Ctrl-C stops it.</p>
+        </div>
+      </section>
+
+      <section aria-label="In numbers">
+        <dl id="numbers"></dl>
+      </section>
+
+      <section id="computations" aria-labelledby="computations-title">
+        <h2 id="computations-title">Computations</h2>
+        <div id="runs"></div>
+      </section>
+
+      <div class="pair">
+        <section id="volunteers" aria-labelledby="volunteers-title">
+          <h2 id="volunteers-title">Volunteers</h2>
+          <p class="muted">Ranked by accepted results. Names are chosen freely and prove nothing about who somebody
+            is.</p>
+          <div id="people"></div>
+        </section>
+        <section id="log" aria-labelledby="log-title">
+          <h2 id="log-title">Public log</h2>
+          <p class="muted">Every submission, accepted result, audit and retraction is written down here, in order. Every
+            volunteer's program checks that this log only ever grows, so the hub cannot quietly change its history.</p>
+          <div id="retractions"></div>
+          <div id="entries"></div>
+          <h3>Current checkpoint</h3>
+          <p class="muted">The hub's signature under the whole log. It uses the common format for transparency logs, so
+            other tools can watch it too.</p>
+          <pre id="checkpoint" tabindex="0" aria-label="Current checkpoint"></pre>
+        </section>
+      </div>
+    </div>
+
+    <article id="run" hidden>
+      <p><a href="#"><span aria-hidden="true">←</span> All computations</a></p>
+      <div id="run-head"></div>
+      <div id="run-body" hidden>
+        <section aria-labelledby="tasks-title">
+          <h2 id="tasks-title">Tasks</h2>
+          <p id="hint" class="muted"></p>
+          <div class="tasks">
+            <div id="legend" role="group" aria-label="Show only tasks that are"></div>
+            <div class="graph">
+              <div id="picture">
+                <svg id="lines" aria-hidden="true"></svg>
+                <div id="bands"></div>
+              </div>
+              <details id="list">
+                <summary id="list-title">Tasks as a list</summary>
+                <div id="list-rows"></div>
+              </details>
+            </div>
+            <div id="task" role="region" aria-label="Selected task"></div>
+          </div>
+        </section>
+
+        <div class="pair outcome">
+          <section aria-labelledby="results-title">
+            <h2 id="results-title">Final results</h2>
+            <div id="results"></div>
+          </section>
+          <section aria-labelledby="evidence-title">
+            <h2 id="evidence-title">What the results rest on</h2>
+            <div id="evidence"></div>
+          </section>
+          <section aria-labelledby="contributors-title">
+            <h2 id="contributors-title">Contributors</h2>
+            <div id="contributors"></div>
+          </section>
+          <section aria-labelledby="background-title">
+            <h2 id="background-title">About this computation</h2>
+            <div id="background"></div>
+          </section>
+        </div>
+      </div>
+    </article>
+  </main>
+
+  <footer>
+    <p id="version"></p>
+    <p>Everything on this page comes from the hub's public interface, for example
+      <a href="/v1/stats">/v1/stats</a>, <a href="/v1/runs">/v1/runs</a> and
+      <a href="/v1/log/checkpoint">/v1/log/checkpoint</a>.</p>
+  </footer>
+
+  <div id="tip" hidden></div>
+</body>
+</html>

@@ -30,6 +30,16 @@ _EVIDENCE: Final = (
     "count(*) FILTER (WHERE EXISTS (SELECT 1 FROM audits a WHERE a.job = j.id AND a.priority >= 2)) AS doubted"
 )
 
+# Where a task stands, in one letter, so that a page can redraw thousands of tasks without fetching them all again. A task
+# is in progress (p) from the first time somebody takes it, also while it lies between two volunteers. Being checked (c)
+# means that the hub's own computer has to do something before the task can continue.
+_PROGRESS: Final = (
+    "CASE n.state WHEN 'waiting' THEN 'w' WHEN 'done' THEN 'd' WHEN 'failed' THEN 'f' WHEN 'skipped' THEN 's' "
+    "WHEN 'cancelled' THEN 'x' ELSE CASE WHEN j.state = 'review' THEN 'c' "
+    "WHEN EXISTS (SELECT 1 FROM votes v WHERE v.job = j.id AND v.verdict != 'void') THEN 'p' "
+    "WHEN EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.state = 'active') THEN 'p' ELSE 'w' END END"
+)
+
 
 def stats(hub: Hub) -> Json:
     with hub.db.read() as tx:
@@ -113,6 +123,11 @@ def run(hub: Hub, run_id: str) -> Json:
             item["state"]: item["n"]
             for item in tx.execute("SELECT state, count(*) AS n FROM nodes WHERE run = ? GROUP BY state", (run_id,))
         }
+        progress = tx.execute(
+            f"SELECT {_PROGRESS} FROM nodes n LEFT JOIN jobs j ON j.id = n.job WHERE n.run = ? ORDER BY n.seq",
+            (run_id,),
+        )
+        letters = "".join(item[0] for item in progress)
         evidence = tx.execute(
             f"SELECT {_EVIDENCE} FROM (SELECT DISTINCT j.id, j.mode, j.audited FROM nodes n JOIN jobs j ON j.id = n.job "
             "WHERE n.run = ? AND n.state = 'done') j",
@@ -133,6 +148,7 @@ def run(hub: Hub, run_id: str) -> Json:
             "manifest": row["manifest"],
             "log_index": row["log_index"],
             "states": states,
+            "progress": letters,
             "evidence": dict(evidence),
             "results": results,
         }
@@ -151,7 +167,10 @@ def nodes(hub: Hub, run_id: str, offset: int) -> Json:
     with hub.db.read() as tx:
         row = _known_run(tx, run_id)
         page = tx.execute(
-            "SELECT n.*, j.votes, j.state AS job_state, j.review, j.mode, j.receipt, j.audited, j.outcome, "
+            "SELECT n.*, j.state AS job_state, j.receipt, j.audited, j.outcome, "
+            f"{_PROGRESS} AS progress, "
+            "json_extract(n.spec, '$.policy.mode') AS mode, json_extract(n.spec, '$.policy.quorum') AS quorum, "
+            "(SELECT count(*) FROM votes v WHERE v.job = n.job AND v.verdict != 'void') AS votes, "
             "(SELECT count(*) FROM leases l WHERE l.job = n.job AND l.state = 'active') AS active "
             "FROM nodes n LEFT JOIN jobs j ON j.id = n.job WHERE n.run = ? AND n.seq >= ? ORDER BY n.seq LIMIT ?",
             (run_id, offset, PAGE),
@@ -169,9 +188,11 @@ def nodes(hub: Hub, run_id: str, offset: int) -> Json:
                     "height": node["height"],
                     "parents": [parent["parent"] for parent in parents],
                     "state": node["state"],
+                    "progress": node["progress"],
                     "detail": node["detail"],
                     "verification": node["mode"],
-                    "votes": node["votes"] or 0,
+                    "quorum": node["quorum"],
+                    "votes": node["votes"],
                     "active": node["active"],
                     "checking": node["job_state"] == "review",
                     "receipt": node["receipt"] if settled else None,
