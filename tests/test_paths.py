@@ -26,3 +26,19 @@ def test_every_system_keeps_its_customs(monkeypatch: pytest.MonkeyPatch, tmp_pat
     monkeypatch.setenv("CSCI_CACHE_DIR", str(tmp_path / "c"))
     assert on("linux") == on("darwin") == on("win32") == (tmp_path / "h", tmp_path / "c")
     assert paths.identity_file() == tmp_path / "h" / "identity.pem"
+
+
+def test_patience_with_files_that_others_have_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    refusals = [PermissionError("somebody has it open")] * 3
+
+    def action() -> str:
+        if refusals:
+            raise refusals.pop()
+        return "done"
+
+    monkeypatch.setattr(paths, "BUSY_SECONDS", 10.0)
+    assert paths.patiently(action) == "done"
+    refusals += [PermissionError("this is not ours")] * 1000
+    monkeypatch.setattr(paths, "BUSY_SECONDS", 0.05)
+    with pytest.raises(PermissionError, match="not ours"):
+        paths.patiently(action)

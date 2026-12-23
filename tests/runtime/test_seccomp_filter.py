@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import struct
 
 import pytest
 
 from csci.runtime import lockdown
 
-ALLOW, REFUSE, NO_SUCH_CALL, KILL = 0x7FFF_0000, 0x0005_0000 | 1, 0x0005_0000 | 38, 0x8000_0000
+ALLOW, KILL = 0x7FFF_0000, 0x8000_0000
+REFUSE, NO_SUCH_CALL = 0x0005_0000 | errno.EPERM, 0x0005_0000 | errno.ENOSYS  # 38, but only on Linux
 THREAD = 0x003D_0F00  # the flags glibc passes to clone for a new thread
 PROCESS = 0x0120_0011  # and for fork
 

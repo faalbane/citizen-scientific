@@ -26,6 +26,7 @@ from csci.evidence import (
 )
 from csci.hub.db import Database, row_or_none
 from csci.identity import Identity
+from csci.paths import patiently
 
 Entry = RunEntry | AcceptEntry | AuditEntry | RetractEntry
 
@@ -126,7 +127,7 @@ class TransparencyLog:
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-            partial.replace(self._file)
+            patiently(lambda: partial.replace(self._file))
             return note
 
     def _check_not_rolled_back(self) -> None:

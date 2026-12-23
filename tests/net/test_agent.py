@@ -196,11 +196,15 @@ def test_a_large_task_gets_its_turn(fake: FakeHub, volunteer: Callable[..., Volu
     memory = memory_needed(large, len(b"kernel")) + 100 * MIB
     harness = volunteer(compute, slots=8, memory_bytes=memory)
 
+    def the_large_one(_: object) -> object:
+        eventually(lambda: order, "the first one to start")
+        return fake.offer(offers[1])
+
     def the_small_ones(_: object) -> object:
         eventually(lambda: harness._waiting_for_memory, "the large one to stand in line")
         return fake.offer(*offers[2:])
 
-    fake.replies["leases"] = [fake.offer(offers[0]), fake.offer(offers[1]), the_small_ones]
+    fake.replies["leases"] = [fake.offer(offers[0]), the_large_one, the_small_ones]
     harness.start()
     eventually(lambda: len(harness._tasks) == 8)
     time.sleep(0.2)
@@ -649,7 +653,7 @@ def test_a_hub_that_rewrote_its_log_gets_no_more_results(
             raise LogTampered("two histories")
 
     monkeypatch.setattr("csci.worker.witness.Witness.update", update)
-    monkeypatch.setattr(agent_module, "WITNESS_SECONDS", 0)
+    monkeypatch.setattr(agent_module, "WITNESS_SECONDS", -1)  # always, even if the clock has not moved
     fake.replies["leases"] = [fake.offer(grant(0))]
     with pytest.raises(LogTampered):
         volunteer().start().finish()

@@ -16,6 +16,7 @@ from csci.checkpoint import Checkpoint, CheckpointError
 from csci.client import MAX_SMALL_BYTES, HubClient, HubRefused, HubUnreachable
 from csci.evidence import LogView
 from csci.merkle import EMPTY_ROOT, verify_consistency
+from csci.paths import patiently
 
 
 class LogTampered(Exception):
@@ -90,7 +91,7 @@ class Witness:
     def _remember(self, note: bytes, checkpoint: Checkpoint) -> None:
         partial = self._file.with_name(f"{self._file.name}.{secrets.token_hex(4)}")
         partial.write_bytes(note)
-        partial.replace(self._file)
+        patiently(lambda: partial.replace(self._file))
         self._note, self._seen = note, checkpoint
 
     def _accuse(self, note: bytes, current: Checkpoint) -> None:

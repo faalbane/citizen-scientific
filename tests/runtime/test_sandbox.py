@@ -159,10 +159,15 @@ os.kill(os.getpid(), 9)
     children = completed.stdout.split()
     assert children, completed.stderr
     deadline = time.monotonic() + 5
+
+    def is_there(pid: str) -> bool:
+        try:
+            return bool(Path(f"/proc/{pid}/cmdline").read_bytes())  # empty if it only waits to be collected
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
     try:
-        while any(
-            Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes() for pid in children
-        ):
+        while any(map(is_there, children)):
             assert time.monotonic() < deadline, "the sandbox process outlived its harness"
             time.sleep(0.05)
     finally:
@@ -289,8 +294,8 @@ def test_one_wrong_bit_in_the_compile_cache_changes_nothing(tmp_path: Path) -> N
       (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
       (memory (export "memory") 1)
       (data (i32.const 1024) "\\10\\04\\00\\00\\04\\00\\00\\00")
+      (data (i32.const 1040) "1234")
       (func (export "_start")
-        (i32.store (i32.const 1040) (i32.const 0x34333231))
         (drop (call $write (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 1032)))))
     """)
     kernel = marked + b"\0" + _leb(2**20 + 7) + b"\x06filler" + bytes(2**20)

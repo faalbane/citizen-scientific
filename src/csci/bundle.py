@@ -35,6 +35,7 @@ from csci.client import HubClient, printable
 from csci.dag import GraphError, Plan, plan
 from csci.evidence import AcceptEntry, parse_log_entry
 from csci.model import MAX_NODES, CertificatePolicy, Digest, IdentityId, Manifest, Model, NodeId, at_most
+from csci.paths import patiently
 from csci.worker.witness import current_checkpoint
 
 M = TypeVar("M", bound=Model)
@@ -344,7 +345,7 @@ def export_bundle(
                     for name, content in members.items()
                 ),
             )
-        unfinished.replace(output)
+        patiently(lambda: unfinished.replace(output))
     finally:
         unfinished.unlink(missing_ok=True)
 

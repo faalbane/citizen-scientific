@@ -33,6 +33,7 @@ from csci.hub.config import HubConfig
 from csci.hub.core import Hub
 from csci.identity import short_id
 from csci.model import Limits
+from csci.paths import patiently
 from csci.runtime.sandbox import memory_needed
 from csci.worker.platform import total_memory
 
@@ -394,7 +395,7 @@ def backup(args: argparse.Namespace, console: Console) -> int:
             _write_backup(directory, handle, target.parent, console)
             handle.flush()
             os.fsync(handle.fileno())
-        partial.replace(target)
+        patiently(lambda: partial.replace(target))
     except FileExistsError as exc:
         raise CliError(f"{partial} exists. Another backup is running, or one was interrupted; then delete it.") from exc
     except BaseException:

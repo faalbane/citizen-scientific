@@ -4,7 +4,28 @@ from __future__ import annotations
 
 import os
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
+
+_T = TypeVar("_T")
+
+# Windows refuses to replace or to move a file while anybody has it open, such as another csci or a virus scanner, and to open
+# one that is just being replaced. All of that passes within moments. Elsewhere, no permission means no permission.
+BUSY_SECONDS = 2.0 if os.name == "nt" else 0.0
+
+
+def patiently(action: Callable[[], _T]) -> _T:
+    """Open or replace a file that others use as well."""
+    deadline = time.monotonic() + BUSY_SECONDS
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(0.01)
 
 
 def _base(environment: str, unix: str, macos: str, windows: str, windows_default: str) -> Path:

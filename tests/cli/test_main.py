@@ -296,8 +296,9 @@ def test_the_module_is_the_command() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes")
-@pytest.mark.parametrize("command", [["--help"], ["status"], ["run", "nowhere.py"], ["nonsense"]])
-def test_a_reader_that_has_seen_enough(finished: RealHub, command: list[str]) -> None:
+@pytest.mark.parametrize("unbuffered", ["", "1"])
+@pytest.mark.parametrize("command", [["--help"], ["status"], ["run", "nowhere.py"], ["nonsense"], []])
+def test_a_reader_that_has_seen_enough(finished: RealHub, command: list[str], unbuffered: str) -> None:
     """As in ``csci status | head``. An exit status of 1 would mean a traceback, and 120 that Python could not flush."""
     reader, writer = os.pipe()
     os.close(reader)
@@ -307,7 +308,7 @@ def test_a_reader_that_has_seen_enough(finished: RealHub, command: list[str]) ->
                 [sys.executable, "-m", "csci", *command],
                 stdout=writer,
                 stderr=complaints,
-                env={**os.environ, "CSCI_HUB": finished.url},
+                env={**os.environ, "CSCI_HUB": finished.url, "PYTHONUNBUFFERED": unbuffered},
                 timeout=60,
                 check=False,
             )
@@ -316,6 +317,23 @@ def test_a_reader_that_has_seen_enough(finished: RealHub, command: list[str]) ->
             assert b"Broken" not in (result.stderr or b"")
     finally:
         os.close(writer)
+
+
+@needs_bash
+@pytest.mark.parametrize("closed", [">&-", "2>&-", ">&- 2>&-", "<&- >&- 2>&-"])
+def test_outputs_that_are_closed(closed: str) -> None:
+    """Some programs start others like this. ``None`` has no ``flush``, and the result was a traceback."""
+    for command, status in ("--version", 0), ("nonsense", 2), ("run nowhere.py", 2):
+        result = shell(f"$PYTHON -m csci {command} {closed}")
+        assert (result.returncode, "Traceback" in result.stderr) == (status, False)
+
+
+@needs_bash
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs a device that is always full")
+def test_a_full_disk() -> None:
+    for command in "--help > /dev/full", "nonsense 2> /dev/full", "run nowhere.py 2> /dev/full":
+        result = shell(f"$PYTHON -m csci {command}")
+        assert (result.returncode, result.stderr) == (2, "")
 
 
 @needs_bash

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Final, Self
 
 from csci.canonical import digest_bytes, digest_hex, is_digest
+from csci.paths import patiently
 
 ABANDONED_SECONDS: Final = 24 * 3600
 BLOCK_BYTES = 4096
@@ -74,15 +75,18 @@ class BlobWriter:
             os.fsync(self._handle.fileno())
         self._handle.close()
         self._target.parent.mkdir(exist_ok=True)
+        patiently(self._put_in_place)
+        if self._durable:
+            _sync_directory(self._target.parent)  # the name, too, has to survive a power cut
+            _sync_directory(self._target.parent.parent)
+
+    def _put_in_place(self) -> None:
         try:
             self._partial.replace(self._target)
         except PermissionError:
             # Windows does not replace a file that somebody is reading. But then it is there, and its name says what is in it.
             if not self._target.is_file():
                 raise
-        if self._durable:
-            _sync_directory(self._target.parent)  # the name, too, has to survive a power cut
-            _sync_directory(self._target.parent.parent)
 
     def __enter__(self) -> Self:
         return self

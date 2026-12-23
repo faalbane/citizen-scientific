@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,19 @@ def test_first_contact_pins_the_key(fake: FakeHub, tmp_path: Path) -> None:
     with pytest.raises(HubKeyChanged, match=r"remove the old key from .*known\.json"):
         Network(impostor).client(tmp_path).info()
     assert known.get(URL) == fake.key.id
+
+
+def test_commands_that_get_to_know_a_hub_at_the_same_moment(tmp_path: Path) -> None:
+    """Windows does not replace a file that somebody is reading. The demo submits two computations at once, and one failed."""
+    known = KnownHubs(tmp_path / "known.json")
+
+    def meet(_: int) -> str | None:
+        known.pin(URL, "the key")
+        return known.get(URL)
+
+    with ThreadPoolExecutor(4) as pool:
+        assert set(pool.map(meet, range(100))) == {"the key"}
+    assert [path.name for path in tmp_path.iterdir()] == ["known.json"]
 
 
 def test_an_impostor_with_the_hubs_words_but_not_its_key(fake: FakeHub, tmp_path: Path) -> None:

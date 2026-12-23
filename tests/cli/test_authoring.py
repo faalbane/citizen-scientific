@@ -62,7 +62,8 @@ def test_names_that_this_computer_cannot_tell_apart(tmp_path: Path) -> None:
         OutputFile("density", name, store.put(name.encode()), len(name))
         for name in ("out/J.txt", "out/j.txt", "stdout")
     ]
-    assert len(save(store, files, tmp_path / "linux")) == 3 or sys.platform != "linux"
+    if sys.platform == "linux":
+        assert len(save(store, files, tmp_path / "here")) == 3
     (tmp_path / "elsewhere" / "density" / "out").mkdir(parents=True)
     (tmp_path / "elsewhere" / "density" / "out" / "J.txt").symlink_to("j.txt")
     with pytest.raises(

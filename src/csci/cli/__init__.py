@@ -10,6 +10,7 @@ import io
 import os
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from csci.cli.console import Console
 from csci.cli.errors import EXPLAINED, INTERRUPTED, TROUBLE, CliError, explain
@@ -19,19 +20,32 @@ from csci.cli.signals import TERMINATE, handling, raise_interrupt
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command and return its exit status."""
+    _open_what_is_closed()
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="replace")  # somebody's name may not exist in this terminal's character set
     try:
         status = _run(list(sys.argv[1:] if argv is None else argv))
-        sys.stdout.flush()
+        for stream in (sys.stdout, sys.stderr):  # argparse does not mind if nobody hears its complaints
+            stream.flush()
         return status
-    except BrokenPipeError:
-        # Whoever was reading, such as `head`, has seen enough. Python would complain when it flushes the rest at exit.
+    except OSError:
+        # Whoever was reading, such as `head`, has seen enough, or the disk is full. Python would complain when it flushes
+        # the rest at exit.
         nowhere = os.open(os.devnull, os.O_WRONLY)
         for stream in (sys.stdout, sys.stderr):
             os.dup2(nowhere, stream.fileno())
         return TROUBLE
+
+
+def _open_what_is_closed() -> None:
+    """Give Python the standard streams it does not have because whoever started us closed them, as in ``csci … >&-``.
+
+    In this order, because each gets the lowest number that is free. Otherwise it would go to the next file we open.
+    """
+    for name, mode in (("stdin", "r"), ("stdout", "w"), ("stderr", "w")):
+        if getattr(sys, name) is None:
+            setattr(sys, name, Path(os.devnull).open(mode, encoding="utf-8"))  # noqa: SIM115 (it stays open)
 
 
 def _run(arguments: list[str]) -> int:

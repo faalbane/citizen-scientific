@@ -26,6 +26,7 @@ from csci.blobs import BlobStore, BlobTooLarge
 from csci.canonical import CanonicalError, digest_bytes, digest_hex, parse_json
 from csci.identity import Identity, short_id
 from csci.model import Model
+from csci.paths import patiently
 from csci.protocol import HubInfo
 from csci.text import is_plain, made_plain
 from csci.transport import H_HUB_SIGNATURE, H_NONCE, Question, body_hash, new_nonce, sign_request, verify_response
@@ -84,7 +85,8 @@ class KnownHubs:
 
     def _load(self) -> dict[str, str]:
         try:
-            return {str(url): str(key) for url, key in json.loads(self._path.read_text(encoding="utf-8")).items()}
+            text = patiently(lambda: self._path.read_text(encoding="utf-8"))
+            return {str(url): str(key) for url, key in json.loads(text).items()}
         except FileNotFoundError:
             return {}
         except (ValueError, AttributeError) as exc:
@@ -97,8 +99,11 @@ class KnownHubs:
     def pin(self, url: str, hub: str) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         partial = self._path.with_name(f"{self._path.name}.{secrets.token_hex(4)}")
-        partial.write_text(json.dumps({**self._load(), url: hub}, indent=2, sort_keys=True), encoding="utf-8")
-        partial.replace(self._path)
+        try:
+            partial.write_text(json.dumps({**self._load(), url: hub}, indent=2, sort_keys=True), encoding="utf-8")
+            patiently(lambda: partial.replace(self._path))
+        finally:
+            partial.unlink(missing_ok=True)
 
     @property
     def path(self) -> Path:
