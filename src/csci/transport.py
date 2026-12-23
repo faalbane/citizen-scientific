@@ -1,8 +1,8 @@
 """Signed HTTP requests and responses.
 
-Requests are signed by the caller's key, so there are no passwords or tokens to leak. Responses are signed by the hub over
-the caller's nonce: pinning a hub's public key means nothing unless the server on the other end proves, every time, that it
-holds the private one. TLS is still recommended for privacy, but authenticity does not depend on it.
+Requests are signed by the caller's key, so there are no passwords or tokens to leak. Responses are signed by the hub
+over the caller's nonce: pinning a hub's public key means nothing unless the server on the other end proves, every time,
+that it holds the private one. TLS is still recommended for privacy, but authenticity does not depend on it.
 """
 
 from __future__ import annotations

@@ -73,7 +73,7 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "C4", "SIM", "RUF", "PTH", "PL", "ASYNC", "DTZ"]
 ignore = [
-  "PLR0911", "PLR0912", "PLR0913", "PLR0915", # complexity counters: judged in review instead
+  "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917", # complexity counters: judged in review instead
   "PLR2004",  # magic values: protocol constants are named where they matter
   "S603", "S607", # subprocess: every call site uses a fixed argv, never a shell
   "S101",    # asserts state internal invariants and narrow types; input validation always raises
@@ -82,7 +82,6 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S105", "S106", "S108", "S311", "PLC0415"]
 "examples/**" = ["INP001"]
-"src/csci/runtime/wasi.py" = ["PLR0917"] # parameter lists are fixed by the WASI specification
 
 [tool.mypy]
 strict = true
