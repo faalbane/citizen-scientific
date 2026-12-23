@@ -494,7 +494,7 @@ class Hub:
         if outcome.fuel > unit.limits.fuel:
             raise HubError("the outcome claims more fuel than the task allows")
         if isinstance(policy, CertificatePolicy):
-            if outcome.status == "ok" and outcome.certified(policy.outputs) != outcome:
+            if outcome.certified(policy.outputs) != outcome:
                 raise HubError("a certificate result must contain exactly the certified outputs")
         elif not {"stdout", "stderr"} <= outcome.outputs.keys():
             raise HubError("the outcome must list stdout and stderr")
@@ -820,6 +820,21 @@ class Hub:
                 return
             tx.execute("UPDATE votes SET verdict = 'refuted' WHERE id = ?", (claim.vote,))
             self._reopen(tx, review.job)
+
+    def contradicts_volunteers(self, review: Review, outcome: Outcome) -> bool:
+        """Whether recording this outcome would declare somebody's result wrong."""
+        with self.db.read() as tx:
+            if review.kind == "background":
+                job = self._job(tx, review.job)
+                return Outcome.from_wire(parse_json(job["outcome"])).digest != outcome.digest
+            others = "SELECT 1 FROM votes WHERE job = ? AND verdict = 'pending' AND outcome_key != ? LIMIT 1"
+            return row_or_none(tx.execute(others, (review.job, outcome.digest))) is not None
+
+    def undecidable(self, review: Review, detail: str) -> None:
+        """The task itself is broken: even an honest execution cannot satisfy its policy."""
+        with self.db.write() as tx:
+            if self._job(tx, review.job)["state"] == "review":
+                self._fail(tx, review.job, detail)
 
     def unit_executed(self, review: Review, outcome: Outcome) -> None:
         """Record what this machine got when it ran the unit itself. Its word is final.

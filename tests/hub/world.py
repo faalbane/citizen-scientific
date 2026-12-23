@@ -109,7 +109,7 @@ class World:
 
     def answer_with(self, who: Identity, grant: LeaseGrant, outcome: Outcome, outputs: list[bytes]) -> VoteReply:
         if isinstance(grant.policy, CertificatePolicy):
-            outcome = outcome.certified(grant.policy.outputs) or outcome
+            outcome = outcome.certified(grant.policy.outputs)
         for data in outputs:
             assert len(data) <= self.hub.upload_allowance(who.id, grant.lease, digest_bytes(data))
             self.hub.uploaded(grant.lease, self.hub.blobs.put(data), len(data))
@@ -162,7 +162,7 @@ class World:
                 for data in outputs:
                     self.hub.blobs.put(data)
                 if isinstance(review.policy, CertificatePolicy):
-                    outcome = outcome.certified(review.policy.outputs) or outcome
+                    outcome = outcome.certified(review.policy.outputs)
                 self.hub.unit_executed(review, outcome)
         return done
 

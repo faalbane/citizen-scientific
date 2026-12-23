@@ -12,6 +12,7 @@ import os
 import secrets
 from collections.abc import Collection, Iterable, Iterator
 from pathlib import Path
+from typing import IO
 
 from csci.canonical import digest_bytes, digest_hex
 
@@ -33,6 +34,26 @@ class BlobMissing(BlobError, KeyError):
 
     def __str__(self) -> str:
         return f"blob {self.args[0]} is not stored here"
+
+
+class BlobWriter:
+    """Receives a blob piece by piece, hashing and counting as it goes."""
+
+    def __init__(self, handle: IO[bytes], max_bytes: int) -> None:
+        self._handle = handle
+        self._max_bytes = max_bytes
+        self._hasher = hashlib.sha256()
+        self.size = 0
+
+    def write(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        if self.size > self._max_bytes:  # counted as it arrives; a declared length proves nothing
+            raise BlobTooLarge(f"blob is larger than {self._max_bytes} bytes")
+        self._hasher.update(chunk)
+        self._handle.write(chunk)
+
+    def digest(self) -> str:
+        return "sha256:" + self._hasher.hexdigest()
 
 
 class BlobStore:
@@ -63,20 +84,16 @@ class BlobStore:
             self.put_stream([data], digest, len(data))
         return digest
 
-    def put_stream(self, chunks: Iterable[bytes], digest: str, max_bytes: int) -> int:
-        """Store a stream that claims to be ``digest``. Nothing becomes visible unless it really is."""
+    @contextlib.contextmanager
+    def writer(self, digest: str, max_bytes: int) -> Iterator[BlobWriter]:
+        """Store bytes that claim to be ``digest``. Nothing becomes visible unless the block ends and they really are."""
         target = self.path(digest)
         partial = self._incoming / secrets.token_hex(16)
-        hasher, size = hashlib.sha256(), 0
         try:
             with partial.open("xb") as handle:
-                for chunk in chunks:
-                    size += len(chunk)
-                    if size > max_bytes:  # counted as it arrives; a declared length proves nothing
-                        raise BlobTooLarge(f"blob is larger than {max_bytes} bytes")
-                    hasher.update(chunk)
-                    handle.write(chunk)
-                if "sha256:" + hasher.hexdigest() != digest:
+                writer = BlobWriter(handle, max_bytes)
+                yield writer
+                if writer.digest() != digest:
                     raise BlobMismatch(f"content does not match {digest}")
                 if self._durable:
                     handle.flush()
@@ -85,7 +102,12 @@ class BlobStore:
             partial.replace(target)
         finally:
             partial.unlink(missing_ok=True)
-        return size
+
+    def put_stream(self, chunks: Iterable[bytes], digest: str, max_bytes: int) -> int:
+        with self.writer(digest, max_bytes) as writer:
+            for chunk in chunks:
+                writer.write(chunk)
+        return writer.size
 
     def get(self, digest: str) -> bytes:
         """Read a blob and check it. Disks corrupt data and other programs touch files."""

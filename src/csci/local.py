@@ -35,11 +35,16 @@ class NodeResult:
 
 
 def execute_unit(
-    unit: Unit, blobs: BlobStore, *, wall_seconds: float, cancel: threading.Event | None = None
+    unit: Unit,
+    blobs: BlobStore,
+    *,
+    wall_seconds: float,
+    cancel: threading.Event | None = None,
+    cache: sandbox.CompileCache | None = None,
 ) -> sandbox.SandboxResult:
     """Run ``unit`` in the sandbox with inputs from ``blobs`` and store its outputs there."""
     files = {path: blobs.get(digest) for path, digest in unit.files.items()}
-    result = sandbox.run(unit, blobs.get(unit.kernel), files, wall_seconds=wall_seconds, cancel=cancel)
+    result = sandbox.run(unit, blobs.get(unit.kernel), files, wall_seconds=wall_seconds, cancel=cancel, cache=cache)
     for data in result.execution.outputs.values():
         blobs.put(data)
     return result
@@ -58,12 +63,11 @@ def _run_node(node: Node, unit: Unit, blobs: BlobStore, wall_seconds: float, can
         if outcome.status != "ok":
             return NodeResult(node.id, "failed", describe_failure(outcome), unit, outcome, seconds)
         if isinstance(node.policy, CertificatePolicy):
-            certified = outcome.certified(node.policy.outputs)
-            if certified is None:
-                missing = next(name for name in node.policy.outputs if name not in outcome.outputs)
-                return NodeResult(node.id, "failed", f"did not produce {missing!r}", unit, outcome, seconds)
-            outcome = certified
-            check_unit = checker_unit(unit, node.policy, certified, secrets.token_hex(32))
+            outcome = outcome.certified(node.policy.outputs)
+            if outcome.status != "ok":
+                expected = ", ".join(node.policy.outputs)
+                return NodeResult(node.id, "failed", f"did not produce {expected}", unit, outcome, seconds)
+            check_unit = checker_unit(unit, node.policy, outcome, secrets.token_hex(32))
             check = execute_unit(check_unit, blobs, wall_seconds=wall_seconds, cancel=cancel)
             verdict = check.execution.outcome
             if verdict.status != "ok":

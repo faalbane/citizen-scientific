@@ -114,7 +114,6 @@ def test_resolve_and_checker() -> None:
         resolve(node, result.manifest.runtime, {"first": outcome(stdout="L")})
     assert isinstance(node.policy, CertificatePolicy)
     certified = outcome(out__b="B", out__unchecked="?", stdout="S").certified(node.policy.outputs)
-    assert certified is not None
     checker = checker_unit(two, node.policy, certified, "c0ffee")
     assert checker.env == {"CSCI_CHALLENGE": "c0ffee"}
     assert checker_unit(two, node.policy, certified, "other").key != checker.key
@@ -136,11 +135,12 @@ def test_only_certified_outputs_can_be_used() -> None:
 
 def test_certified_outcomes_drop_everything_unchecked() -> None:
     claimed = outcome(out__a="A", stdout="energy -99", stderr="").certified(["out/a"])
-    assert claimed is not None
     assert (claimed.fuel, claimed.outputs) == (0, {"out/a": digest_bytes(b"A")})
-    assert outcome(stdout="x").certified(["out/a"]) is None
+    assert claimed.certified(["out/a"]) == claimed
+    incomplete = outcome(stdout="x").certified(["out/a"])
+    assert (incomplete.status, incomplete.reason, set(incomplete.outputs)) == ("failed", "missing_output", {"stdout"})
     failed = Outcome(status="failed", reason="exit", exit_code=1, fuel=1, outputs={"stdout": D})
-    assert failed.certified(["stdout"]) is None
+    assert failed.certified(["stdout"]) == failed
 
 
 def test_sdk_mistakes_are_explained() -> None:

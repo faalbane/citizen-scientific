@@ -36,7 +36,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-hub = ["fastapi>=0.115", "uvicorn>=0.32"]
+hub = ["starlette>=0.41", "uvicorn>=0.32"]
 kernels = ["ziglang==0.17.1"]
 all = ["citizen-scientific[hub,kernels]"]
 
@@ -77,6 +77,7 @@ ignore = [
   "PLR2004",  # magic values: protocol constants are named where they matter
   "S603", "S607", # subprocess: every call site uses a fixed argv, never a shell
   "S101",    # asserts state internal invariants and narrow types; input validation always raises
+  "SIM905",  # word lists read better as text
   "S608",    # SQL is only ever assembled from constants in this package; every value is a bound parameter
 ]
 

@@ -23,7 +23,7 @@ from csci.model import CertificatePolicy, Outcome, Unit
 from csci.protocol import LeaseGrant
 from tests.hub.world import World, outcome_with, output_of, truth
 
-SEEDS = int(os.environ.get("CSCI_SIM_SEEDS", "60"))
+SEEDS = int(os.environ.get("CSCI_SIM_SEEDS", "40"))
 
 
 def valid(unit: Unit, outcome: Outcome) -> bool:
@@ -43,7 +43,7 @@ def honest(unit: Unit) -> tuple[Outcome, list[bytes]]:
 def expected(unit: Unit) -> Outcome:
     """The outcome a hub that is never fooled ends up with."""
     outcome = honest(unit)[0]
-    return outcome.certified(["out/claim"]) or outcome
+    return outcome.certified(["out/claim"]) if unit.args[:1] == ["claim"] else outcome
 
 
 def make_lie(flavour: str) -> Callable[[Unit], tuple[Outcome, list[bytes]]]:

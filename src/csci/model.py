@@ -174,6 +174,7 @@ Reason = Literal[
     "bad_import",
     "bad_export",
     "null_write",
+    "missing_output",
     "trap:memory_out_of_bounds",
     "trap:table_out_of_bounds",
     "trap:indirect_call_to_null",
@@ -210,15 +211,20 @@ class Outcome(Model):
     def digest(self) -> str:
         return digest_object("outcome", self.to_wire())
 
-    def certified(self, names: Iterable[str]) -> Outcome | None:
-        """The part of a successful outcome that a checker can vouch for, or None if a named output is missing.
+    def certified(self, names: Iterable[str]) -> Outcome:
+        """This outcome as it is reported under a certificate policy that vouches for ``names``.
 
         Only the outputs the policy names survive. Fuel is zeroed and everything else dropped, because a checker that
-        never looks at them cannot stop a volunteer from planting a false number there.
+        never looks at them cannot stop a volunteer from planting a false number there. A success that lacks a named
+        output is a failure; a failure stays what it is.
         """
-        if self.status != "ok" or not all(name in self.outputs for name in names):
-            return None
-        kept = {name: self.outputs[name] for name in names}
+        if self.status != "ok":
+            return self
+        wanted = set(names)
+        if not wanted <= self.outputs.keys():
+            streams = {name: digest for name, digest in self.outputs.items() if name in ("stdout", "stderr")}
+            return Outcome(status="failed", reason="missing_output", exit_code=None, fuel=0, outputs=streams)
+        kept = {name: self.outputs[name] for name in sorted(wanted)}
         return Outcome(status="ok", reason="exit", exit_code=0, fuel=0, outputs=kept)
 
 
