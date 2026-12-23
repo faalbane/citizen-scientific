@@ -72,7 +72,7 @@ def test_creating_a_hub(cli: Cli, tmp_path: Path, home: Path) -> None:
     assert (again.status, again.err) == (2, f"csci: {tmp_path / 'hub'} is not empty\n")
 
 
-@pytest.mark.parametrize(("gib", "largest_mib"), [(0.5, 256), (1, 512), (2, 1024), (4, 2048), (64, 2048)])
+@pytest.mark.parametrize(("gib", "largest_mib"), [(0.5, 128), (1, 512), (2, 1024), (4, 2048), (64, 2048)])
 def test_a_new_hub_accepts_what_its_computer_can_check(
     cli: Cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gib: float, largest_mib: int
 ) -> None:

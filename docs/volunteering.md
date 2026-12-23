@@ -18,8 +18,8 @@ Ctrl-Z pauses everything until you type `fg`.
 | Option | Default | |
 |---|---|---|
 | `--cores N` | half of them | tasks to run at the same time |
-| `--memory SIZE` | a quarter of yours | for all tasks together. Each needs 220 MiB more than its author allows it, or 650 MiB if it runs Python |
-| `--disk SIZE` | 2 GiB | for the files of all running tasks, at most half of it, and those kept for later ones |
+| `--memory SIZE` | a quarter of yours, at least 1 GiB | for all tasks together. Each needs 220 MiB more than its author allows it, or 650 MiB if it runs Python |
+| `--disk SIZE` | 2 GiB | for the files of all running tasks, at most half of it, and those kept for later ones. If you run `csci work` for several hubs at once, for each of them |
 | `--max-task-time TIME` | 6 hours | give a task back if it takes longer |
 | `--name NAME` | a random one | shown on the hub's public pages |
 | `--tasks N` | no limit | stop after that many |

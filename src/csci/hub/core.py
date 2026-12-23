@@ -190,6 +190,8 @@ class Hub(Decisions):
         most = self.config.max_leases_per_worker
         if self._is_established(worker):
             limit = most if worker["approved"] else min(4 + worker["accepted"] // 4, most)
+            if self._returned_too_many(worker) > 0:
+                limit = 1  # or every pause would buy another handful to choose from
             return int(limit - held.fetchone()[0])
         limit = int(self.config.max_leases_per_newcomer - held.fetchone()[0])
         newcomer = "NOT w.approved AND w.streak < :probation"
@@ -420,10 +422,12 @@ class Hub(Decisions):
         computation. Nobody gets there by switching off a computer: twice everything a volunteer may hold is fine.
         """
         tx.execute("UPDATE workers SET returned = returned + 1 WHERE id = ?", (worker,))
-        returned = tx.execute("SELECT returned FROM workers WHERE id = ?", (worker,)).fetchone()["returned"]
-        excess = returned - 2 * self.config.max_leases_per_worker
-        if excess > 0:
+        row = tx.execute("SELECT returned FROM workers WHERE id = ?", (worker,)).fetchone()
+        if (excess := self._returned_too_many(row)) > 0:
             self._pause(tx, worker, excess)
+
+    def _returned_too_many(self, worker: sqlite3.Row) -> int:
+        return int(worker["returned"]) - 2 * self.config.max_leases_per_worker
 
     # --- results ---------------------------------------------------------------------------------------
 

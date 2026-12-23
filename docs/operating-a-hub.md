@@ -49,9 +49,8 @@ Tasks that are too big for it are refused when a graph is submitted. In `hub.tom
 * `audit_rate`: the share of established volunteers' results that is executed again;
 * `idle_audits`: whether to use spare time for more. Turn it off if you pay by the processor second.
 
-If `csci hub status` shows more and more audits waiting, the referee does not keep up. Then false results are found later, and
-once a thousand random audits wait, each new one takes the place of another. Give the referee more cores, or let it catch up
-when there is less to do.
+If `csci hub status` shows more and more audits waiting, the referee does not keep up, and false results are found later. Give it
+more cores, or let it catch up when there is less to do.
 
 A new hub has only newcomers, whose results all need checking. If you know some of your volunteers, speed things up with
 `csci hub approve /srv/csci ID`. Results on which approved volunteers agree are accepted at once, even if they share a network.

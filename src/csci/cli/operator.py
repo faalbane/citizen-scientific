@@ -137,7 +137,7 @@ def init(args: argparse.Namespace, console: Console) -> int:
 
 def _referee_memory(available: int) -> int:
     """The largest tasks that a computer with this much memory can execute again, and still do something else."""
-    sizes = [2048, 1024, 512, 256]
+    sizes = [2048, 1024, 512, 256, 128, 64]
     fitting = [size for size in sizes if memory_needed(Limits(memory_bytes=size * 2**20)) <= available * 3 / 4]
     return (fitting or sizes[-1:])[0] * 2**20
 

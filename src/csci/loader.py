@@ -16,7 +16,9 @@ from __future__ import annotations
 import inspect
 import runpy
 import sys
-from collections.abc import Mapping
+import types
+import typing
+from collections.abc import Callable, Mapping
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -27,14 +29,28 @@ class LoadError(Exception):
     """The file does not define a usable graph."""
 
 
-def _convert(name: str, text: str, default: object) -> object:
-    if isinstance(default, bool):
+def _kind(parameter: inspect.Parameter) -> object:
+    """What a parameter takes: the type of its default or, if there is none or it is None, what its annotation says."""
+    if parameter.default not in (None, inspect.Parameter.empty):
+        return type(parameter.default)
+    annotation = parameter.annotation
+    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+        choices = [choice for choice in typing.get_args(annotation) if choice is not types.NoneType]
+        annotation = choices[0] if len(choices) == 1 else annotation
+    return str if annotation is inspect.Parameter.empty else annotation
+
+
+def _convert(name: str, text: str, parameter: inspect.Parameter) -> object:
+    kind = _kind(parameter)
+    if kind is str:
+        return text
+    if kind is bool:
         if text.lower() in {"1", "true", "yes"}:
             return True
         if text.lower() in {"0", "false", "no"}:
             return False
         raise LoadError(f"parameter {name!r} must be true or false, not {text!r}")
-    if isinstance(default, int):
+    if kind is int:
         try:
             number = Decimal(text)  # exact, and understands 1e9 and 1_000
         except InvalidOperation:
@@ -42,15 +58,13 @@ def _convert(name: str, text: str, default: object) -> object:
         if number.is_finite() and number == number.to_integral_value():
             return int(number)
         raise LoadError(f"parameter {name!r} must be a whole number, not {text!r}")
-    if isinstance(default, float):
+    if kind is float:
         try:
             return float(text)
         except ValueError:
             raise LoadError(f"parameter {name!r} must be a number, not {text!r}") from None
-    if default in (None, inspect.Parameter.empty) or isinstance(default, str):
-        return text
     raise LoadError(
-        f"parameter {name!r} has the default {default!r}. Only text, numbers and true or false can be given with -p"
+        f"parameter `{parameter}` cannot be given with -p. That is only possible for text, numbers and true or false"
     )
 
 
@@ -76,6 +90,13 @@ def example_path(name: str) -> Path:
     raise LoadError(f"there is no example called {name!r}")
 
 
+def _parameters(function: Callable[..., object]) -> Mapping[str, inspect.Parameter]:
+    try:
+        return inspect.signature(function, eval_str=True).parameters
+    except Exception:  # an annotation is text that only a type checker understands
+        return inspect.signature(function).parameters
+
+
 def load_graph(path: Path, params: Mapping[str, str] | None = None) -> Graph:
     """Run the graph file at ``path`` and return its graph."""
     given = dict(params or {})
@@ -87,12 +108,12 @@ def load_graph(path: Path, params: Mapping[str, str] | None = None) -> Graph:
     try:
         found = runpy.run_path(str(path), run_name="csci_graph").get("graph")
         if callable(found) and not isinstance(found, Graph):
-            parameters = inspect.signature(found).parameters
+            parameters = _parameters(found)
             unknown = sorted(set(given) - set(parameters))
             if unknown:
                 known = ", ".join(parameters) or "none"
                 raise LoadError(f"{path} has no parameter {unknown[0]!r}; it has: {known}")
-            values = {name: _convert(name, text, parameters[name].default) for name, text in given.items()}
+            values = {name: _convert(name, text, parameters[name]) for name, text in given.items()}
             try:
                 found = found(**values)
             except ValueError as exc:  # includes failed validation of limits, names and paths

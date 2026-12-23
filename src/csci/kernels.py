@@ -54,6 +54,8 @@ def build(sources: Sequence[Path], output: Path, extra_flags: Sequence[str] = ()
     for source in sources:
         if not source.is_file():
             raise BuildError(f"{source} does not exist")
+        if output.exists() and output.samefile(source):
+            raise BuildError(f"{output} is one of the source files. Name another one for the kernel")
     # Compile from inside the source directory with relative names, so absolute paths cannot reach the output.
     root = sources[0].resolve().parent
     try:

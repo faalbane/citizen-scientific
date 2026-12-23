@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from csci import Graph, Limits, quorum
-from csci.hub import core, decisions, queries
+from csci.hub import core, queries
 from csci.hub.server import Service
 from csci.identity import Identity
 from csci.model import Outcome, Unit
@@ -131,26 +131,27 @@ def test_nobody_is_called_a_liar_without_a_reason(tmp_path: Path) -> None:
     assert world.rows("SELECT max(priority) FROM audits") == [(1.0,)]
 
 
-def test_audits_that_are_owed_do_not_push_out_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """While many results of newcomers waited for their audit, nothing that established volunteers agreed on was audited.
-
-    And with many of these waiting, everybody could see that nothing would be added, so that lying was safe.
-    """
-    monkeypatch.setattr(decisions, "AUDIT_QUEUE_LIMIT", 20)
+def test_a_long_queue_of_audits_does_not_keep_new_ones_out(tmp_path: Path) -> None:
+    """Beyond a thousand, none were added. Everybody can see how many there are, and so when lying was safe."""
     world = World(tmp_path, audit_rate=0.9)
-    world.submit(simple_graph(100))
-    queued = "SELECT count(*) FROM audits WHERE priority"
-    for name in ("a", "b", "c"):
-        who = world.join(name, streak=50)
-        with world.hub.db.write() as tx:  # the referee is behind with everything that newcomers did
-            tx.execute(
-                "INSERT OR IGNORE INTO audits (job, priority, not_before) SELECT id, 1, 0 FROM jobs WHERE id <= 50"
-            )
-        world.work(who)
-    assert world.one(f"{queued} >= 1") >= 50  # type: ignore[operator]
-    assert world.one(f"{queued} < 1") == 20
-    latest = "SELECT id FROM jobs WHERE state = 'accepted' ORDER BY receipt DESC LIMIT 20"
-    assert 0 < world.one(f"{queued} < 1 AND job IN ({latest})") < 20  # type: ignore[operator]
+    world.submit(simple_graph(1300))
+    with world.hub.db.write() as tx:
+        tx.execute("INSERT INTO audits (job, priority, not_before) SELECT id, 1, 0 FROM jobs WHERE id <= 1100")
+    for name in ("a", "b"):
+        who = world.join(name, approved=True)
+        for _ in range(4):
+            for grant in world.lease(who, 64):
+                world.answer(who, grant)
+    accepted = world.one("SELECT count(*) FROM jobs WHERE state = 'accepted'")
+    assert isinstance(accepted, int)
+    assert accepted > 20
+    drawn = world.one(
+        "SELECT count(*) FROM audits JOIN jobs j ON j.id = job WHERE priority < 1 AND j.state = 'accepted'"
+    )
+    asked = world.one("SELECT count(*) FROM jobs WHERE state = 'accepted' AND id > 1100")
+    assert isinstance(drawn, int)
+    assert isinstance(asked, int)
+    assert drawn >= asked * 0.6
 
 
 # --- which task ----------------------------------------------------------------------------------------------
@@ -174,9 +175,12 @@ def test_nobody_can_wait_for_a_certain_task(world: World, reason: str) -> None:
         world.pass_time(pause - 1)
         assert list(world.ask(mallory).waiting) == ["paused, because you returned very many tasks unfinished"]
         world.pass_time(1)
-    for grant in world.lease(mallory, 10):
+    for _ in range(10):
+        (grant,) = world.lease(mallory, 10)  # or every pause would buy another handful to choose from
         world.answer(mallory, grant)
-    assert about(world, mallory, "returned") == 131 - 10, "every result makes up for one of them"
+        if about(world, mallory, "returned") == 128:
+            break
+    assert len(world.lease(mallory, 10)) == 10, "every result makes up for one of them"
 
 
 def test_a_short_pause_does_not_replace_a_long_one(world: World) -> None:

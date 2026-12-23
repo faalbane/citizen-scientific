@@ -331,7 +331,7 @@ class HubClient:
         try:
             with self._http.stream("GET", f"{self.url}/v1/blobs/{digest}") as response:
                 if response.status_code != 200:
-                    raise HubUnreachable(f"cannot download {digest}: HTTP {response.status_code}")
+                    raise HubBusy(response.status_code, f"cannot download {digest}: HTTP {response.status_code}")
                 announced = response.headers.get("Content-Length", "")
                 if announced.isdecimal() and int(announced[:20]) > max_bytes:
                     raise BlobTooLarge(f"blob is larger than {max_bytes} bytes")

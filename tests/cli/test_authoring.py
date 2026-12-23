@@ -194,7 +194,7 @@ def test_failures_are_explained(cli: Cli, tmp_path: Path) -> None:
             [],
             "an argument of task 'a' must be text or a number, not None",
         ),
-        ("def graph(sizes=[1, 2]): pass\n", ["-p", "sizes=3"], "parameter 'sizes' has the default [1, 2]"),
+        ("def graph(sizes=[1, 2]): pass\n", ["-p", "sizes=3"], "parameter `sizes=[1, 2]` cannot be given with -p"),
         (
             "from csci import Graph, certificate\ngraph = Graph('g')\nk = graph.kernel('k', b'')\n"
             "a = graph.task('a', k, verify=certificate(k, outputs=['stdout']))\n"

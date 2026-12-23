@@ -145,7 +145,9 @@ def default_cores() -> int:
 
 
 def default_memory() -> int:
-    return max(GIB, total_memory() // 4)
+    """A quarter, or as much as most tasks need, unless that is nearly everything there is."""
+    total = total_memory()
+    return max(total // 4, min(GIB, total * 3 // 4))
 
 
 # --- csci work ------------------------------------------------------------------------------------------
@@ -219,7 +221,11 @@ def _summary(client: HubClient, identity: Identity, finished: int) -> str:
         record = client.get_json(f"/v1/workers/{identity.id}", MAX_SMALL_BYTES)
     except (HubUnreachable, HubRefused) as exc:
         return f"{session} How many the hub has accepted is not known: {exc}"
-    return f"{session} The hub has accepted {record['accepted']:,} of yours so far. Thank you!"
+    try:
+        accepted = int(record["accepted"])
+    except (KeyError, TypeError, ValueError):  # a hub that says nonsense is no reason for a traceback at the very end
+        return session
+    return f"{session} The hub has accepted {accepted:,} of yours so far. Thank you!"
 
 
 class Reporter:

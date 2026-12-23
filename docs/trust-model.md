@@ -58,8 +58,8 @@ Then these rules apply:
 6. **Volunteers cannot make a task fail, or hold it up for long.** Errors, timeouts and nonsense only make the referee look
    sooner. If somebody has done their part and a task still waits long after its fuel limit suggests, an idle referee computes
    it as well.
-7. **Tasks are dealt at random**, and whoever returns many more than they hand in has to pause, for longer each time.
-   Otherwise colluding volunteers could return tasks until both of them hold the one they want.
+7. **Tasks are dealt at random**, and whoever returns many more than they hand in has to pause, for longer each time, and gets
+   one at a time. Otherwise colluding volunteers could return tasks until both of them hold the one they want.
 
 When an accepted result turns out to be wrong, the hub writes a retraction to the public log, records the right result, and
 recomputes what depended on it. A finished run is marked *retracted*. Volunteers who returned the same wrong answer as
@@ -91,7 +91,8 @@ A quorum of two protects a task well and a large computation poorly.
 **A ring that helps chance along gets much more than that.** Volunteers decide when they ask for work, and may return tasks.
 If a few keys ask at the same moment again and again, they are dealt a common task sooner or later, and one is enough. We
 simulated computations of 300 tasks with `quorum(3)`. Three keys with a long and honest record, which did 0.3 % of the work, got a
-false result into 11 of 12 of them, where the table says 0.001 %. They could not choose which task it was. So the table shows
+false result into 11 of 12 of them, where the table says 0.001 %. In a computation of that size they can even choose which task it
+is, with some patience, because each of them may turn down nearly two hundred before the hub makes them wait. So the table shows
 what a larger quorum does against accidents and opportunists. It is no protection against a patient conspiracy.
 
 What makes lying a bad plan is audits: one that hits exposes the ring and everything they ever vouched for. Lying five times

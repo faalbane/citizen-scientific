@@ -81,10 +81,17 @@ def _windows_memory() -> int:
 def _memory_limits(groups: Path = Path("/sys/fs/cgroup"), own: Path = Path("/proc/self/cgroup")) -> Iterator[int]:
     """What a container or a service manager allows on Linux. The kernel kills whoever uses more, and sysconf is silent."""
     try:
-        group = groups / own.read_text(encoding="utf-8").partition("::/")[2].strip()
+        lines = own.read_text(encoding="utf-8").splitlines()
     except OSError:
         return
-    for level in (group, *group.parents):
-        if level.is_relative_to(groups):
-            with contextlib.suppress(OSError, ValueError):  # "max" stands for no limit at this level
-                yield int((level / "memory.max").read_text(encoding="ascii"))
+    for line in lines:  # "0::/a/b", or on older systems one for every kind of resource, such as "4:memory:/a/b"
+        _, _, rest = line.partition(":")
+        kinds, _, place = rest.partition(":")
+        if kinds and "memory" not in kinds.split(","):
+            continue
+        root, name = (groups / "memory", "memory.limit_in_bytes") if kinds else (groups, "memory.max")
+        group = root / place.strip("/")
+        for level in (group, *group.parents):
+            if level.is_relative_to(root):
+                with contextlib.suppress(OSError, ValueError):  # "max" stands for no limit at this level
+                    yield int((level / name).read_text(encoding="ascii"))

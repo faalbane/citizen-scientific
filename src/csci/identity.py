@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -150,12 +152,12 @@ class Identity:
 
     @classmethod
     def load_or_create(cls, path: Path) -> Identity:
-        try:
-            return cls.load(path)
-        except FileNotFoundError:
+        if not path.exists():
             identity = cls.generate()
-        try:
-            identity.save(path)
-        except FileExistsError:  # another process created it between our two calls
-            return cls.load(path)
-        return identity
+            with contextlib.suppress(FileExistsError):  # another process was faster
+                identity.save(path)
+                return identity
+        patience = time.monotonic() + 1
+        while path.stat().st_size == 0 and time.monotonic() < patience:
+            time.sleep(0.01)  # that process has not written it yet
+        return cls.load(path)

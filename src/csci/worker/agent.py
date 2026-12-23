@@ -372,7 +372,7 @@ class Agent:
             except HubUnreachable as exc:
                 if sandbox.awake() > deadline:
                     raise _Declined(f"could not fetch its inputs: {exc}") from None
-                if not task.cancel.is_set():
+                if not task.cancel.is_set() and not isinstance(exc, HubRefused):  # it is there, only the file is not
                     self._connection(str(exc))
             task.cancel.wait(delay * random.uniform(0.5, 1.5))  # noqa: S311
             delay = min(delay * 2, 60.0)

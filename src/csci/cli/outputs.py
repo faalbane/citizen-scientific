@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -45,17 +45,21 @@ class OutputFile:
         return self.size == 0 and self.name in STREAMS
 
 
-def left_over(directory: Path, files: Iterable[OutputFile]) -> str | None:
-    """A warning if ``directory`` holds results of tasks that are not among ``files``.
+def left_over(directory: Path, files: Collection[OutputFile]) -> str | None:
+    """A warning if ``directory`` holds results that are not among ``files``, which have just been written there.
 
     Results of two computations next to each other look like the results of one.
     """
-    ours = {file.task for file in files}
-    others = [
-        path.name
-        for path in sorted(directory.iterdir())
-        if path.name not in ours and any((path / name).exists() for name in (*STREAMS, "out"))
-    ]
+    ours = {directory / _safe_path(file) for file in files}
+    tasks = {file.task for file in files}
+    others: list[str] = []
+    for task in sorted(path for path in directory.iterdir() if path.is_dir()):
+        found = [task / name for name in STREAMS] + sorted((task / "out").rglob("*"))
+        strangers = [path for path in found if path.is_file() and path not in ours]
+        if task.name in tasks:
+            others += [path.relative_to(directory).as_posix() for path in strangers]
+        elif strangers:
+            others.append(task.name)
     if not others:
         return None
     return f"{directory} still holds results of an earlier computation: {some_of(others)}."

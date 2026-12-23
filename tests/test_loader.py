@@ -69,8 +69,20 @@ def test_parameters_that_cannot_be_given_as_text(path: Path) -> None:
         "    return Graph(f'g-{must}-{len(sizes)}-{label}')\n"
     )
     assert load_graph(path, {"must": "a", "label": "b"}).name == "g-a-2-b"
-    with pytest.raises(LoadError, match=r"'sizes' has the default \(1, 2\)\. Only text, numbers and true or false"):
+    with pytest.raises(LoadError, match=r"parameter `sizes=\(1, 2\)` cannot be given with -p"):
         load_graph(path, {"must": "a", "sizes": "1,2,3"})
+
+
+@pytest.mark.parametrize("future", ["", "from __future__ import annotations\n"])
+def test_without_a_default_the_annotation_counts(path: Path, future: str) -> None:
+    """`-p n=1e6` arrived as text. The kernel read a 1, and the result was wrong without a word."""
+    source = "from csci import Graph\ndef graph(n: int, m: float | None = None, s: list[int] | None = None):\n"
+    path.write_text(future + source + "    return Graph(f'g-{n * 2}-{m}')\n")
+    assert load_graph(path, {"n": "1e3", "m": "2"}).name == "g-2000-2.0"
+    with pytest.raises(LoadError, match="'n' must be a whole number"):
+        load_graph(path, {"n": "many"})
+    with pytest.raises(LoadError, match="cannot be given with -p"):
+        load_graph(path, {"n": "1", "s": "300,400"})
 
 
 def test_bad_files(tmp_path: Path) -> None:

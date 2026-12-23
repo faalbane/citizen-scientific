@@ -193,9 +193,15 @@ def test_a_large_task_gets_its_turn(fake: FakeHub, volunteer: Callable[..., Volu
     small, large = Limits(memory_bytes=MIB, output_bytes=0), Limits(memory_bytes=200 * MIB, output_bytes=0)
     kinds = [(0, small), (1, large), *((number, small) for number in range(2, 8))]
     offers = [grant(number, limits=limits, args=[str(number)]) for number, limits in kinds]
-    fake.replies["leases"] = [fake.offer(offers[0]), fake.offer(offers[1]), fake.offer(*offers[2:])]
     memory = memory_needed(large, len(b"kernel")) + 100 * MIB
-    harness = volunteer(compute, slots=8, memory_bytes=memory).start()
+    harness = volunteer(compute, slots=8, memory_bytes=memory)
+
+    def the_small_ones(_: object) -> object:
+        eventually(lambda: harness._waiting_for_memory, "the large one to stand in line")
+        return fake.offer(*offers[2:])
+
+    fake.replies["leases"] = [fake.offer(offers[0]), fake.offer(offers[1]), the_small_ones]
+    harness.start()
     eventually(lambda: len(harness._tasks) == 8)
     time.sleep(0.2)
     assert order == ["0"], "the others fit next to it, but the large one was here before them"

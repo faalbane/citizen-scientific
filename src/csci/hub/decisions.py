@@ -31,10 +31,9 @@ MAX_REFUTED: Final = 2  # certificate claims the checker rejects before the refe
 MAX_REFEREE_ERRORS: Final = 3
 MIN_STRIKES: Final = 3
 EXPOSED_POOL: Final = 4
-AUDIT_QUEUE_LIMIT: Final = 1000
 AUDIT_RETRY_SECONDS: Final = 3600
 STALLED_SEARCH_SECONDS: Final = 10.0
-OWED: Final = 1.0  # audit priorities from here on are obligations and are never dropped
+OWED: Final = 1.0  # audit priorities from here on are obligations, not chosen at random
 DOUBTFUL: Final = 2.0
 
 log = logging.getLogger("csci.hub")
@@ -251,16 +250,9 @@ class Decisions(Graphs):
         self._job_settled(tx, job)
 
     def _queue_audit(self, tx: sqlite3.Connection, job: int, priority: float) -> None:
-        if priority < OWED:
-            if self._random.random() >= priority:
-                return
-            optional = tx.execute("SELECT count(*) FROM audits WHERE priority < ?", (OWED,)).fetchone()[0]
-            if optional >= AUDIT_QUEUE_LIMIT:
-                # Another one has to go. If it were always the new one, everybody could see when lying is safe.
-                tx.execute(
-                    "DELETE FROM audits WHERE job = (SELECT job FROM audits WHERE priority < ? LIMIT 1 OFFSET ?)",
-                    (OWED, self._random.randrange(optional)),
-                )
+        # However many are waiting. If there were a limit, everybody could see when it is reached and lying is safe.
+        if priority < OWED and self._random.random() >= priority:
+            return
         tx.execute(
             "INSERT INTO audits (job, priority, not_before) VALUES (?, ?, ?) "
             "ON CONFLICT (job) DO UPDATE SET priority = max(priority, excluded.priority)",
