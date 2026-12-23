@@ -149,4 +149,5 @@ strangers can check. The public log borrows its design from
 Issues and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Please report security problems privately, as
 described in [SECURITY.md](SECURITY.md).
 
-MIT licensed.
+MIT licensed. The compiled kernels contain parts of other open-source projects: see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
