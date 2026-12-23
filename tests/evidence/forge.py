@@ -22,7 +22,7 @@ from csci.blobs import BlobStore
 from csci.bundle import needed_blobs
 from csci.canonical import canonical_json, digest_bytes, digest_hex, tagged_bytes
 from csci.checkpoint import Checkpoint, retracted_digest
-from csci.client import HubClient, HubRefused
+from csci.client import MAX_ANSWER_BYTES, HubClient, HubRefused
 from csci.dag import plan, resolve
 from csci.evidence import (
     AcceptEntry,
@@ -378,7 +378,7 @@ class Served(HubClient):
         self.url, self._hub, self._forge = "https://hub.example", forge.hub.id, forge
         self.answers = dict(answers or {})
 
-    def get(self, path: str) -> bytes:
+    def get(self, path: str, max_bytes: int = MAX_ANSWER_BYTES) -> bytes:
         for address, answer in self.answers.items():
             if path.startswith(address):
                 if isinstance(answer, Exception):
