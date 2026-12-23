@@ -1,0 +1,29 @@
+# Keeps a hub running on a machine with systemd, without Docker.
+#
+#   1. Install csci for everybody:      python3 -m venv /opt/csci && /opt/csci/bin/pip install 'citizen-scientific[hub]'
+#   2. Give the hub a user of its own:  useradd --system --home-dir /srv/csci csci
+#   3. Create it as that user:          install -d -o csci /srv/csci
+#                                       sudo -u csci CSCI_HOME=/srv/csci/operator /opt/csci/bin/csci hub init /srv/csci/hub
+#   4. Copy this file to /etc/systemd/system, then:  systemctl enable --now csci-hub
+#
+# Put a web server with TLS in front of it: see docs/operating-a-hub.md.
+[Unit]
+Description=csci hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/csci/bin/csci hub serve /srv/csci/hub
+User=csci
+Restart=on-failure
+RestartSec=5
+# The hub needs its own directory and nothing else. (MemoryDenyWriteExecute would stop the referee: kernels are compiled.)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/srv/csci
+
+[Install]
+WantedBy=multi-user.target

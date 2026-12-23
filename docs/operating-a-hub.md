@@ -32,7 +32,9 @@ trusted_proxies = ["127.0.0.1/32"]
 ```
 
 Without this, every volunteer seems to come from the proxy's address, the hub takes them all for one household, and has to
-check every result itself. [`deploy/`](../deploy) has a Docker Compose file that does all of it.
+check every result itself.
+
+[`deploy/`](../deploy) has a systemd unit that keeps the hub running, and a Docker Compose file that does all of the above.
 
 ## The referee
 
