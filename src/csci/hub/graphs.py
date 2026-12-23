@@ -16,7 +16,7 @@ from csci.dag import GraphError, MissingOutput, Plan, plan, resolve, satisfies
 from csci.evidence import RunEntry, Submission
 from csci.hub.db import row_or_none
 from csci.hub.state import Conflict, Forbidden, HubError, HubState, NotFound, outcome_of, unit_of
-from csci.model import MAX_NODES, CertificatePolicy, Manifest, Node, Outcome, QuorumPolicy, Unit, policy_digest
+from csci.model import CertificatePolicy, Manifest, Node, Outcome, QuorumPolicy, Unit, policy_digest
 from csci.runtime.abi import RUNTIME_ID
 
 MAX_NODE_BYTES: Final = 2**21
@@ -92,10 +92,18 @@ class Graphs(HubState):
         return run
 
     def resume(self) -> None:
-        """Finish starting computations, if this process was stopped in the middle of that."""
+        """Hand out what is ready and was left behind.
+
+        Many tasks can wait for the same one. When that is done, only the first few hundred are handed out at once. And this
+        process may have been stopped while it was starting a computation.
+        """
+        left = (
+            "SELECT DISTINCT n.run FROM nodes n JOIN runs r ON r.id = n.run "
+            "WHERE n.state = 'waiting' AND n.waiting = 0 AND r.state = 'running' ORDER BY r.seq"
+        )
         with self.db.read() as tx:
-            running = [row["id"] for row in tx.execute("SELECT id FROM runs WHERE state = 'running' ORDER BY seq")]
-        for run in running:
+            runs = [row["run"] for row in tx.execute(left)]
+        for run in runs:
             self._start(run)
 
     def _start(self, run: str) -> None:
@@ -109,7 +117,7 @@ class Graphs(HubState):
                 batch = [row["seq"] for row in tx.execute(ready, (run, START_BATCH))]
                 if not batch:
                     return
-                self._schedule(tx, run, batch, at_most=START_BATCH)
+                self._schedule(tx, run, batch)
             time.sleep(0.001)  # a lock is not handed on by itself: whoever let go of it would get it right back
 
     @staticmethod
@@ -164,13 +172,14 @@ class Graphs(HubState):
                     )
         return graph
 
-    def _schedule(self, tx: sqlite3.Connection, run: str, ready: Iterable[int], *, at_most: int = MAX_NODES) -> None:
+    def _schedule(self, tx: sqlite3.Connection, run: str, ready: Iterable[int]) -> None:
         """Turn nodes whose inputs are known into jobs. Results that are already known complete at once.
 
-        Such a chain of known results can be long. After ``at_most`` nodes, the rest stays ready for :meth:`_start`.
+        Such a chain of known results can be long, and so can the list of those that waited for one task. After a few
+        hundred, the rest stays ready for :meth:`_start` or :meth:`resume`.
         """
         queue = deque(ready)
-        for _ in range(at_most):
+        for _ in range(START_BATCH):
             if not queue:
                 break
             seq = queue.popleft()

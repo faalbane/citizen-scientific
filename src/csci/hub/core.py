@@ -558,7 +558,7 @@ class Hub(Decisions):
     # --- housekeeping ----------------------------------------------------------------------------------
 
     def tick(self) -> None:
-        """Expire leases, hand starving jobs to the referee, forget old nonces. Call every few seconds."""
+        """Expire leases, hand starving jobs to the referee, release waiting tasks, forget old nonces. Call every few seconds."""
         now, since = self.now(), self.now() - self._ticked_at
         self._ticked_at = now
         with self.db.write() as tx:
@@ -579,6 +579,7 @@ class Hub(Decisions):
             for job in self._starving(tx):
                 self._send_to_review(tx, job, "dispute")
             self._active_volunteers = self._count_active(tx)
+        self.resume()
 
     def _starving(self, tx: sqlite3.Connection) -> list[int]:
         """Jobs somebody already worked on, but that no volunteer who is still around may take.

@@ -17,6 +17,7 @@ from csci.canonical import digest_bytes
 from csci.evidence import AcceptEntry, LogView, RetractEntry
 from csci.hub.core import Conflict, Forbidden, Gone, Hub, HubError, NotFound, TooMany
 from csci.hub.decisions import DOUBTFUL
+from csci.hub.graphs import START_BATCH
 from csci.identity import Identity
 from csci.model import Outcome, Unit
 from csci.protocol import RegisterRequest
@@ -879,6 +880,24 @@ def test_a_graph_that_was_only_half_started_when_the_hub_died(world: World, monk
     for name in ("alice", "bob"):
         world.work(world.join(name, approved=True))
     assert world.rows("SELECT state FROM runs") == [("succeeded",)]
+
+
+def test_a_task_that_many_others_wait_for(world: World) -> None:
+    """Releasing 40,000 tasks in one go took ten seconds, during which nobody else could get a task or hand in a result."""
+    graph = Graph("fan")
+    kernel = graph.kernel("k", b"kernel")
+    root = graph.task("root", kernel)
+    for index in range(3 * START_BATCH):
+        graph.task(f"t{index}", kernel, args=[index], files={"in/x": root.stdout}, verify=quorum(1))
+    run = world.submit(graph)
+    for name in ("alice", "bob"):
+        world.answer(world.join(name, approved=True), world.lease(world.join(name))[0])
+    waiting = "SELECT count(*) FROM nodes WHERE state = 'waiting'"
+    assert world.one(waiting) == 2 * START_BATCH, "some are handed out at once"
+    world.hub.tick()
+    assert world.one(waiting) == 0
+    assert world.work(world.join("alice")) == 3 * START_BATCH
+    assert world.run_state(run) == "succeeded"
 
 
 def test_a_long_chain_of_known_results_is_followed_in_portions(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
