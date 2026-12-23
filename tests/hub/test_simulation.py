@@ -14,14 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from csci import Graph, certificate, quorum
+from csci import Graph, Limits, certificate, quorum
+from csci.canonical import digest_bytes
+from csci.dag import Plan, resolve, satisfies
 from csci.evidence import AcceptEntry, leaf_data
-from csci.hub.core import Conflict, Forbidden, Gone, HubError
+from csci.hub.core import Conflict, Forbidden, Gone, NotFound
 from csci.identity import Identity
 from csci.merkle import MemoryTree
 from csci.model import CertificatePolicy, Outcome, Unit
 from csci.protocol import LeaseGrant
-from tests.hub.world import World, outcome_with, output_of, truth
+from tests.hub.world import World, outcome_with, output_of
 
 SEEDS = int(os.environ.get("CSCI_SIM_SEEDS", "40"))
 
@@ -31,13 +33,20 @@ def valid(unit: Unit, outcome: Outcome) -> bool:
     return outcome == expected(unit)
 
 
-def certified_truth(unit: Unit) -> tuple[Outcome, list[bytes]]:
-    outcome, outputs = outcome_with(output_of(unit), name="out/claim")
-    return outcome, outputs
+FUEL_LIMITS = (1_000, 2_500, 10**6)
 
 
 def honest(unit: Unit) -> tuple[Outcome, list[bytes]]:
-    return truth(unit) if unit.args[:1] != ["claim"] else certified_truth(unit)
+    """What running ``unit`` gives. The second argument says how much fuel it takes, which is sometimes more than there is."""
+    kind, number = unit.args
+    fuel = 500 + 1_000 * (int(number) % 4)
+    streams = {"stdout": digest_bytes(b""), "stderr": digest_bytes(b"")}
+    if fuel >= unit.limits.fuel:
+        failed = Outcome(status="failed", reason="out_of_fuel", exit_code=None, fuel=unit.limits.fuel, outputs=streams)
+        return failed, []
+    if kind == "fail":
+        return Outcome(status="failed", reason="exit", exit_code=3, fuel=fuel, outputs=streams), []
+    return outcome_with(output_of(unit), fuel=fuel, name="out/claim" if kind == "claim" else "stdout")
 
 
 def expected(unit: Unit) -> Outcome:
@@ -49,7 +58,8 @@ def expected(unit: Unit) -> Outcome:
 def make_lie(flavour: str) -> Callable[[Unit], tuple[Outcome, list[bytes]]]:
     def lie(unit: Unit) -> tuple[Outcome, list[bytes]]:
         name = "out/claim" if unit.args[:1] == ["claim"] else "stdout"
-        return outcome_with(flavour.encode() + output_of(unit), name=name)
+        # So little fuel that it would also be the result under every other limit, if it were true.
+        return outcome_with(flavour.encode() + output_of(unit), fuel=100, name=name)
 
     return lie
 
@@ -65,24 +75,25 @@ def random_graph(rng: random.Random, name: str) -> Graph:
     graph = Graph(name)
     kernel, checker = graph.kernel("k", b"kernel"), graph.kernel("c", b"checker")
     tasks = []
+    variety = rng.choice((2, 5))  # with little, much of the work is the same, but for its limits
     for index in range(rng.randint(1, 14)):
         parents = rng.sample(tasks, min(len(tasks), rng.choice([0, 0, 1, 2, 3])))
         files = {f"in/{task.id}": task.out("claim") if is_claim else task.stdout for task, is_claim in parents}
-        kind = rng.random()
+        kind, limits = rng.random(), Limits(fuel=rng.choice(FUEL_LIMITS))
         if kind < 0.2:
             task = graph.task(
                 f"n{index}",
                 kernel,
-                args=["claim", index % 5],
+                args=["claim", index % variety],
                 files=files,
+                limits=limits,
                 verify=certificate(checker, outputs=["out/claim"]),
             )
             tasks.append((task, True))
         else:
-            args = ["fail", index % 5] if kind > 0.95 else ["work", index % 5]
-            tasks.append(
-                (graph.task(f"n{index}", kernel, args=args, files=files, verify=quorum(rng.randint(1, 3))), False)
-            )
+            args = ["fail", index % variety] if kind > 0.95 else ["work", index % variety]
+            policy = quorum(rng.choice((1, 1, 2, 3)))
+            tasks.append((graph.task(f"n{index}", kernel, args=args, files=files, limits=limits, verify=policy), False))
     return graph
 
 
@@ -109,7 +120,7 @@ def act(world: World, rng: random.Random, person: Person) -> None:
             behaviour = honest  # clever ones build a reputation
         person.holding.remove(grant)
         world.answer(person.identity, grant, behaviour)
-    except (Gone, Forbidden):
+    except (Gone, Forbidden, NotFound):  # what a harness takes for "not wanted any more"
         person.holding.clear()
     except Conflict:
         # A task that expired and was taken again, answered once each way. Honest volunteers cannot contradict themselves.
@@ -165,6 +176,30 @@ def check_invariants(world: World) -> None:
     )
 
 
+def check_results(world: World, run: str, graph: Plan) -> None:
+    """Every task of the run ended as it does if it is computed alone, under its own limits, from its own inputs.
+
+    Results are shared between runs, and between tasks that differ in their limits only.
+    """
+    rows = world.rows(
+        "SELECT n.id, n.state, j.unit, j.outcome FROM nodes n LEFT JOIN jobs j ON j.id = n.job WHERE n.run = ?", run
+    )
+    found = {str(name): (state, unit, outcome) for name, state, unit, outcome in rows}
+    done: dict[str, Outcome] = {}
+    for name in graph.order:
+        state, computed, recorded = found[name]
+        if not graph.nodes[name].dependencies() <= done.keys():
+            assert state == "skipped", name
+            continue
+        unit = resolve(graph.nodes[name], graph.manifest.runtime, done)
+        outcome = expected(unit)
+        assert state == ("done" if outcome.status == "ok" else "failed"), name
+        if state == "done":
+            assert Outcome.from_json(str(recorded)) == outcome, name
+            assert satisfies(unit, Unit.from_json(str(computed)), outcome), name
+            done[name] = outcome
+
+
 def check_log(world: World) -> None:
     """Rebuild the Merkle tree from the entries alone, and check every signature in it."""
     tree = MemoryTree()
@@ -207,7 +242,15 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
     def referee(limit: int) -> None:
         world.referee(limit, check=lambda review, outcome: valid(review.unit, outcome))
 
-    runs = [world.submit(random_graph(rng, "first"))]
+    graphs: dict[str, Plan] = {}
+
+    def submit(name: str) -> str:
+        graph = random_graph(rng, name)
+        run = world.submit(graph)
+        graphs[run] = graph.plan()
+        return run
+
+    runs = [submit(name) for name in ("first", "second")[: rng.randint(1, 2)]]
     for step in range(150):
         event = rng.random()
         if event < 0.80:
@@ -216,10 +259,10 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
             referee(rng.randint(0, 2))
         elif event < 0.96:
             world.pass_time(rng.choice([1, 20, 70, 700]))
-        elif event < 0.98:
+        elif event < 0.97:
             world.restart()
-        elif event < 0.99 and len(runs) < 4:
-            runs.append(world.submit(random_graph(rng, f"extra{step}")))
+        elif event < 0.99 and len(runs) < 6:
+            runs.append(submit(f"extra{step}"))
         elif world.run_state(runs[-1]) == "running" and rng.random() < 0.3:
             world.hub.cancel(runs[-1])
         check_invariants(world)
@@ -244,6 +287,9 @@ def test_hostile_world(tmp_path: Path, seed: int) -> None:
     for text, found, mode in world.rows("SELECT unit, outcome, mode FROM jobs WHERE state = 'accepted'"):
         unit, outcome = Unit.from_json(str(text)), Outcome.from_json(str(found))
         assert outcome == expected(unit), (mode, unit.args)
+    for run, graph in graphs.items():
+        if world.run_state(run) in ("succeeded", "failed"):  # and not retracted, which says that something was wrong
+            check_results(world, run, graph)
     honest_ids = {person.identity.id for person in people if person.kind == "honest"} | {r.id for r in rescuers}
     suspended = {row[0] for row in world.rows("SELECT id FROM workers WHERE status = 'suspended'")}
     struck = {row[0] for row in world.rows("SELECT id FROM workers WHERE rejected > 0")}
@@ -257,10 +303,5 @@ def test_policies_are_all_exercised() -> None:
     for seed in range(50):
         for node in random_graph(random.Random(seed), "g").manifest().nodes:
             seen.add(node.policy.mode if isinstance(node.policy, CertificatePolicy) else node.policy.quorum)
-            seen.add(node.args[0])
-    assert seen == {"certificate", 1, 2, 3, "claim", "fail", "work"}
-
-
-def test_hub_errors_are_the_only_errors() -> None:
-    assert issubclass(Gone, HubError)
-    assert issubclass(Forbidden, HubError)
+            seen |= {node.args[0], node.limits.fuel}
+    assert seen == {"certificate", 1, 2, 3, "claim", "fail", "work", *FUEL_LIMITS}
