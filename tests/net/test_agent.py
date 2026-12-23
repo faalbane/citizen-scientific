@@ -681,7 +681,8 @@ def test_a_file_that_never_comes(
 ) -> None:
     monkeypatch.setattr(agent_module, "DOWNLOAD_SECONDS", 0.05)
     fake.replies["leases"] = [fake.offer(grant(kernel=digest_bytes(b"lost")))]
-    volunteer().start().finish()
+    harness = volunteer().start().finish()
+    assert "offline" not in harness.kinds(), "the hub is there, and only the file is not"
     ((reason, detail),) = releases(fake)
     assert reason == "declined"
     assert "could not fetch its inputs: cannot download" in detail

@@ -29,6 +29,15 @@ int main(int argc, char **argv) {
 """
 
 
+def test_a_kernel_does_not_replace_its_source(tmp_path: Path) -> None:
+    """``csci kernel build sieve.c -o sieve.c`` did, and there was no way back."""
+    source = tmp_path / "sieve.c"
+    source.write_text("int main(void) { return 0; }")
+    with pytest.raises(BuildError, match="is one of the source files"):
+        build([source], tmp_path / "." / "sieve.c")
+    assert source.read_text() == "int main(void) { return 0; }"
+
+
 def test_the_probe_is_built_from_the_source_next_to_it(tmp_path: Path) -> None:
     """Anybody can check that a published binary is what its source says."""
     output = tmp_path / "probe.wasm"

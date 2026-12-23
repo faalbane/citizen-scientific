@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,17 @@ def test_key_files(tmp_path: Path) -> None:
     assert Identity.load(path).id == created.id, "a failed save must not damage the existing key"
     if sys.platform != "win32":
         assert os.stat(path).st_mode & 0o777 == 0o600  # noqa: PTH116
+
+
+def test_two_commands_that_need_their_first_key_at_the_same_moment(tmp_path: Path) -> None:
+    """The slower one found the file of the other before anything was in it, and took it for damaged."""
+    path, key = tmp_path / "identity.pem", tmp_path / "written"
+    Identity.generate().save(key)
+    path.touch()
+    other = threading.Timer(0.2, lambda: path.write_bytes(key.read_bytes()))
+    other.start()
+    assert Identity.load_or_create(path).id == Identity.load(key).id
+    other.join()
 
 
 def test_repr_does_not_leak_the_private_key() -> None:

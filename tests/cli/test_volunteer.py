@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from socket import gethostname
+from typing import cast
 
 import pytest
 
@@ -85,6 +86,36 @@ def test_a_volunteer_that_has_worked_hears_how_much_was_accepted(
     assert "Volunteer  Ada [x](y), " in result.out, "a name chosen earlier is remembered"
 
 
+def test_a_hub_that_says_nonsense_at_the_very_end() -> None:
+    class Hub:
+        def get_json(self, _path: str, _limit: int) -> object:
+            return {"accepted": None}
+
+    assert volunteer._summary(cast(HubClient, Hub()), Identity.generate(), 2) == "Stopped after handing in 2 results."
+
+
+@pytest.mark.parametrize(
+    ("group", "limits", "expected"),
+    [
+        ("0::/pod/app\n", {"pod/memory.max": "3000", "pod/app/memory.max": "max", "memory.max": "9000"}, 3000),
+        ("9:cpu,cpuacct:/x\n4:memory:/pod\n0::/\n", {"memory/pod/memory.limit_in_bytes": "2000", "memory.max": "1"}, 1),
+        (
+            "9:cpu,cpuacct:/x\n4:memory:/host/only\n",
+            {"memory/memory.limit_in_bytes": "2000", "cpu/memory.max": "1"},
+            2000,
+        ),
+    ],
+)
+def test_the_memory_that_a_container_may_use(tmp_path: Path, group: str, limits: dict[str, str], expected: int) -> None:
+    """In both versions of control groups. The kernel ends whoever uses more, whatever ``sysconf`` says there is."""
+    for name, limit in limits.items():
+        (tmp_path / "fs" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "fs" / name).write_text(limit + "\n")
+    (tmp_path / "own").write_text(group)
+    assert min(platform._memory_limits(tmp_path / "fs", tmp_path / "own")) == expected
+    assert list(platform._memory_limits(tmp_path / "fs", tmp_path / "no such file")) == []
+
+
 def test_the_random_name_reveals_nothing(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("USER", "alice")
     name = volunteer._volunteer_name(None)
@@ -134,7 +165,7 @@ def test_too_little_memory_is_refused(cli: Cli) -> None:
 
 
 def test_the_defaults_leave_room_for_the_owner(monkeypatch: pytest.MonkeyPatch) -> None:
-    for cores, memory, expected in ((8, 32, (4, 8)), (1, 2, (1, 1)), (3, 5, (1, 1.25))):
+    for cores, memory, expected in ((8, 32, (4, 8)), (1, 2, (1, 1)), (3, 5, (1, 1.25)), (1, 1, (1, 0.75))):
         monkeypatch.setattr(volunteer, "usable_cores", lambda cores=cores: cores)
         monkeypatch.setattr(volunteer, "total_memory", lambda memory=memory: memory * 2**30)
         assert (volunteer.default_cores(), volunteer.default_memory() / 2**30) == expected
