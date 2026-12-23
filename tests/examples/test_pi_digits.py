@@ -33,8 +33,8 @@ BLOWFISH = """
 
 # Outcomes of two tasks of the small run below. Must be the same on every platform.
 GOLDEN = {
-    "digits-1000": "sha256:c06127e814e5dd5e41aaf33de88aa8b3c0f5fbff5ff3bc49fa4768dc41a0c473",
-    "join": "sha256:5088d0423189cbca7f6e3d055049a031974c38025971fa1ffab39fc9dd2620dc",
+    "digits-1000": "sha256:273403c23293ff72b7cfb0ce3ed08232bbfb07c880ae8c74e03a7c120f49949e",
+    "join": "sha256:6f3736483d8ff9274347071bcc999151cb86d6d536dede247b3b0a597d3b13d5",
 }
 
 

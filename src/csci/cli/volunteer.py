@@ -33,14 +33,14 @@ from csci.runtime import sandbox, selftest
 from csci.runtime.abi import ENGINE_VERSION, RUNTIME_ID, WASM_PAGE
 from csci.runtime.engine import check_engine_version
 from csci.runtime.errors import HostError
-from csci.runtime.sandbox import SandboxResult
-from csci.worker.agent import PROCESS_OVERHEAD, Agent, Event, Options
+from csci.runtime.sandbox import OVERHEAD_BYTES, SandboxResult
+from csci.worker.agent import Agent, Event, Options
 from csci.worker.platform import pseudonym, total_memory, usable_cores
 
 GIB: Final = 2**30
 DEFAULT_DISK: Final = 2 * GIB
 DEFAULT_TASK_SECONDS: Final = 6 * 3600.0
-SMALLEST_MEMORY: Final = 2 * PROCESS_OVERHEAD  # below that, hardly any task fits next to the sandbox itself
+SMALLEST_MEMORY: Final = 2 * OVERHEAD_BYTES  # below that, hardly any task fits next to the sandbox itself
 MAX_INPUT_BYTES: Final = GIB
 SELF_TEST_SECONDS: Final = 300.0
 SPEED_FUEL: Final = 5 * 10**9
@@ -155,7 +155,7 @@ def work(args: argparse.Namespace, console: Console) -> int:
     memory = args.memory or default_memory()
     if memory < SMALLEST_MEMORY:
         raise CliError(
-            f"{format_size(memory)} is too little. The sandbox needs {format_size(PROCESS_OVERHEAD)} per task for itself, so "
+            f"{format_size(memory)} is too little. The sandbox needs {format_size(OVERHEAD_BYTES)} per task for itself, so "
             f"offer at least {format_size(SMALLEST_MEMORY)}."
         )
     console.progress("Checking that this computer calculates correctly")

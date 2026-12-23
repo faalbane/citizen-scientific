@@ -24,8 +24,8 @@ STEPS = {"R": 1, "U": 1j, "L": -1, "D": -1j}
 
 # Must be the same on every platform. An outcome includes the number of instructions executed, so the one of "fold"
 # would change if a single step of the search were decided differently.
-GOLDEN_FOLD = "sha256:3194db0cedda5d5de0d28acee409c28061863a09926d223c9b2bab62b29c22b2"
-GOLDEN_BEST = "sha256:ffbe64cdad4fed8040f97fd3d89edf7eb5fd9ca9550cee3e3ca1c0e9d41d61d4"
+GOLDEN_FOLD = "sha256:1c8c6d663afc8eeca38143cca06d5d9f31fc8dd5a439e27f0f4d54b06d17aeca"
+GOLDEN_BEST = "sha256:36b7f22d4bd3621de387ac7732a27b7c5a72a1ce6ac592bd1e5c6db99933d910"
 
 
 # --- the model, straight from its definition and independent of the kernels ------------------------------

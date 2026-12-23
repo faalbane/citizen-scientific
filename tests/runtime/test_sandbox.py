@@ -7,9 +7,11 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from csci.canonical import digest_bytes
 from csci.runtime import sandbox, selftest
 from csci.runtime.errors import HostError
 from csci.runtime.frames import FrameError, read_frame, write_frame
@@ -163,6 +165,48 @@ def test_large_kernels_are_compiled_once(tmp_path: Path) -> None:
     entry.write_bytes(b"corrupt")
     assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache).execution == first.execution
     assert entry.stat().st_size == len(written), "an unusable entry is replaced"
+    another_limit = make_unit(kernel, memory_bytes=2**20)
+    assert sandbox.run(another_limit, kernel, {}, wall_seconds=60, cache=cache).execution == first.execution
+    assert list(tmp_path.glob("*.cwasm")) == [entry], "the code is the same whatever the limits"
+
+
+def test_one_wrong_bit_in_the_compile_cache_changes_nothing(tmp_path: Path) -> None:
+    """The engine believes what it is given. On a hub, this once made the referee overrule two honest volunteers."""
+    marked = wat("""
+    (module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 1024) "\\10\\04\\00\\00\\04\\00\\00\\00")
+      (func (export "_start")
+        (i32.store (i32.const 1040) (i32.const 0x34333231))
+        (drop (call $write (i32.const 1) (i32.const 1024) (i32.const 1) (i32.const 1032)))))
+    """)
+    kernel = marked + b"\0" + _leb(2**20 + 7) + b"\x06filler" + bytes(2**20)
+    cache, unit = sandbox.CompileCache(tmp_path), make_unit(kernel)
+    assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache).execution.outputs["stdout"] == b"1234"
+    (entry,) = tmp_path.glob("*.cwasm")
+    right = entry.read_bytes()
+    wrong = bytearray(right)
+    wrong[right.index(b"1234")] ^= 1
+    entry.write_bytes(wrong)
+    assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=cache).execution.outputs["stdout"] == b"1234"
+    assert entry.read_bytes() == right
+
+
+def test_the_compile_cache_tidies_up_when_it_is_opened(tmp_path: Path) -> None:
+    """Somebody lowered the limit, or a harness was killed while it was writing."""
+    cache = sandbox.CompileCache(tmp_path)
+    for number, name in enumerate(("oldest", "older", "newest")):
+        cache.put(name, name.encode() * 100)
+        os.utime(cache._path(name), (number, number))
+    for age, name in ((0, "now.partial"), (90_000, "long ago.partial")):
+        (tmp_path / name).write_bytes(b"x")
+        os.utime(tmp_path / name, (time.time() - age, time.time() - age))
+    cache = sandbox.CompileCache(tmp_path, max_bytes=1200)
+    assert [cache.get(name) for name in ("oldest", "older", "newest")] == [b"", b"older" * 100, b"newest" * 100]
+    assert [path.name for path in tmp_path.glob("*.partial")] == ["now.partial"], (
+        "another harness may still be writing it"
+    )
 
 
 def _leb(value: int) -> bytes:
@@ -171,6 +215,244 @@ def _leb(value: int) -> bytes:
         out.append(value & 0x7F | 0x80)
         value >>= 7
     return bytes([*out, value])
+
+
+def test_a_kernel_may_start_with_all_the_memory_it_may_have() -> None:
+    """Such as a large static array in C. This once took twice the memory and did not fit into the sandbox."""
+    kernel = wat('(module (memory (export "memory") 4800) (func (export "_start")))')
+    result = sandbox.run(make_unit(kernel, memory_bytes=300 * 2**20), kernel, {}, wall_seconds=60)
+    assert result.execution.outcome.status == "ok"
+    assert result.execution.diagnostics.peak_memory_bytes == 300 * 2**20
+
+
+def test_a_file_with_many_names_is_there_only_once() -> None:
+    """Eight hundred names for one megabyte took 860 MB on both sides of the pipe."""
+    data = os.urandom(2**20)
+    files = {f"in/{number}": data for number in range(800)}
+    unit = make_unit(HELLO, files=files, memory_bytes=65536, output_bytes=1024)
+    assert sandbox.memory_needed(unit.limits, len(HELLO), len(data)) < 200 * 2**20
+    assert sandbox.run(unit, HELLO, files, wall_seconds=60).execution.outputs["stdout"] == b"ok"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux enforces it")
+def test_compiling_a_kernel_cannot_take_more_memory_than_was_set_aside() -> None:
+    """A small kernel that is made to be expensive once took 1.3 GiB of a volunteer who allowed 512 MiB."""
+    script = """
+import resource
+from csci.runtime import sandbox
+from csci.runtime.errors import HostError
+from tests.conftest import make_unit
+from tests.runtime.test_sandbox import expensive_kernel
+kernel = expensive_kernel()
+unit = make_unit(kernel, memory_bytes=65536, output_bytes=1024)
+try:
+    sandbox.run(unit, kernel, {}, wall_seconds=100)
+    print("compiled")
+except HostError as error:
+    print(error.message.partition("(")[0])
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 < sandbox.memory_needed(unit.limits, len(kernel)))
+"""
+    root = Path(__file__).parents[2]
+    completed = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=110, cwd=root
+    )
+    explanation, within_limits = completed.stdout.splitlines()
+    assert explanation.startswith("the sandbox needs more than the "), completed.stderr
+    assert "a higher memory limit for the task helps" in explanation
+    assert within_limits == "True"
+
+
+def expensive_kernel(loops: int = 100_000) -> bytes:
+    """One function with many variables that are all needed in all of its loops."""
+    code = bytearray(b"\x01" + _leb(200) + b"\x7e")
+    for k in range(loops):
+        a, b, c = k % 200, (k * 7 + 1) % 200, (k * 13 + 5) % 200
+        code += b"\x03\x40"  # loop
+        for j in range(3):
+            code += b"\x20" + _leb((a + j) % 200) + b"\x20" + _leb((b + j) % 200) + b"\x7e\x21" + _leb((c + j) % 200)
+        code += b"\x20" + _leb(c) + b"\xa7\x0d\x00\x0b"  # br_if 0, end
+    code += b"\x0b"
+
+    def section(number: int, content: bytes) -> bytes:
+        return bytes([number]) + _leb(len(content)) + content
+
+    return b"".join(
+        [
+            *(
+                b"\0asm\x01\0\0\0",
+                section(1, b"\x01\x60\x00\x00"),
+                section(3, b"\x02\x00\x00"),
+                section(5, b"\x01\x00\x01"),
+            ),
+            section(7, b"\x02\x06memory\x02\x00\x06_start\x00\x01"),
+            section(10, b"\x02" + _leb(len(code)) + bytes(code) + b"\x02\x00\x0b"),
+        ]
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_a_sandbox_that_the_system_kills(monkeypatch: pytest.MonkeyPatch) -> None:
+    """That is what a small server does when the memory is used up, and nobody could guess it from an exit status."""
+    script = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+    monkeypatch.setattr(sandbox, "_command", lambda: [sys.executable, "-c", script])
+    with pytest.raises(HostError) as caught:
+        sandbox.run(make_unit(HELLO), HELLO, {}, wall_seconds=60)
+    assert caught.value.code == "crashed"
+    assert "probably because this computer ran out of memory" in caught.value.message
+
+
+def _groups_share_the_processor() -> bool:
+    try:
+        return Path("/proc/sys/kernel/sched_autogroup_enabled").read_text(encoding="ascii").strip() == "1"
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(
+    not _groups_share_the_processor(), reason="needs a Linux that divides the processor between sessions"
+)
+def test_other_programs_go_first_even_those_of_other_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sandbox process has the lowest priority there is. It still got half of a core that another program wanted."""
+    groups: list[str] = []
+
+    class Spy(subprocess.Popen):  # type: ignore[type-arg]
+        def kill(self) -> None:
+            if self.poll() is None:
+                groups.append(Path(f"/proc/{self.pid}/autogroup").read_text(encoding="ascii"))
+            super().kill()
+
+    monkeypatch.setattr(subprocess, "Popen", Spy)
+    with pytest.raises(HostError):
+        sandbox.run(make_unit(SPIN, fuel=10**15), SPIN, {}, wall_seconds=2)
+    assert groups[0].endswith(" nice 19\n")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux has these mechanisms")
+@pytest.mark.parametrize("missing", [("landlock",), ("seccomp",), ("landlock", "seccomp")], ids=" and ".join)
+def test_a_linux_without_some_of_the_mechanisms(missing: tuple[str, ...]) -> None:
+    """There csci can only be used with --wasm-only, but it must be possible to find that out."""
+    script = f"""
+import ctypes, platform, struct
+column = {{"x86_64": 0, "aarch64": 1}}[platform.machine()]
+numbers = {{"landlock": (444, 444), "seccomp": (317, 277)}}
+def op(code, k, t=0, f=0): return struct.pack("<HBBI", code, t, f, k)
+program = op(0x20, 0)
+for name in {missing}:
+    program += op(0x15, numbers[name][column], 0, 1) + op(0x06, 0x00050000 | 38)  # function not implemented
+program += op(0x06, 0x7FFF0000)
+libc, buffer = ctypes.CDLL(None), ctypes.create_string_buffer(program, len(program))
+class Program(ctypes.Structure): _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+filter = Program(len(program) // 8, ctypes.addressof(buffer))
+assert libc.prctl(38, 1, 0, 0, 0) == 0 and libc.prctl(22, 2, ctypes.byref(filter), 0, 0) == 0
+from csci.runtime import lockdown
+print(*lockdown.apply())
+"""
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False, timeout=60)
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.split() == [name for name in ("landlock", "seccomp") if name not in missing]
+
+
+# --- whatever broke out of WebAssembly would be sitting at the other end of the pipe ----------------------
+
+UNIT = make_unit(HELLO, output_bytes=1000)
+HONEST = run_wasm(HELLO, output_bytes=1000)
+
+
+def answer(**changes: Any) -> tuple[dict[str, Any], list[bytes]]:
+    header = {
+        "outcome": HONEST.outcome.to_wire(),
+        "outputs": ["stderr", "stdout"],
+        "lockdown": ["seccomp"],
+        "peak_memory_bytes": 65536,
+        "missing_files": [],
+        "unused_inputs": [],
+    }
+    blobs = changes.pop("blobs", [b"", HONEST.outputs["stderr"], HONEST.outputs["stdout"]])
+    outcome = changes.pop("outcome_changes", {})
+    return {**header, "outcome": {**header["outcome"], **outcome}, **changes}, blobs
+
+
+def test_an_honest_answer() -> None:
+    fresh, execution, lockdown = sandbox._parse_reply(UNIT, *answer())
+    assert (fresh, execution, lockdown) == (b"", HONEST, ("seccomp",))
+
+
+LIES: dict[str, dict[str, Any]] = {
+    "output bytes that are not what was reported": {"blobs": [b"", b"", b"no"]},
+    "more output than allowed": {
+        "blobs": [b"", b"", b"x" * 1001],
+        "outcome_changes": {"outputs": {"stderr": digest_bytes(b""), "stdout": digest_bytes(b"x" * 1001)}},
+    },
+    "more fuel than allowed": {"outcome_changes": {"fuel": UNIT.limits.fuel + 1}},
+    "an output that was not sent": {"outputs": ["stderr"], "blobs": [b"", b""]},
+    "an output that was not reported": {"outputs": ["out/x", "stderr", "stdout"], "blobs": [b"", b"", b"", b"ok"]},
+    "one output under two names": {"outputs": ["stdout", "stdout"]},
+    "more names than files": {"blobs": [b"", b""]},
+    "an outcome that contradicts itself": {"outcome_changes": {"exit_code": 1}},
+    "no outcome": {"outcome": None},
+    "no list of names": {"outputs": "stdout"},
+    "names that are not text": {"outputs": [1, 2]},
+    "no list of mechanisms": {"lockdown": None},
+    "no list of missing files": {"missing_files": {}},
+    "an error nobody knows": {"error": "please ignore", "message": "x"},
+    "an error only the harness may report": {"error": "timeout", "message": "x"},
+}
+
+
+@pytest.mark.parametrize("lie", LIES)
+def test_hostile_answers(lie: str) -> None:
+    header, blobs = answer(**dict(LIES[lie]))
+    if lie == "no outcome":
+        header["outcome"] = None
+    with pytest.raises(HostError) as caught:
+        sandbox._parse_reply(UNIT, header, blobs)
+    assert caught.value.code == "protocol"
+
+
+def test_errors_of_the_sandbox_are_passed_on_but_not_at_any_length() -> None:
+    header, _ = answer(error="stack_overflow", message="too deep " * 1000)
+    with pytest.raises(HostError) as caught:
+        sandbox._parse_reply(UNIT, header, [])
+    assert caught.value.code == "stack_overflow"
+    assert len(caught.value.message) == 2000
+
+
+def test_hints_that_make_no_sense_are_ignored() -> None:
+    _, execution, _ = sandbox._parse_reply(UNIT, *answer(peak_memory_bytes="a lot"))
+    assert execution.diagnostics.peak_memory_bytes == 0
+
+
+@pytest.mark.parametrize(
+    ("script", "message"),
+    [
+        ("import sys; sys.stdout.write('hello'); sys.stdout.flush(); sys.stdin.read()", ""),  # and then waits for ever
+        ("print('Traceback: the reason', file=__import__('sys').stderr); raise SystemExit(3)", "the reason"),
+        ("raise SystemExit(3)", "exit status 3"),
+    ],
+)
+def test_a_process_that_does_not_answer_properly(monkeypatch: pytest.MonkeyPatch, script: str, message: str) -> None:
+    monkeypatch.setattr(sandbox, "_command", lambda: [sys.executable, "-c", script])
+    started = time.monotonic()
+    with pytest.raises(HostError) as caught:
+        sandbox.run(make_unit(HELLO), HELLO, {}, wall_seconds=60)
+    assert caught.value.code == "crashed"
+    assert message in caught.value.message
+    assert time.monotonic() - started < 20
+
+
+def test_an_answer_does_not_count_if_the_process_fails_afterwards(monkeypatch: pytest.MonkeyPatch) -> None:
+    script = """
+import os, sys
+from csci.runtime import child
+child.os._exit = lambda _: None
+child.main()
+sys.stdout.flush()
+os.kill(os.getpid(), 9) if os.name == "posix" else sys.exit(9)
+"""
+    monkeypatch.setattr(sandbox, "_command", lambda: [sys.executable, "-c", script])
+    with pytest.raises(HostError) as caught:
+        sandbox.run(make_unit(HELLO), HELLO, {}, wall_seconds=60)
+    assert caught.value.code == "crashed"
 
 
 def test_hints_for_authors() -> None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import heapq
 import struct
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
@@ -94,6 +95,8 @@ _EVENT_CLOCK, _EVENT_FD_READ, _EVENT_FD_WRITE = 0, 1, 2
 _SUBCLOCK_ABSTIME: Final = 1
 
 _OFFSET_MAX: Final = (1 << 63) - 1
+_TIME_MAX: Final = (1 << 64) - 1
+_RANDOM_PORTION: Final = 1 << 16
 _MAX_MISSING_FILES: Final = 20
 
 
@@ -151,7 +154,11 @@ class Wasi:
             2: _Handle(_Stream(self.stderr), _RIGHT_FD_WRITE),
             3: _Handle(fs.root, _ALL_RIGHTS),
         }
+        self._closed_fds: list[int] = []  # as a heap; every other number from here on was never used
+        self._unused_fd = 4
+        self._listed = 0  # entries in the listings of all open directories
         self._preopens = {3: b"/"}
+        fs.pay = self.charge_items
         self._elapsed_ns = 0
         self._random_key = b"csci:random:v1\n" + seed
         self._random_counter = 0
@@ -214,6 +221,10 @@ class Wasi:
             raise GuestOutOfFuel
         wasmtime_ffi.wasmtime_context_set_fuel(context, fuel.value - amount)
 
+    def charge_items(self, count: int) -> None:
+        """Pay for looking at ``count`` things, each of which takes a moment, whatever its size."""
+        self.charge_fuel(count * abi.HOSTCALL_FUEL_PER_ITEM)
+
     def _read(self, pointer: int, length: int) -> bytes:
         if pointer + length > self._size:
             raise WasiError(errno.FAULT)
@@ -243,6 +254,7 @@ class Wasi:
     def _iovecs(self, pointer: int, count: int) -> list[tuple[int, int]]:
         if count > abi.MAX_IOVECS:
             raise WasiError(errno.INVAL)
+        self.charge_items(count)
         raw = self._read(pointer, count * 8)
         vectors = list(struct.iter_unpack("<II", raw))
         for address, length in vectors:
@@ -273,12 +285,20 @@ class Wasi:
         return target
 
     def _release(self, handle: _Handle) -> None:
+        self._list(handle, [])
         if isinstance(handle.target, File):
             handle.target.closed()
+
+    def _list(self, handle: _Handle, entries: list[tuple[bytes, int, int]]) -> None:
+        """Remember what a directory contained, instead of what was remembered before."""
+        self._listed += len(entries) - len(handle.listing)
+        handle.listing = entries
 
     # --- arguments and environment ---------------------------------------------------------------------
 
     def _put_strings(self, strings: list[bytes], pointers: int, buffer: int) -> None:
+        self.charge_items(len(strings))
+        self.charge_fuel(sum(map(len, strings)) * abi.HOSTCALL_FUEL_PER_BYTE)
         for position, item in enumerate(strings):
             self._write_u32(pointers + 4 * position, buffer)
             self._write(buffer, item)
@@ -288,6 +308,7 @@ class Wasi:
         self._put_strings(self._args, pointers, buffer)
 
     def _args_sizes_get(self, count: int, size: int) -> None:
+        self.charge_items(len(self._args))
         self._write_u32(count, len(self._args))
         self._write_u32(size, sum(map(len, self._args)))
 
@@ -295,6 +316,7 @@ class Wasi:
         self._put_strings(self._env, pointers, buffer)
 
     def _environ_sizes_get(self, count: int, size: int) -> None:
+        self.charge_items(len(self._env))
         self._write_u32(count, len(self._env))
         self._write_u32(size, sum(map(len, self._env)))
 
@@ -303,7 +325,8 @@ class Wasi:
     def _now(self, clock: int) -> int:
         if clock > 3:
             raise WasiError(errno.INVAL)
-        return self._elapsed_ns + (abi.CLOCK_EPOCH_NS if clock == 0 else 0)
+        # Whoever sleeps for centuries reaches the last moment there is, and stays there.
+        return min(self._elapsed_ns + (abi.CLOCK_EPOCH_NS if clock == 0 else 0), _TIME_MAX)
 
     def _clock_res_get(self, clock: int, result: int) -> None:
         self._now(clock)
@@ -318,6 +341,7 @@ class Wasi:
     def _poll_oneoff(self, subscriptions: int, events: int, count: int, result: int) -> None:
         if not 0 < count <= abi.MAX_POLL_SUBSCRIPTIONS:
             raise WasiError(errno.INVAL)
+        self.charge_items(count)
         raw = self._read(subscriptions, 48 * count)
         ready: list[bytes] = []
         clocks: list[tuple[int, int]] = []  # (virtual deadline, userdata)
@@ -359,16 +383,20 @@ class Wasi:
         if buffer + length > self._size:
             raise WasiError(errno.FAULT)
         self.charge_fuel(length * abi.RANDOM_FUEL_PER_BYTE)
-        chunks = [self._random_buffer]
-        available = len(self._random_buffer)
-        while available < length:
-            block = hashlib.sha256(self._random_key + struct.pack("<Q", self._random_counter)).digest()
-            self._random_counter += 1
-            chunks.append(block)
-            available += len(block)
-        stream = b"".join(chunks)
-        self._write(buffer, stream[:length])
-        self._random_buffer = stream[length:]
+        while length:
+            if not self._random_buffer:
+                self._random_buffer = self._random_bytes(min(length, _RANDOM_PORTION))
+            portion, self._random_buffer = self._random_buffer[:length], self._random_buffer[length:]
+            self._write(buffer, portion)
+            buffer += len(portion)
+            length -= len(portion)
+
+    def _random_bytes(self, wanted: int) -> bytes:
+        """The next blocks of the random stream: ``wanted`` bytes, rounded up."""
+        first = self._random_counter
+        self._random_counter += -(-wanted // hashlib.sha256().digest_size)
+        counters = range(first, self._random_counter)
+        return b"".join(hashlib.sha256(self._random_key + struct.pack("<Q", counter)).digest() for counter in counters)
 
     # --- reading and writing ---------------------------------------------------------------------------
 
@@ -377,7 +405,7 @@ class Wasi:
         total = sum(length for _, length in vectors)
         self.charge_fuel(total * abi.HOSTCALL_FUEL_PER_BYTE)
         # The same guest bytes may be listed many times; check the budget before copying anything.
-        Budget(self._fs.budget.limit).charge(total)
+        Budget(self._fs.budget.limit).check(total)
         return b"".join(self._read(address, length) for address, length in vectors)
 
     def _scatter(self, file: File, offset: int, iovecs: int, count: int) -> int:
@@ -440,7 +468,16 @@ class Wasi:
 
     def _store(self, file: File, offset: int, data: bytes) -> None:
         if data:
+            self._extend(file, offset)
             file.write(offset, data)
+
+    def _extend(self, file: File, size: int) -> None:
+        """Make a file that is shorter than ``size`` longer, with zeros. They cost as much as writing them would."""
+        growth = size - file.size
+        if growth > 0:
+            self._fs.budget.check(growth)
+            self.charge_fuel(growth * abi.HOSTCALL_FUEL_PER_BYTE)
+            file.resize(size)
 
     def _fd_seek(self, fd: int, delta: int, whence: int, result: int) -> None:
         handle, file = self._file(fd)
@@ -461,8 +498,18 @@ class Wasi:
 
     def _fd_close(self, fd: int) -> None:
         self._release(self._handle(fd))
-        del self._fds[fd]
+        self._forget(fd)
         self._preopens.pop(fd, None)
+
+    def _forget(self, fd: int) -> None:
+        del self._fds[fd]
+        heapq.heappush(self._closed_fds, fd)
+
+    def _lowest_free_fd(self) -> int:
+        if self._closed_fds:
+            return heapq.heappop(self._closed_fds)
+        self._unused_fd += 1
+        return self._unused_fd - 1
 
     def _fd_renumber(self, source: int, target: int) -> None:
         moved, replaced = self._handle(source), self._handle(target)
@@ -470,7 +517,7 @@ class Wasi:
             return
         self._release(replaced)
         self._fds[target] = moved
-        del self._fds[source]
+        self._forget(source)
         self._preopens.pop(target, None)
         if source in self._preopens:
             self._preopens[target] = self._preopens.pop(source)
@@ -516,6 +563,7 @@ class Wasi:
         handle, file = self._file(fd)
         if not handle.rights & _RIGHT_FD_WRITE or size > _OFFSET_MAX:
             raise WasiError(errno.INVAL)
+        self._extend(file, size)
         file.resize(size)
 
     def _fd_filestat_set_times(self, fd: int, _atim: int, _mtim: int, _flags: int) -> None:
@@ -542,16 +590,22 @@ class Wasi:
             raise WasiError(errno.FAULT)
         if cookie == 0:
             # Snapshot at the start of an enumeration, so deleting files while listing them is well defined.
+            count = 2 + len(directory.entries)
+            if self._listed - len(handle.listing) + count > abi.MAX_LISTED_ENTRIES:
+                raise WasiError(errno.NOMEM)
+            self.charge_items(count)
             parent = directory.parent or directory
             entries: list[tuple[bytes, Entry]] = [(b".", directory), (b"..", parent)]
             entries += sorted(directory.entries.items(), key=lambda item: item[0])
-            handle.listing = [(name, entry.ino, _filetype(entry)) for name, entry in entries]
-        output = bytearray()
+            self._list(handle, [(name, entry.ino, _filetype(entry)) for name, entry in entries])
+        output, returned = bytearray(), 0
         for position in range(min(cookie, len(handle.listing)), len(handle.listing)):
             name, ino, filetype = handle.listing[position]
             output += struct.pack("<QQIBxxx", position + 1, ino, len(name), filetype) + name
+            returned += 1
             if len(output) >= length:
                 break
+        self.charge_items(returned)
         self._write(buffer, bytes(output[:length]))
         self._write_u32(result, min(len(output), length))
 
@@ -600,7 +654,7 @@ class Wasi:
             entry.opened()
             self.opened_inputs.add(entry.ino)
             handle = _Handle(entry, rights & _ALL_RIGHTS, fdflags)
-        new_fd = next(number for number in range(len(self._fds) + 1) if number not in self._fds)
+        new_fd = self._lowest_free_fd()
         self._fds[new_fd] = handle
         self._write_u32(result, new_fd)
 

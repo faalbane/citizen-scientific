@@ -8,7 +8,7 @@ numbers and directory order, all of which a program can fold into its output.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from csci.runtime import abi, errno
@@ -32,9 +32,12 @@ class Budget:
         self.limit = limit
         self.used = 0
 
-    def charge(self, amount: int) -> None:
+    def check(self, amount: int) -> None:
         if self.used + amount > self.limit:
             raise OutputLimitExceeded(f"more than {self.limit} bytes written")
+
+    def charge(self, amount: int) -> None:
+        self.check(amount)
         self.used += amount
 
     def release(self, amount: int) -> None:
@@ -60,8 +63,9 @@ class File:
         return bytes(self.data[offset : offset + length])
 
     def write(self, offset: int, data: bytes) -> None:
-        assert isinstance(self.data, bytearray)
-        self.resize(max(self.size, offset + len(data)))
+        """Replace what is at ``offset``, which may be the end but not beyond it."""
+        assert isinstance(self.data, bytearray) and self._budget is not None and offset <= self.size
+        self._budget.charge(max(offset + len(data) - self.size, 0))
         self.data[offset : offset + len(data)] = data
 
     def resize(self, size: int) -> None:
@@ -106,10 +110,14 @@ Entry = File | Directory
 
 
 class FileSystem:
-    """Read-only input files plus writable ``/out`` and ``/tmp``."""
+    """Read-only input files plus writable ``/out`` and ``/tmp``.
+
+    ``pay`` is told how many things an operation is about to look at, before it does. It may raise to prevent that.
+    """
 
     def __init__(self, files: Mapping[str, bytes], budget: Budget) -> None:
         self.budget = budget
+        self.pay: Callable[[int], None] = lambda _: None
         self._next_ino = ROOT_INODE
         self._created = 0
         self.inputs: dict[str, int] = {}
@@ -153,6 +161,7 @@ class FileSystem:
             raise errno.WasiError(errno.INVAL)
         if path.startswith(b"/"):
             raise errno.WasiError(errno.NOTCAPABLE)
+        self.pay(path.count(b"/") + 1)
         parts = [part for part in path.split(b"/") if part not in (b"", b".")]
         must_be_directory = path.endswith((b"/", b"/.")) or path == b"."
 
@@ -267,6 +276,7 @@ class FileSystem:
         if isinstance(old, Directory):
             ancestor: Directory | None = new_dir
             while ancestor is not None:  # a directory cannot be moved into itself
+                self.pay(1)
                 if ancestor is old:
                     raise errno.WasiError(errno.INVAL)
                 ancestor = ancestor.parent
@@ -287,13 +297,25 @@ class FileSystem:
 
     # --- results ---------------------------------------------------------------------------------------
 
-    def output_files(self) -> Iterator[tuple[str, bytes]]:
-        """Every file below ``/out`` as (``out/<path>``, content), sorted. Empty directories are not outputs."""
+    def output_files(self) -> dict[str, bytes] | None:
+        """Every file below ``/out`` as ``out/<path>``, or None if they are too many or a name is too long.
+
+        Empty directories are not outputs. Call this once, when the guest has ended: the files are empty afterwards, so that
+        their content does not take twice its space.
+        """
+        found: dict[str, File] = {}
         stack: list[tuple[str, Entry]] = [("out", self.root.entries[b"out"])]
         while stack:
             path, entry = stack.pop()
-            if isinstance(entry, File):
-                yield path, bytes(entry.data)
-            else:
+            if isinstance(entry, Directory):
                 for name in sorted(entry.entries, reverse=True):
-                    stack.append((f"{path}/{name.decode('ascii')}", entry.entries[name]))
+                    # Directories can be nested thousands deep. A path that is too long anyway need not be spelled out.
+                    stack.append((f"{path}/{name.decode('ascii')}"[: abi.MAX_OUTPUT_NAME + 1], entry.entries[name]))
+            elif len(path) > abi.MAX_OUTPUT_NAME or len(found) == abi.MAX_OUTPUT_FILES:
+                return None
+            else:
+                found[path] = entry
+        contents = {}
+        for path, file in found.items():
+            contents[path], file.data = bytes(file.data), bytearray()
+        return contents

@@ -6,6 +6,7 @@ untrusted module.
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import threading
@@ -14,12 +15,10 @@ from typing import IO
 import wasmtime
 
 from csci.model import Unit
-from csci.runtime import engine, lockdown
+from csci.runtime import binary, engine, lockdown
 from csci.runtime.errors import HostError
 from csci.runtime.frames import read_frame, write_frame
 from csci.runtime.selftest import warm_up
-
-OVERHEAD_BYTES = 1536 * 2**20
 
 
 def _exit_when_abandoned(requests: IO[bytes]) -> None:
@@ -48,21 +47,21 @@ def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
     header, blobs = read_frame(requests)
     unit = Unit.from_wire(header["unit"])
     wasm, compiled, *contents = blobs
+    files = {path: contents[index] for path, index in header["files"].items()}
     # Compile on this thread only. A compiler thread pool would be started before the lockdown and stay outside it.
-    prepared = engine.make_engine(unit.limits.memory_bytes, parallel_compilation=False)
-    warm_up(prepared)  # force every lazy import and allocation while files can still be opened
-
-    in_transit = 3 * sum(map(len, blobs)) + 3 * unit.limits.output_bytes
-    lockdown.limit_memory(unit.limits.memory_bytes, OVERHEAD_BYTES + in_transit)
+    warm_up(engine.make_engine(0, parallel_compilation=False))  # so that nothing has to be loaded later
+    gc.collect()  # what the engine leaves behind refers to itself, and would count against the limit until noticed
+    lockdown.limit_memory(header["memory_bytes"])
     active = lockdown.apply()
     _exit_when_abandoned(requests)  # after the lockdown, so this thread is confined too
 
     # From here on, assume the module is hostile.
+    room = binary.room_to_grow(wasm, unit.limits.memory_bytes)
+    prepared = engine.make_engine(room, parallel_compilation=False)
     fresh = b""
     if header["keep_compiled"] and not (compiled and _loadable(prepared, compiled)):
         fresh = compiled = engine.precompile(prepared, wasm) or b""
     try:
-        files = dict(zip(header["files"], contents, strict=True))
         execution = engine.execute(unit, wasm, files, engine=prepared, compiled=compiled or None)
     except HostError as exc:
         write_frame(replies, {"error": exc.code, "message": exc.message, "lockdown": active}, [])

@@ -48,7 +48,7 @@ Path("/out/seen.json").write_text(json.dumps(seen))
 print("\u03c0 \u2248 3.14")
 """
 # The outcome of the task "seen" below. Must be the same on every platform.
-GOLDEN_OUTCOME = "sha256:d7bdd122838740d10c7fee2029025ec6600b62389056b99c52117a9919e584b9"
+GOLDEN_OUTCOME = "sha256:b15cdb3929c81e705954dd9fd0131af98090c8885e9d020eba0a4a7863a71068"
 
 compile_once = cache(engine._compile)
 

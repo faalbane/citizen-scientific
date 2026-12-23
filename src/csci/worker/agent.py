@@ -40,12 +40,11 @@ from csci.protocol import (
 from csci.runtime import sandbox
 from csci.runtime.abi import RUNTIME_ID
 from csci.runtime.errors import HostError
-from csci.runtime.sandbox import CompileCache, SandboxResult
+from csci.runtime.sandbox import OVERHEAD_BYTES, CompileCache, SandboxResult, memory_needed
 from csci.worker.platform import platform_name
 from csci.worker.witness import Witness
 
 MIB: Final = 2**20
-PROCESS_OVERHEAD: Final = 256 * MIB  # interpreter, engine and compiler, on top of what the guest may use
 MAX_KERNEL_BYTES: Final = 64 * MIB
 WITNESS_SECONDS: Final = 60.0
 DOWNLOAD_SECONDS: Final = 900.0  # how long to keep trying to get an input
@@ -93,11 +92,6 @@ class _Task:
     @property
     def label(self) -> str:
         return self.grant.unit.key.removeprefix("sha256:")[:12]
-
-
-def footprint(unit: Unit) -> int:
-    """Memory to set aside for one task, on top of two copies of its inputs."""
-    return unit.limits.memory_bytes + 2 * unit.limits.output_bytes + PROCESS_OVERHEAD
 
 
 class Agent:
@@ -184,7 +178,7 @@ class Agent:
         while True:
             with self._lock:
                 running = len(self._tasks)
-                reserved = sum(footprint(task.grant.unit) for task in self._tasks.values())
+                reserved = sum(memory_needed(task.grant.unit.limits) for task in self._tasks.values())
                 rest = self._rest_until - time.monotonic()
             free = self._options.slots - running
             if self._options.max_tasks is not None:
@@ -226,10 +220,10 @@ class Agent:
 
     def _ask(self, slots: int, memory: int) -> LeaseReply:
         """Ask for as many tasks as fit side by side, or failing that for one that may use everything left."""
-        share = memory // slots - PROCESS_OVERHEAD
+        share = memory // slots - OVERHEAD_BYTES
         reply = self._lease(slots, share)
         if not reply.leases and slots > 1:
-            return self._lease(1, memory - PROCESS_OVERHEAD)
+            return self._lease(1, memory - OVERHEAD_BYTES)
         return reply
 
     def _lease(self, slots: int, memory: int) -> LeaseReply:
@@ -312,8 +306,8 @@ class Agent:
         self._accept_locally(task.grant.unit)
         for _ in range(CACHE_ATTEMPTS):
             try:
-                inputs = self._fetch(task)
-                with self._memory_for(task, inputs):
+                need = self._fetch(task)
+                with self._memory_for(task, need):
                     return self._execute(task)
             except (BlobMissing, BlobMismatch):
                 pass  # tidied up by another harness that shares the cache, or damaged on disk: fetch it again
@@ -323,11 +317,11 @@ class Agent:
         """The hub does not get to decide what this machine puts up with."""
         if unit.runtime != RUNTIME_ID:
             raise _Declined(f"needs runtime {unit.runtime}")
-        if footprint(unit) > self._options.memory_bytes:
+        if memory_needed(unit.limits) > self._options.memory_bytes:
             raise _Declined("needs more memory than allowed here")
 
     def _fetch(self, task: _Task) -> int:
-        """Download the inputs that are not cached. Returns the size of all of them together."""
+        """Download the inputs that are not cached. Returns how much memory the task needs."""
         unit, total = task.grant.unit, 0
         for digest in sorted({unit.kernel, *unit.files.values()}):
             limit = self._options.max_input_bytes - total
@@ -339,7 +333,8 @@ class Agent:
             if size > limit:
                 raise _Declined("its inputs are larger than allowed here")
             total += size
-        return total
+        inputs = sum(self._store.size(digest) for digest in set(unit.files.values()))
+        return memory_needed(unit.limits, self._store.size(unit.kernel), inputs)
 
     def _download(self, task: _Task, digest: str, limit: int) -> None:
         """Get one file, however often the network fails for a while."""
@@ -362,12 +357,11 @@ class Agent:
         raise HostError("cancelled", "stopped while downloading")
 
     @contextlib.contextmanager
-    def _memory_for(self, task: _Task, inputs: int) -> Iterator[None]:
+    def _memory_for(self, task: _Task, need: int) -> Iterator[None]:
         """Hold a task back until it fits next to the ones that are executing.
 
         The limit is the volunteer's. Whatever the hub hands out at the same time, this is what keeps it.
         """
-        need = footprint(task.grant.unit) + 2 * inputs
         if need > self._options.memory_bytes:
             raise _Declined("needs more memory than allowed here, inputs included")
         with self._memory_freed:
@@ -385,7 +379,8 @@ class Agent:
 
     def _execute(self, task: _Task) -> SandboxResult:
         unit = task.grant.unit
-        files = {path: self._store.get(digest) for path, digest in unit.files.items()}
+        contents = {digest: self._store.get(digest) for digest in set(unit.files.values())}
+        files = {path: contents[digest] for path, digest in unit.files.items()}
         result = sandbox.run(
             unit,
             self._store.get(unit.kernel),

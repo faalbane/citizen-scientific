@@ -16,10 +16,11 @@ from typing import Final
 
 import wasmtime
 from wasmtime import _ffi as wasmtime_ffi
+from wasmtime._extern import wrap_extern
 
 from csci.canonical import digest_bytes
 from csci.model import Outcome, Reason, Unit
-from csci.runtime import abi
+from csci.runtime import abi, binary
 from csci.runtime.errors import HostError
 from csci.runtime.vfs import Budget, FileSystem, OutputLimitExceeded
 from csci.runtime.wasi import MODULE, SIGNATURES, GuestExit, GuestOutOfFuel, Wasi
@@ -83,10 +84,11 @@ def _set(config: wasmtime.Config, name: str, kind: type[ctypes.c_uint64 | ctypes
     setter(config.ptr(), value)
 
 
-def make_engine(memory_bytes: int, *, parallel_compilation: bool = True) -> wasmtime.Engine:
-    """The one engine configuration, for guests that may use up to ``memory_bytes``.
+def make_engine(room_to_grow: int, *, parallel_compilation: bool = True) -> wasmtime.Engine:
+    """The one engine configuration, for guests whose memory can grow by ``room_to_grow`` bytes at most.
 
-    Every setting is explicit, so that the engine's defaults, which differ between versions and platforms, never matter.
+    Whatever could change a result is set explicitly, so that defaults, which differ between versions and platforms, never
+    matter.
     """
     config = wasmtime.Config()
     config.strategy = "cranelift"
@@ -106,7 +108,7 @@ def make_engine(memory_bytes: int, *, parallel_compilation: bool = True) -> wasm
     # shortage shows up here, as a host error.
     config.memory_reservation = 0
     config.memory_guard_size = 0
-    config.memory_reservation_for_growth = memory_bytes
+    config.memory_reservation_for_growth = room_to_grow  # on top of what the guest starts with
     _set(config, "signals_based_traps", ctypes.c_bool, False)
     # Where the operating system offers copy-on-write images, the engine uses them to initialise memory and charges no
     # fuel for it; elsewhere it copies and charges. Always copy, or Linux and macOS would never agree.
@@ -139,7 +141,7 @@ def _compile(engine: wasmtime.Engine, wasm: bytes) -> wasmtime.Module:
     except wasmtime.WasmtimeError as exc:
         raise _Verdict("invalid_module") from exc
     try:
-        return wasmtime.Module(engine, wasm)
+        return wasmtime.Module(engine, binary.with_fixed_tables(wasm))
     except wasmtime.WasmtimeError as exc:  # valid, yet this host's compiler gave up
         raise HostError("engine", f"compilation failed: {exc}") from exc
 
@@ -159,6 +161,15 @@ def _check_interface(module: wasmtime.Module) -> None:
         raise _Verdict("bad_export")
     if not isinstance(exports.get("memory"), wasmtime.MemoryType):
         raise _Verdict("bad_export")
+
+
+def _export(store: wasmtime.Store, instance: wasmtime.Instance, name: str) -> object:
+    """One export by its name. The binding only offers to collect all of them, in time that grows with their square."""
+    item = wasmtime_ffi.wasmtime_extern_t()
+    characters = ctypes.create_string_buffer(name.encode(), len(name))
+    where = (store._context(), ctypes.byref(instance._instance), characters, len(name))
+    found = wasmtime_ffi.wasmtime_instance_export_get(*where, ctypes.byref(item))
+    return wrap_extern(item) if found else None
 
 
 def _null_page(memory: wasmtime.Memory, store: wasmtime.Store) -> bytes:
@@ -200,8 +211,7 @@ def _run(
             if any(message in str(exc) for message in _LIMITER_MESSAGES):
                 raise _Verdict("memory_limit") from exc
             raise HostError("engine", f"instantiation failed: {exc}") from exc
-        exports = instance.exports(store)
-        start, exported_memory = exports["_start"], exports["memory"]
+        start, exported_memory = _export(store, instance, "_start"), _export(store, instance, "memory")
         assert isinstance(start, wasmtime.Func) and isinstance(exported_memory, wasmtime.Memory)
         memory = exported_memory
         null_page = _null_page(memory, store)
@@ -239,8 +249,8 @@ def _run(
     outputs = {"stdout": bytes(wasi.stdout), "stderr": bytes(wasi.stderr)}
     ok = exit_code == 0
     if ok:
-        produced = dict(fs.output_files())
-        if len(produced) > abi.MAX_OUTPUT_FILES or any(len(name) > abi.MAX_OUTPUT_NAME for name in produced):
+        produced = fs.output_files()
+        if produced is None:
             ok, reason, exit_code, fuel = False, "output_limit", None, 0
         else:
             outputs |= produced
@@ -280,9 +290,9 @@ def execute(
     ``files`` maps every guest path in ``unit.files`` to its content. Raises :class:`HostError` when this machine
     cannot produce a verdict; every other result, including a crashing kernel, is a deterministic outcome.
 
-    ``engine`` must come from :func:`make_engine` for at least the unit's memory limit. ``compiled`` is native code from
-    :func:`precompile` for the same module and engine. It is *trusted*: only pass it inside a sandbox process, and only for
-    the kernel it was made from.
+    ``engine`` must come from :func:`make_engine`, for at least the room this unit's memory has to grow. ``compiled`` is
+    native code from :func:`precompile` for the same module. It is *trusted*: only pass it inside a sandbox process, and
+    only for the kernel it was made from.
     """
     if unit.runtime != abi.RUNTIME_ID:
         raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
@@ -291,9 +301,12 @@ def execute(
         raise HostError("mismatch", "kernel bytes do not match the unit's kernel digest")
     if files.keys() != unit.files.keys():
         raise HostError("mismatch", "the supplied files are not the files the unit names")
+    checked = set()
     for path, data in files.items():
-        if digest_bytes(data) != unit.files[path]:
+        claim = (id(data), unit.files[path])
+        if claim not in checked and digest_bytes(data) != unit.files[path]:
             raise HostError("mismatch", f"content of {path} does not match its digest")
+        checked.add(claim)  # one file may have many names
 
     def load(target: wasmtime.Engine) -> wasmtime.Module:
         if compiled is not None:
@@ -303,7 +316,8 @@ def execute(
                 pass  # made for another CPU or engine build
         return _compile(target, wasm)
 
-    return _on_big_stack(lambda: _run(unit, files, load, engine or make_engine(unit.limits.memory_bytes)))
+    prepared = engine or make_engine(binary.room_to_grow(wasm, unit.limits.memory_bytes))
+    return _on_big_stack(lambda: _run(unit, files, load, prepared))
 
 
 def _on_big_stack(run: Callable[[], Execution]) -> Execution:

@@ -25,9 +25,9 @@ from csci.identity import Identity
 from csci.model import CertificatePolicy, Checker, Limits, Outcome, Unit, policy_digest
 from csci.protocol import LeaseGrant
 from csci.runtime.errors import HostError
-from csci.runtime.sandbox import SandboxResult
+from csci.runtime.sandbox import SandboxResult, memory_needed
 from csci.worker import agent as agent_module
-from csci.worker.agent import MIB, PROCESS_OVERHEAD, Agent, Event, _Task
+from csci.worker.agent import MIB, Agent, Event, _Task
 from csci.worker.witness import LogTampered
 from tests.hub.world import World, outcome_with, simple_graph
 from tests.net.support import (
@@ -123,7 +123,7 @@ def test_inputs_need_memory_too(fake: FakeHub, volunteer: Callable[..., Voluntee
     data = b"x" * (2 * MIB)
     fake.blobs[digest_bytes(data)] = data
     unit = {"files": {"in/data": digest_bytes(data)}, "limits": Limits(memory_bytes=MIB, output_bytes=0)}
-    enough = PROCESS_OVERHEAD + MIB + 4 * MIB + 2 * len(b"kernel")
+    enough = memory_needed(Limits(memory_bytes=MIB, output_bytes=0), len(b"kernel"), 2 * MIB)
     for number, memory in enumerate((enough - 1, enough)):
         fake.replies["leases"] = [fake.offer(grant(number, **unit))]
         assert volunteer(memory_bytes=memory).start().finish().finished == number
@@ -720,8 +720,8 @@ def test_downloads_do_not_pile_up_when_nothing_gets_done(
     harness = volunteer(crash, disk_bytes=200_000)
     harness.start().finish()
     assert sum(harness._store.size(digest) for digest in harness._store) <= 100_000
-    harness._compiled.put(digest_bytes(b"one"), 1, b"x" * 60_000)
-    harness._compiled.put(digest_bytes(b"two"), 1, b"x" * 60_000)
+    harness._compiled.put(digest_bytes(b"one"), b"x" * 60_000)
+    harness._compiled.put(digest_bytes(b"two"), b"x" * 60_000)
     everything = [file for file in (tmp_path / "cache").rglob("*") if file.is_file()]
     assert sum(file.stat().st_size for file in everything) <= 200_000, "compiled kernels need space as well"
 

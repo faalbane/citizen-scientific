@@ -12,10 +12,13 @@ A kernel is a WebAssembly module that
 
 * exports a function `_start` without parameters or results, and its memory as `memory`;
 * imports nothing but `wasi_snapshot_preview1`;
-* uses WebAssembly 2.0 including SIMD, but not threads, relaxed SIMD, 64-bit or multiple memories, tail calls, exceptions,
-  garbage collection or function references.
+* uses WebAssembly 2.0 including SIMD, and extended constant expressions, but not threads, relaxed SIMD, 64-bit or multiple
+  memories, tail calls, exceptions, garbage collection or function references.
 
 That is what `wasm32-wasip1` toolchains produce. C, Rust, Go and CPython have been tested.
+
+One thing differs from WebAssembly elsewhere: a table keeps the size it starts with. `table.grow` always returns -1, unless it
+is asked for nothing. Otherwise the answer would depend on how much memory the computer has left.
 
 ## What a kernel sees
 
@@ -38,12 +41,21 @@ canonical one. Mathematical functions such as `sin` are part of the kernel, so t
 
 ## Limits
 
-* **Fuel** counts executed WebAssembly instructions, roughly one unit each. Every system call costs 10,000 more, plus 1 per
-  byte read or written and 32 per random byte. Running out ends the unit, at the same instruction everywhere.
+* **Fuel** counts executed WebAssembly instructions, roughly one unit each. Every system call costs 10,000 more, and what it
+  has to do costs extra, so that fuel says how long a unit takes:
+  * 1,000 for each argument, environment variable, buffer, event or part of a path (`a/b` has two) that is passed or asked for,
+    for each directory entry when a listing begins and again when it is returned, and for each directory above the place that a
+    directory is moved to;
+  * 1 for each byte read or written, including the zeros with which a file is made longer, and 32 for each random byte.
+
+  Running out ends the unit, at the same instruction everywhere.
 * **Memory**: growing beyond the limit fails, as documented for `memory.grow`, at the same point everywhere. The whole
   allowance is reserved before the kernel starts, so a computer that is short of memory cannot influence the result.
 * **Output**: standard output, standard error and all files the kernel created, including those in `/tmp`. Writing more ends
-  the unit. Silently shortened output would be worse. At most 1,024 files may be left in `/out`.
+  the unit. Silently shortened output would be worse. At most 1,024 files may be left in `/out`, with names of up to 1,000
+  characters.
+* A kernel can have 1,024 files open, create 10,000 files and directories, and keep listings of 100,000 entries. Trying more is
+  an error it can handle.
 
 ## Outcomes
 
@@ -85,7 +97,9 @@ and then gives up its privileges before it looks at the kernel:
 
 * **Linux**: Landlock forbids opening files and TCP connections; a seccomp filter allows about fifty system calls, for
   memory, threads, clocks and the pipes it already has, and refuses all others, including those that open files, create
-  sockets or start programs. Both work without special rights. Memory use is capped, including that of the compiler.
-* **macOS, Windows**: nothing beyond WebAssembly and the separate process, so far.
+  sockets or start programs. Both work without special rights. The process cannot use more memory than the harness has set
+  aside for the task, not even to compile the kernel.
+* **macOS, Windows**: nothing beyond WebAssembly and the separate process, so far. The kernel's own memory is limited, that of
+  the compiler is not.
 
 The harness does not trust the answers it gets back: it checks their size and form and recomputes every digest.

@@ -15,7 +15,7 @@ from csci.runtime import abi, engine
 
 # Outcome digest of the probe on every conforming machine. If this ever changes, results change, and RUNTIME_ID must
 # change with it.
-GOLDEN_PROBE_OUTCOME: Final = "sha256:8f7a97a3625bffe11fd428febc0335961e9e82105bd06fc259d5ae59caa0f365"
+GOLDEN_PROBE_OUTCOME: Final = "sha256:ed7eea9c34bc3463243f0586e9bf4e27e3f4dea7dc8f76a92be8cc786ee56cef"
 
 _WARM_UP_MODULE: Final = """
 (module
@@ -44,7 +44,8 @@ _WARM_UP_MODULE: Final = """
 def warm_up(prepared: wasmtime.Engine) -> None:
     """Exercise the engine end to end, so nothing is left to load lazily after privileges are dropped."""
     wasm = bytes(wasmtime.wat2wasm(_WARM_UP_MODULE))
-    unit = Unit(runtime=abi.RUNTIME_ID, kernel=digest_bytes(wasm), limits=Limits(fuel=10**6, output_bytes=1024))
+    limits = Limits(fuel=10**6, memory_bytes=abi.WASM_PAGE, output_bytes=1024)
+    unit = Unit(runtime=abi.RUNTIME_ID, kernel=digest_bytes(wasm), limits=limits)
     execution = engine.execute(unit, wasm, {}, engine=prepared)
     if execution.outcome.reason != "trap:unreachable" or execution.outputs["stdout"] != b"ok":
         raise RuntimeError(f"runtime warm-up produced {execution.outcome!r}")

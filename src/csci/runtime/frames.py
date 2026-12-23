@@ -7,6 +7,7 @@ checked against a caller-supplied ceiling before anything is allocated.
 
 from __future__ import annotations
 
+import io
 import struct
 from collections.abc import Sequence
 from typing import IO, Any, Final
@@ -23,14 +24,13 @@ class FrameError(ValueError):
 
 
 def _read_exactly(stream: IO[bytes], size: int) -> bytes:
-    chunks = []
+    data = io.BytesIO()  # unlike a list of pieces, it does not take the space twice in the end
     while size:
         chunk = stream.read(min(size, 1 << 20))
         if not chunk:
             raise FrameError("stream ended in the middle of a frame")
-        chunks.append(chunk)
-        size -= len(chunk)
-    return b"".join(chunks)
+        size -= data.write(chunk)
+    return data.getvalue()
 
 
 def write_frame(stream: IO[bytes], header: dict[str, Any], blobs: Sequence[bytes]) -> None:

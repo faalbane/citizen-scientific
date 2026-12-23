@@ -25,7 +25,8 @@ CLOCK_STEP_NS: Final = 1_000_000  # every reading advances the clock by one mill
 # WASM instructions are metered by the engine. Host calls are not, yet each costs the volunteer real time, so
 # they are charged here. Without this a kernel could burn hours of someone's CPU on almost no fuel.
 HOSTCALL_FUEL: Final = 10_000
-HOSTCALL_FUEL_PER_BYTE: Final = 1
+HOSTCALL_FUEL_PER_ITEM: Final = 1_000  # argument, variable, buffer, event, directory entry or part of a path
+HOSTCALL_FUEL_PER_BYTE: Final = 1  # read, written, or filled with zeros when a file grows
 RANDOM_FUEL_PER_BYTE: Final = 32
 
 # --- virtual file system -------------------------------------------------------------------------------
@@ -37,6 +38,7 @@ MAX_PATH_BYTES: Final = 4096
 MAX_NAME_BYTES: Final = 255
 MAX_IOVECS: Final = 1024
 MAX_POLL_SUBSCRIPTIONS: Final = 1024
+MAX_LISTED_ENTRIES: Final = 100_000  # in all directories that are being listed at the same time
 
 # --- memory safety for scientists ----------------------------------------------------------------------
 # In WebAssembly, address 0 is ordinary writable memory. A C program that ignores a failed malloc therefore does not

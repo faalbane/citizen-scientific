@@ -48,7 +48,8 @@ def execute_unit(
     cache: sandbox.CompileCache | None = None,
 ) -> sandbox.SandboxResult:
     """Run ``unit`` in the sandbox with inputs from ``blobs`` and store its outputs there."""
-    files = {path: blobs.get(digest) for path, digest in unit.files.items()}
+    contents = {digest: blobs.get(digest) for digest in set(unit.files.values())}
+    files = {path: contents[digest] for path, digest in unit.files.items()}
     result = sandbox.run(unit, blobs.get(unit.kernel), files, wall_seconds=wall_seconds, cancel=cancel, cache=cache)
     for data in result.execution.outputs.values():
         blobs.put(data)

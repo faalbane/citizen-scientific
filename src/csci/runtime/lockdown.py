@@ -13,6 +13,7 @@ and signalling other processes, permanently.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import struct
@@ -23,8 +24,6 @@ from typing import Final
 
 _PR_SET_NO_NEW_PRIVS = 38
 _SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 1, 1
-_EPERM, _ENOSYS = 1, 38
-
 _SYS_LANDLOCK_CREATE_RULESET, _SYS_LANDLOCK_RESTRICT_SELF = 444, 446  # same numbers on every architecture
 
 _BPF_LD_W_ABS, _BPF_JEQ, _BPF_JGE, _BPF_JSET, _BPF_RET = 0x20, 0x15, 0x35, 0x45, 0x06
@@ -139,7 +138,7 @@ def _instruction(code: int, k: int, jump_true: int = 0, jump_false: int = 0) -> 
 def build_filter(machine: str) -> bytes:
     """The seccomp program for ``machine`` as raw ``struct sock_filter`` records."""
     column, audit_arch = _ARCHITECTURES[machine]
-    refuse = _instruction(_BPF_RET, _RET_ERRNO | _EPERM)
+    refuse = _instruction(_BPF_RET, _RET_ERRNO | errno.EPERM)
     allow = _instruction(_BPF_RET, _RET_ALLOW)
     program = [
         _instruction(_BPF_LD_W_ABS, _OFFSET_ARCH),
@@ -157,7 +156,7 @@ def build_filter(machine: str) -> bytes:
     program += [
         # clone3 passes its flags through memory, where a filter cannot see them. ENOSYS makes libc use clone.
         _instruction(_BPF_JEQ, _CLONE3[column], 0, 1),
-        _instruction(_BPF_RET, _RET_ERRNO | _ENOSYS),
+        _instruction(_BPF_RET, _RET_ERRNO | errno.ENOSYS),
         # clone may create threads, never processes.
         _instruction(_BPF_JEQ, _CLONE[column], 0, 3),
         _instruction(_BPF_LD_W_ABS, _OFFSET_ARG0_LOW),
@@ -187,7 +186,24 @@ def _seccomp(libc: ctypes.CDLL) -> bool:
         ctypes.byref(descriptor),
     )
     if result != 0:
+        if ctypes.get_errno() in (errno.ENOSYS, errno.EINVAL):  # this Linux was built without it, or is older than 3.17
+            return False
         raise _fail("seccomp")
+    return True
+
+
+def lower_group_priority(pid: int) -> bool:
+    """Let everything else go before the session that ``pid`` leads. Returns False if it is worth trying again soon.
+
+    Desktops divide the processor between sessions first, and every sandbox process has its own. Within a session, its low
+    priority puts it behind nobody.
+    """
+    try:
+        Path(f"/proc/{pid}/autogroup").write_text("19", encoding="ascii")
+    except BlockingIOError:  # ordinary users may do this ten times a second
+        return False
+    except OSError:  # this system does not divide it like that
+        pass
     return True
 
 
@@ -202,16 +218,15 @@ def lower_priority() -> None:
         os.nice(19)
 
 
-def limit_memory(guest_bytes: int, overhead_bytes: int) -> None:
-    """Cap this process's writable memory so a hostile module cannot exhaust the machine while being compiled.
+def limit_memory(cap: int) -> None:
+    """Cap this process's writable memory, so that a hostile module cannot use more than the owner of this computer allows.
 
-    ``overhead_bytes`` must leave ample room for the engine, or units would fail here that run elsewhere. That would be a
-    host error, not a wrong result: the guest's memory is reserved in full before it starts.
+    Not even while it is being compiled. If the cap is too low for a module, that is a host error and not a wrong result: the
+    guest's memory is reserved in full before it starts.
     """
     if sys.platform == "linux":
         import resource  # noqa: PLC0415 - POSIX only
 
-        cap = guest_bytes + overhead_bytes
         _, hard = resource.getrlimit(resource.RLIMIT_DATA)
         if hard != resource.RLIM_INFINITY:
             cap = min(cap, hard)

@@ -52,8 +52,8 @@ last 999983
 # Must be the same on every platform. An outcome includes the number of instructions executed. The one of "total" says
 # nothing about how many the sieves needed, so one of those is listed too.
 GOLDEN = {
-    "sieve-3": "sha256:d1bf57962f755d25c89bd068de3a8f2f18a9142b0f004fc970d0f068b23c1dde",
-    "total": "sha256:2c80693c311ba849f481fb804ca81be18bcb4e699be9e2c65eedb4b051a5b172",
+    "sieve-3": "sha256:5eadf14ac0fd802207c3eda4121a179a89423cf23e06b2335705e92230d146c0",
+    "total": "sha256:54446055d15fe5a8d949ea4d2544f2a60ab1e93e21afbb1534bd3895fe22538b",
 }
 
 LIMIT = 150_000  # how far the reference below reaches: more than two of the blocks that sieve.c works in
