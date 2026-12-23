@@ -25,7 +25,7 @@ ISING, CURVE = (KERNELS / "ising.wasm").read_bytes(), (KERNELS / "curve.wasm").r
 
 SMALL = {"size": "4", "temperatures": "3", "seeds": "8", "sweeps": "20000"}
 # The outcome of the last task of that run. Every platform must reproduce it. It changes only if a kernel does.
-GOLDEN_OUTCOME = "sha256:435e1fbe544613a6b904c483cd8aa4a04b5c9f42be93855c97123c53032635cd"
+GOLDEN_OUTCOME = "sha256:45d744aa0b7d22f31386fdf16a161ba338a3ef9d1ed899625942aa6f512f4329"
 
 Sums = dict[str, int]
 
@@ -40,7 +40,7 @@ def small() -> dict[str, Execution]:
         outcomes = {task: execution.outcome for task, execution in done.items()}
         unit = resolve(plan.nodes[name], plan.manifest.runtime, outcomes)
         files = {path: blobs[digest] for path, digest in unit.files.items()}
-        done[name] = execute(unit, blobs[unit.kernel], files, engine=shared_engine())
+        done[name] = execute(unit, blobs[unit.kernel], files, engine=shared_engine(unit.limits.memory_bytes))
         blobs |= {digest_bytes(data): data for data in done[name].outputs.values()}
     return done
 
@@ -51,7 +51,11 @@ def read_sums(execution: Execution) -> Sums:
 
 
 def assert_agrees(runs: list[Sums], name: str, exact: float) -> None:
-    """The average per sweep is within 4 standard errors of ``exact``, and these are small enough to mean something."""
+    """The average per sweep is within 4 standard errors of ``exact``, and these are small enough to mean something.
+
+    With 8 runs, chance alone exceeds that in one check out of 200. As the seeds are fixed, it can only happen when the
+    kernel or the parameters change. Try other seeds before suspecting the physics.
+    """
     means = [run[name] / run["sweeps"] for run in runs]
     mean, error = statistics.fmean(means), statistics.stdev(means) / math.sqrt(len(means))
     assert error < 0.02 * exact
@@ -110,6 +114,16 @@ def test_largest_lattice_does_not_overflow() -> None:
 # --- merging --------------------------------------------------------------------------------------------------------
 
 
+def test_readme_shows_real_results() -> None:
+    """The last row of its table. The others come from the same kernels, but all of them together take 15 seconds."""
+    nodes = load_graph(EXAMPLE / "graph.py").plan().nodes
+    runs = [run_wasm(ISING, args=nodes[f"T3.5000-{run}"].args) for run in (1, 2, 3)]
+    curve = run_wasm(CURVE, files={f"in/{n}": run.outputs["out/run.txt"] for n, run in enumerate(runs)})
+    row = curve.outputs["out/curve.csv"].decode().splitlines()[1]
+    assert row.startswith("3.5,")
+    assert f"    {row}\n" in (EXAMPLE / "README.md").read_text(encoding="utf-8")
+
+
 def test_curve_follows_from_the_sums(small: dict[str, Execution]) -> None:
     """Recompute the table from the integers in the run files with exact fractions."""
     table = list(csv.DictReader(small["curve"].outputs["out/curve.csv"].decode().splitlines()))
@@ -150,7 +164,7 @@ def test_chart_is_well_formed(small: dict[str, Execution]) -> None:
 def run_file(seed: int, **changes: object) -> bytes:
     """What ising.c writes, with made-up sums."""
     fields = {"size": 4, "temperature": "2.5", "seed": seed, "equilibration": 10, "sweeps": 100}
-    fields |= {"broken_bonds": 500, "abs_m": 1200 + seed, "m2": 16000, "m4": 230000}
+    fields |= {"broken_bonds": 500, "abs_m": 1200 + seed, "m2": 16000, "m4": 3000000}
     return "".join(f"{name} {value}\n" for name, value in (fields | changes).items()).encode()
 
 
@@ -164,6 +178,12 @@ def test_file_names_do_not_matter() -> None:
     assert [row.split(",")[0] for row in rows] == ["2.5", "9.5", "10"]
 
 
+def test_nearly_equal_temperatures() -> None:
+    """The labels below the chart are then so close together that counting up their multiples in a double gets stuck."""
+    runs = [run_file(seed, temperature=temperature) for seed in (1, 2) for temperature in ("10", "9.999999999999999")]
+    assert run_wasm(CURVE, files={f"in/{n}": data for n, data in enumerate(runs)}).outcome.status == "ok"
+
+
 @pytest.mark.parametrize(
     ("files", "complaint"),
     [
@@ -175,6 +195,11 @@ def test_file_names_do_not_matter() -> None:
         ([run_file(1), run_file(2)[:-1]], "expected the line 'm4 ...'"),  # cut short, perhaps in the middle of a number
         ([run_file(1), run_file(2) + b"m6 0\n"], "expected nothing after m4"),
         ([run_file(1), run_file(2, abs_m=1601)], "abs_m cannot be '1601'"),  # 16 spins times 100 sweeps are 1600
+        # The mean of M^2 is at least the square of the mean of |M|, 12.02^2, and M^2 at most 16 |M|. Likewise for M^4.
+        ([run_file(1), run_file(2, m2=14000)], "m2 cannot be '14000'"),
+        ([run_file(1), run_file(2, m2=20000)], "m2 cannot be '20000'"),
+        ([run_file(1), run_file(2, m4=2500000)], "m4 cannot be '2500000'"),
+        ([run_file(1), run_file(2, m4=5000000)], "m4 cannot be '5000000'"),
         ([run_file(1), run_file(2, m4=2**128 + 1)], "m4 cannot be"),
         ([run_file(1), run_file(2, broken_bonds=-1)], "broken_bonds cannot be '-1'"),
         ([run_file(1), run_file(2, temperature="nan")], "temperature cannot be 'nan'"),
@@ -213,6 +238,17 @@ def test_ising_refuses_bad_arguments(args: str, complaint: str) -> None:
     execution = run_wasm(ISING, args=args.split(" "))
     assert (execution.outcome.reason, execution.outcome.exit_code) == ("exit", 1)
     assert complaint in execution.outputs["stderr"].decode()
+
+
+@pytest.mark.parametrize(("sweeps", "discarded"), [("100", "200"), ("10000", "1000")])
+def test_runs_forget_how_they_started(sweeps: str, discarded: str) -> None:
+    """On a 512 x 512 lattice that takes up to 200 sweeps.
+
+    After only 10, the next 100 would give |m| = 0.188 +- 0.005 at T = 2.41 instead of 0.020. The error bar is no
+    warning, because all runs start out alike.
+    """
+    nodes = load_graph(EXAMPLE / "graph.py", {"sweeps": sweeps}).manifest().nodes
+    assert {node.args[3] for node in nodes if node.id != "curve"} == {discarded}
 
 
 def test_adding_seeds_keeps_earlier_results() -> None:

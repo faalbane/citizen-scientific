@@ -40,7 +40,9 @@ static void read_fold(const char *name, struct fold *fold) {
   char path[300], found[MAX_LENGTH + 1];
   snprintf(path, sizeof path, "/in/%s", name);
   FILE *file = fopen(path, "r");
-  if (!file || fscanf(file, "sequence %250s moves %249s energy %d", found, fold->moves, &fold->energy) != 3)
+  /* No energy takes more than 4 characters. The line break after it shows that the file was not cut short. */
+  if (!file || fscanf(file, "sequence %250s moves %249s energy %4d", found, fold->moves, &fold->energy) != 3 ||
+      getc(file) != '\n' || getc(file) != EOF)
     fail("%s is not a fold", path);
   fclose(file);
   if (sequence[0] == '\0') strcpy(sequence, found);

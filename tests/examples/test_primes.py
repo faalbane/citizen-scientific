@@ -12,7 +12,7 @@ from hypothesis import strategies as st
 
 from csci.blobs import BlobStore
 from csci.kernels import build
-from csci.loader import load_graph
+from csci.loader import LoadError, load_graph
 from csci.local import run_graph
 from csci.runtime.engine import Execution
 from tests.conftest import run_wasm
@@ -52,8 +52,8 @@ last 999983
 # Must be the same on every platform. An outcome includes the number of instructions executed. The one of "total" says
 # nothing about how many the sieves needed, so one of those is listed too.
 GOLDEN = {
-    "sieve-3": "sha256:1a796e3bd6059e55b4738d4669ba2ebbf0da05c8ab0b57471f10feb3d9b1de1e",
-    "total": "sha256:db20f4af116cda4ba5a45a2268991e8181b24263020ef5f4099464ae4ee3d476",
+    "sieve-3": "sha256:d1bf57962f755d25c89bd068de3a8f2f18a9142b0f004fc970d0f068b23c1dde",
+    "total": "sha256:2c80693c311ba849f481fb804ca81be18bcb4e699be9e2c65eedb4b051a5b172",
 }
 
 LIMIT = 150_000  # how far the reference below reaches: more than two of the blocks that sieve.c works in
@@ -111,6 +111,12 @@ def test_published_values_and_golden_outcomes(tmp_path: Path) -> None:
     assert outcomes.keys() == results.keys(), [result.detail for result in results.values()]
     assert store.get(outcomes["total"].outputs["stdout"]) == BELOW_A_MILLION
     assert {name: outcomes[name].digest for name in GOLDEN} == GOLDEN
+
+
+def test_readme_shows_the_output_of_the_default_run() -> None:
+    """The result does not depend on the number of segments, so a single one will do here."""
+    output = sieve(0, 10**8).outputs["stdout"].decode()
+    assert f"```\n{output}```" in (EXAMPLE / "README.md").read_text(encoding="utf-8")
 
 
 def test_published_values_far_from_zero() -> None:
@@ -190,7 +196,7 @@ def test_every_tree_covers_the_range_once(segments: int, fan_in: int) -> None:
     "params", [{"segments": "0"}, {"limit": "5", "segments": "6"}, {"limit": str(10**16 + 1)}, {"fan_in": "1"}]
 )
 def test_impossible_graphs_are_refused(params: dict[str, str]) -> None:
-    with pytest.raises(ValueError, match="must satisfy"):
+    with pytest.raises(LoadError, match="must satisfy"):
         load_graph(EXAMPLE / "graph.py", params)
 
 
@@ -215,7 +221,9 @@ def test_sieve_refuses_bad_arguments(args: list[str], message: str) -> None:
 
 @pytest.mark.parametrize("mebibytes", [4, 12, 18])  # too little for the first, second or third of its tables
 def test_sieve_reports_lack_of_memory(mebibytes: int) -> None:
-    assert_refused(sieve(0, 10**14, memory_bytes=mebibytes * 2**20), "out of memory")
+    execution = sieve(0, 10**14, memory_bytes=mebibytes * 2**20)
+    assert execution.outcome.reason == "trap:unreachable"
+    assert b"ran out of memory; raise the task's memory limit" in execution.outputs["stderr"]
 
 
 @pytest.mark.parametrize(

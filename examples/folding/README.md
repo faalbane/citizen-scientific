@@ -84,8 +84,9 @@ There is nothing better to find. The published optimum for this protein is −9 
 trying every fold that could have 9 contacts or more (`tests/examples/test_folding.py`). There are just two of them: the
 one above, and the same shape with the chain running the other way.
 
-A chain of 64 residues is a real challenge. The best energy known for this one is −42 [4], and here 7 of 12 searches get
-there within 13 seconds of CPU time:
+A chain of 64 residues is a real challenge. The best energy published for this one is −42 [4]. It cannot be beaten: 43
+contacts would take a perfect 6 × 7 block of all 42 H, but each of the six H that sit between two P needs a corner, and
+a block has only four. Here 7 of 12 searches get to −42 within 13 seconds of CPU time:
 
     csci run examples/folding/graph.py -p sweeps=2e5 -p sequence=HHHHHHHHHHHHPHPHPPHHPPHHPPHPPHHPPHHPPHPPHHPPHHPPHPHPHHHHHHHHHHHH
 

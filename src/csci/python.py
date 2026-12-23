@@ -21,7 +21,7 @@ any other kernel. What to expect:
 * The standard library is there, except for what needs threads, processes, the network or a C library such as ``zlib``,
   ``sqlite3`` or ``ctypes``. Packages with compiled parts, NumPy among them, do not work.
 * A computer that runs its first Python task compiles the interpreter once, which takes about ten seconds of CPU time.
-  After that a script runs about four times slower than usual.
+  After that, a script runs about four times slower than usual.
 * Random numbers are the same each time a task is repeated, but differ between tasks with other arguments, environment
   or files. Pass a seed in ``args`` if they matter.
 """
@@ -38,7 +38,7 @@ from typing import Final
 
 import httpx
 
-from csci.blobs import BlobError, BlobStore
+from csci.blobs import BlobError, BlobMismatch, BlobStore
 from csci.canonical import digest_bytes
 from csci.model import Limits
 from csci.paths import cache_dir
@@ -92,8 +92,11 @@ class PythonKernel:
 
         The script is mounted in ``/script`` under its own name. Modules it imports go next to it:
         ``files={"script/helper.py": Path("helper.py")}``. The default limits are ample for getting started: the
-        interpreter itself needs 20 MB of memory and 2 * 10**8 fuel.
+        interpreter itself needs 20 MB of memory and 2 * 10**8 fuel. Modules are compiled anew by every task that
+        imports them, which takes about 2 * 10**9 fuel for ``pathlib`` or ``json``.
         """
+        if not isinstance(script, Path):
+            raise TypeError(f"the script of task {id!r} must be a pathlib.Path, not {type(script).__name__}")
         guest_path = f"script/{script.name}"
         own: dict[str, FileSource] = {_STDLIB_PATH: self._stdlib, guest_path: script}
         if any(path.removeprefix("/") in own for path in files or {}):
@@ -110,30 +113,34 @@ class PythonKernel:
 
 
 def _archive() -> bytes:
-    """The pinned download. Checked against its digest whether it comes from the cache or from elsewhere."""
+    """The pinned download, from a local copy, the cache or the network. Checked against its digest in every case."""
+    copy = os.environ.get("CSCI_PYTHON_WASI_ZIP")
     try:
+        if copy:
+            with Path(copy).open("rb") as file:
+                data = file.read(ARCHIVE_BYTES + 1)  # a longer file will not match the digest either
+            if digest_bytes(data) != ARCHIVE_DIGEST:
+                raise BlobMismatch(f"content does not match {ARCHIVE_DIGEST}")
+            return data
         cache = BlobStore(cache_dir() / "python")
         with contextlib.suppress(BlobError):  # not there yet, or damaged
             return cache.get(ARCHIVE_DIGEST)
-        cache.put_stream(_fetch(), ARCHIVE_DIGEST, ARCHIVE_BYTES)
+        cache.put_stream(_download(), ARCHIVE_DIGEST, ARCHIVE_BYTES)
         return cache.get(ARCHIVE_DIGEST)
     except (httpx.HTTPError, BlobError, OSError) as exc:
-        source = os.environ.get("CSCI_PYTHON_WASI_ZIP") or ARCHIVE_URL
         raise InterpreterError(
-            f"cannot get the Python interpreter from {source}: {exc}\n"
+            f"cannot get the Python interpreter from {copy or ARCHIVE_URL}: {exc}\n"
             f"To work without a network, save {ARCHIVE_URL} and set CSCI_PYTHON_WASI_ZIP to its path."
         ) from exc
 
 
-def _fetch() -> Iterator[bytes]:
-    if copy := os.environ.get("CSCI_PYTHON_WASI_ZIP"):
-        with Path(copy).open("rb") as file:
-            while chunk := file.read(2**20):
-                yield chunk
-    else:
-        with httpx.stream("GET", ARCHIVE_URL, follow_redirects=True, timeout=60) as response:
-            response.raise_for_status()
-            yield from response.iter_bytes()
+def _download() -> Iterator[bytes]:
+    # Take the bytes as they come. If they were decompressed on the way, a few of them could fill the memory before
+    # anybody counts.
+    headers = {"Accept-Encoding": "identity"}
+    with httpx.stream("GET", ARCHIVE_URL, headers=headers, follow_redirects=True, timeout=60) as response:
+        response.raise_for_status()
+        yield from response.iter_raw()
 
 
 def _unpack(archive: bytes) -> tuple[bytes, bytes]:

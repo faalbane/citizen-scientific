@@ -3,6 +3,7 @@
 The Ising model is the simplest model of a magnet: spins on a grid, each pointing up or down and each preferring to
 agree with its four neighbours. When it is cold nearly all of them do, and the whole lattice is magnetised. When it is
 hot they point anywhere. In two dimensions this changes at one sharp temperature, T_c = 2 / ln(1 + √2) ≈ 2.269 J/k_B.
+J is the strength of the preference: two neighbours have the energy −J if they agree and +J if they do not.
 
 Few models with a phase transition can be solved exactly, but this one can. On an infinite lattice the magnetisation per
 spin is (1 − sinh(2/T)⁻⁴)^(1/8) below T_c and zero above it [1, 2]. This example simulates the model by Monte Carlo and
@@ -29,8 +30,9 @@ scatter between runs, because successive sweeps of one run are not independent.
     csci submit examples/ising/graph.py -p size=128           # let volunteers do it
 
 The parameters are the `size` of the lattice (32 × 32 spins unless you say otherwise), the number of `temperatures` from
-1.5 to 3.5 (12), the number of `seeds` at each of them (3) and of measured `sweeps` in each run (10000). The defaults
-give this `curve.csv`, digit for digit, on every machine:
+1.5 to 3.5 (12), the number of `seeds` at each of them (3) and of measured `sweeps` in each run (10000). Before measuring,
+a run makes a tenth as many sweeps, and at least 200, to forget the ordered state it starts from. The defaults give this
+`curve.csv`, digit for digit, on every machine:
 
     temperature,abs_m,abs_m_stderr,energy,binder,exact_m
     1.5,0.986473,0.000020,-1.950990,0.666613,0.986500
@@ -47,8 +49,8 @@ give this `curve.csv`, digit for digit, on every machine:
     3.5,0.061630,0.000167,-0.660847,0.016826,0.000000
 
 `abs_m` is the average of |m|, the magnetisation per spin whichever way it points, and `abs_m_stderr` its standard
-error. `energy` is per site. `binder` is the Binder cumulant 1 − ⟨m⁴⟩ / (3⟨m²⟩²), 2/3 in an ordered magnet and 0 in a
-disordered one. `exact_m` is the formula above. `curve.svg` is a chart of `abs_m` and `exact_m`.
+error. `energy` is per site, in units of J. `binder` is the Binder cumulant 1 − ⟨m⁴⟩ / (3⟨m²⟩²), 2/3 in an ordered
+magnet and 0 in a disordered one. `exact_m` is the formula above. `curve.svg` is a chart of `abs_m` and `exact_m`.
 
 The two agree up to T = 2.05. From there on the simulation stays higher, and that is no mistake either: only an
 infinite lattice loses all of its magnetisation. The excess shrinks as the lattice grows. With `size=64` the last row

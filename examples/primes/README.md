@@ -5,8 +5,8 @@ And where are the record gaps, the places where the next prime is further away t
 
 Nobody has proved that twin primes go on for ever, or knows how fast the record gaps grow. Tables like the one below are
 how conjectures about both are tested. There are cleverer ways to count primes alone, but nobody has found a way to count
-twins or to find record gaps without going through all the numbers. So this is an exhaustive search: work that many
-computers can share, but that somebody has to do.
+twins, or to be sure that a gap is a record, without searching the whole range. So this is an exhaustive search: work
+that many computers can share, but that somebody has to do.
 
 ## How it works
 
@@ -41,7 +41,7 @@ bit for bit, down to the number of instructions executed.
 - It does not show that the program is right, because every computer repeats the same bug faithfully. The source code, the
   tests and the published values below are there for that.
 
-There is no cheaper check. Confirming that the prime after 47326693 is 220 further on takes a moment. Confirming that no
+No cheaper check is known. Confirming that the prime after 47326693 is 220 further on takes a moment. Confirming that no
 earlier gap is as wide takes a search of everything before it. When the claim is about what was *not* found, the search
 has to be repeated. The [folding example](../folding) shows the opposite case.
 

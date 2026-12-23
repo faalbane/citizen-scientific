@@ -78,12 +78,13 @@ static struct run read_run(const char *path) {
   run.seed = read_integer(in, path, "seed", 0, UINT64_MAX);
   run.equilibration = read_integer(in, path, "equilibration", 0, MAX_SWEEPS);
   run.sweeps = read_integer(in, path, "sweeps", 1, MAX_SWEEPS);
-  /* No configuration has more than two broken bonds per site or a larger |M| than the number of sites. */
+  /* No configuration has more than two broken bonds per site or a larger |M| than the number of sites. And the mean of
+     the squares of some numbers is at least the square of their mean, which is rounded down here. */
   u128 sites = run.size * run.size;
   run.broken_bonds = read_integer(in, path, "broken_bonds", 0, 2 * sites * run.sweeps);
   run.abs_m = read_integer(in, path, "abs_m", 0, sites * run.sweeps);
-  run.m2 = read_integer(in, path, "m2", 0, sites * sites * run.sweeps);
-  run.m4 = read_integer(in, path, "m4", 0, sites * sites * sites * sites * run.sweeps);
+  run.m2 = read_integer(in, path, "m2", run.abs_m / run.sweeps * run.abs_m, sites * run.abs_m);
+  run.m4 = read_integer(in, path, "m4", run.m2 / run.sweeps * run.m2, sites * sites * run.m2);
   if (fgetc(in) != EOF || ferror(in)) die("%s: expected nothing after m4", path);
   fclose(in);
   return run;
@@ -195,9 +196,10 @@ static void write_axes(FILE *out) {
   int exponent = (int)floor(log10(widest));
   double step = pow(10.0, exponent);
   step *= widest >= 5 * step ? 5 : widest >= 2 * step ? 2 : 1;
-  for (double i = ceil(coldest / step); i * step <= hottest; i++)
-    fprintf(out, "<text x='%.1f' y='%d' text-anchor='middle'>%.*f</text>\n", x_of(i * step), BOTTOM + 20,
-            exponent < 0 ? -exponent : 0, i * step);
+  double first = ceil(coldest / step);
+  for (int i = 0; (first + i) * step <= hottest; i++) /* first++ would have no effect if first were beyond 2^53 */
+    fprintf(out, "<text x='%.1f' y='%d' text-anchor='middle'>%.*f</text>\n", x_of((first + i) * step), BOTTOM + 20,
+            exponent < 0 ? -exponent : 0, (first + i) * step);
   fprintf(out,
           "<text x='%d' y='%d' text-anchor='middle'>temperature (J / k<tspan font-size='10' dy='3'>B</tspan>"
           "<tspan dy='-3'>)</tspan></text>\n"

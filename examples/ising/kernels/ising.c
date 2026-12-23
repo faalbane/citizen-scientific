@@ -70,7 +70,8 @@ static uint64_t random_bits(void) {
 /* Uniform in [0, 1), a multiple of 2^-53. */
 static double random_unit(void) { return (double)(random_bits() >> 11) * 0x1p-53; }
 
-/* All spins start up: nearly right at low temperatures, and forgotten within some tens of sweeps at any other. */
+/* All spins start up. That is nearly right at low temperatures, and forgotten within some tens of sweeps at any other,
+ * or up to 200 on the largest lattice. */
 static void build_lattice(int size) {
   sites = size * size;
   for (int y = 0; y < size; y++) {

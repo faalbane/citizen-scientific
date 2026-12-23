@@ -8,7 +8,7 @@ import pytest
 
 from csci.blobs import BlobStore
 from csci.kernels import build
-from csci.loader import load_graph
+from csci.loader import LoadError, load_graph
 from csci.local import run_graph
 from csci.runtime.engine import Execution
 from tests.conftest import run_wasm
@@ -24,8 +24,8 @@ STEPS = {"R": 1, "U": 1j, "L": -1, "D": -1j}
 
 # Must be the same on every platform. An outcome includes the number of instructions executed, so the one of "fold"
 # would change if a single step of the search were decided differently.
-GOLDEN_FOLD = "sha256:e5569d20a8f87195a1f1e87f388b0fb471cb094c6427f8970d08270f63858fe1"
-GOLDEN_BEST = "sha256:98c672535f1acb4e30d3c02cd0660a10782f7dbae37473aa36b365bd34032a0f"
+GOLDEN_FOLD = "sha256:3194db0cedda5d5de0d28acee409c28061863a09926d223c9b2bab62b29c22b2"
+GOLDEN_BEST = "sha256:ffbe64cdad4fed8040f97fd3d89edf7eb5fd9ca9550cee3e3ca1c0e9d41d61d4"
 
 
 # --- the model, straight from its definition and independent of the kernels ------------------------------
@@ -245,7 +245,7 @@ def test_the_checker_accepts_nothing_when_misused(args: list[str]) -> None:
     ],
 )
 def test_the_graph_refuses_bad_parameters(name: str, value: str) -> None:
-    with pytest.raises(ValueError, match=r"must be (from 1 to 10000|2 to 250 letters)"):
+    with pytest.raises(LoadError, match=r"must be (from 1 to 10000|2 to 250 letters)"):
         load_graph(EXAMPLE / "graph.py", {name: value})
 
 
@@ -264,6 +264,9 @@ def test_the_summary_does_not_depend_on_file_names() -> None:
         ({}, [], "expected 1 to 10000 folds"),
         ({"a": claim(GOOD)}, ["x"], "unexpected argument 'x'"),
         ({"a": b"sequence HP\n"}, [], "/in/a is not a fold"),
+        ({"a": claim(GOOD)[:-1]}, [], "/in/a is not a fold"),  # cut short, perhaps in the middle of the number
+        ({"a": claim(GOOD) * 2}, [], "/in/a is not a fold"),
+        ({"a": claim(GOOD, states=-9 - 2**32)}, [], "/in/a is not a fold"),  # -9 in 32 bits
         ({"a": claim(GOOD), "misplaced/b": claim(GOOD)}, [], "/in/misplaced is not a fold"),
         ({"a": claim(GOOD), "b": claim("RUL", "HHHH")}, [], "/in/b is a fold of a different sequence"),
         ({"a": claim("RU", "HHHH", states=0)}, [], "/in/a has unusable moves"),

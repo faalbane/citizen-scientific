@@ -13,7 +13,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from csci import Graph
-from csci.loader import load_graph
+from csci.loader import LoadError, load_graph
 from csci.python import PythonKernel
 from tests.test_python import execute_all, interpreter  # noqa: F401 - a fixture, requested by name below
 
@@ -23,7 +23,7 @@ KERNELS = EXAMPLE / "kernels"
 # The scripts are ordinary Python, so nearly everything about them can be tested without WebAssembly.
 digits_py, join_py = (runpy.run_path(str(KERNELS / name)) for name in ("digits.py", "join.py"))
 term, scaled_sum, hex_digits = digits_py["term"], digits_py["scaled_sum"], digits_py["hex_digits"]
-join, listing = join_py["join"], join_py["listing"]
+read_blocks, join, listing = join_py["read_blocks"], join_py["join"], join_py["listing"]
 
 # The Blowfish cipher takes its constants from the digits after the point. These are the first ones, its P-array.
 BLOWFISH = """
@@ -33,8 +33,8 @@ BLOWFISH = """
 
 # Outcomes of two tasks of the small run below. Must be the same on every platform.
 GOLDEN = {
-    "digits-1000": "sha256:eae984468c88033b1bdcb5d29a01526c4e0f59e95c50ed26d12fbb54864063a1",
-    "join": "sha256:c0993a8bc4baa22ad34cab7cef0d1677c0f76563eefece22d8848a418166487a",
+    "digits-1000": "sha256:c06127e814e5dd5e41aaf33de88aa8b3c0f5fbff5ff3bc49fa4768dc41a0c473",
+    "join": "sha256:5088d0423189cbca7f6e3d055049a031974c38025971fa1ffab39fc9dd2620dc",
 }
 
 
@@ -91,14 +91,24 @@ def test_term_is_the_published_formula() -> None:
         assert Fraction(*term(k)) == a - b - c - d
 
 
-@pytest.mark.parametrize("k", [0, 1, 500, 998, 1010])
-def test_an_arithmetic_error_shows_up_in_the_overlap(k: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """One wrong unit in one of the terms spoils the end of the block, which is what the next block repeats."""
-    monkeypatch.setitem(hex_digits.__globals__, "term", lambda n: (term(n)[0] + (n == k), term(n)[1]))
-    wrong = hex_digits(1000, 40)
-    assert wrong[-8:] != PI[1032:1040]
+@pytest.mark.parametrize("k", [0, 1, 500, 998])
+def test_a_slip_in_one_block_shows_up_in_the_overlap(k: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A remainder that is too large by one spoils the end of the block, which is what the next block repeats."""
+
+    def slip(base: int, exponent: int, modulus: int) -> int:
+        return pow(base, exponent, modulus) + (modulus == term(k)[1])
+
+    with monkeypatch.context() as patch:
+        patch.setitem(hex_digits.__globals__, "pow", slip)
+        garbled = hex_digits(1000, 40)
     with pytest.raises(ValueError, match="from position 1032 on"):
-        join({1000: wrong, 1032: PI[1032:1072]})
+        join({1000: garbled, 1032: hex_digits(1032, 40)})
+
+
+def test_a_mistake_in_the_formula_does_not_show_up_in_the_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """All blocks have it, so they agree on the digits of some other number. Only known digits can tell."""
+    monkeypatch.setitem(hex_digits.__globals__, "term", lambda n: (term(n)[0] + (n == 500), term(n)[1]))
+    assert join({1000: hex_digits(1000, 40), 1032: hex_digits(1032, 40)}) != PI[1000:1032]
 
 
 def test_join() -> None:
@@ -118,6 +128,32 @@ def test_join() -> None:
 def test_join_refuses(blocks: dict[int, str], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         join(blocks)
+
+
+def test_read_blocks(tmp_path: Path) -> None:
+    (tmp_path / "a").write_text("9 85A308D3\n")
+    (tmp_path / "b").write_text("0 3\n")
+    assert read_blocks(tmp_path) == {9: "85A308D3", 0: "3"}
+
+
+@pytest.mark.parametrize(
+    ("other", "message"),
+    [
+        ("1 243F6A88DEADBEEF\n", "two blocks at position 1"),  # or the file names would decide which of them counts
+        ("9 85A308D3", "not a block"),  # cut short
+        ("9 85A308D3 13198A2E\n", "not a block"),
+        ("9 85A308D3\n17 13198A2E\n", "not a block"),
+        ("9 85A308DG\n", "not a block"),
+        ("9 85a308d3\n", "not a block"),
+        ("-9 85A308D3\n", "not a block"),
+        ("", "not a block"),
+    ],
+)
+def test_read_blocks_refuses(other: str, message: str, tmp_path: Path) -> None:
+    (tmp_path / "a").write_text("1 243F6A8885A308D3\n")
+    (tmp_path / "b").write_text(other)
+    with pytest.raises(ValueError, match=message):
+        read_blocks(tmp_path)
 
 
 def test_listing() -> None:
@@ -150,7 +186,7 @@ def test_bad_arguments_are_refused(command: str, message: str) -> None:
 
 @pytest.mark.parametrize("params", [{"start": "-1"}, {"blocks": "0"}, {"digits": "0"}])
 def test_bad_parameters_are_refused(params: dict[str, str]) -> None:
-    with pytest.raises(ValueError, match="start must be at least 0, blocks and digits at least 1"):
+    with pytest.raises(LoadError, match="start must be at least 0, blocks and digits at least 1"):
         load_graph(EXAMPLE / "graph.py", params)
 
 

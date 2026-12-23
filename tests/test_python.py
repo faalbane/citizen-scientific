@@ -6,6 +6,7 @@ the download, or an earlier use has left one in the cache.
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
@@ -47,7 +48,7 @@ Path("/out/seen.json").write_text(json.dumps(seen))
 print("\u03c0 \u2248 3.14")
 """
 # The outcome of the task "seen" below. Must be the same on every platform.
-GOLDEN_OUTCOME = "sha256:99e673fea1a0e18ce782261fde1b0a62eac00fa74ba2b3b4b9425d1688dc1c01"
+GOLDEN_OUTCOME = "sha256:d7bdd122838740d10c7fee2029025ec6600b62389056b99c52117a9919e584b9"
 
 compile_once = cache(engine._compile)
 
@@ -79,7 +80,7 @@ def execute_all(graph: Graph, monkeypatch: pytest.MonkeyPatch) -> dict[str, Exec
         outcomes = {task: execution.outcome for task, execution in done.items()}
         unit = resolve(plan.nodes[name], plan.manifest.runtime, outcomes)
         files = {path: blobs[digest] for path, digest in unit.files.items()}
-        done[name] = engine.execute(unit, blobs[unit.kernel], files, engine=shared_engine())
+        done[name] = engine.execute(unit, blobs[unit.kernel], files, engine=shared_engine(unit.limits.memory_bytes))
         blobs |= {digest_bytes(data): data for data in done[name].outputs.values()}
     return done
 
@@ -89,11 +90,13 @@ def write(path: Path, content: bytes) -> Path:
     return path
 
 
-def add_script(python: PythonKernel, name: str, folder: Path, **limits: int) -> None:
+def add_script(
+    python: PythonKernel, name: str, folder: Path, args: tuple[int, str] = (1, "x y"), **limits: int
+) -> None:
     python.task(
         name,
         write(folder / "main.py", SCRIPT),
-        args=[1, "x y"],
+        args=args,
         files={"in/name.txt": b"Ada", "script/helper.py": write(folder / "helper.py", b"ANSWER = 42\n")},
         limits=Limits(**limits),
     )
@@ -120,15 +123,17 @@ def test_a_script_runs_in_the_sandbox(tmp_path: Path) -> None:
 
 @pytest.mark.usefixtures("interpreter")
 def test_what_depends_on_the_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Changing a limit must not reorder sets. That it changes unseeded random numbers is documented."""
+    """Changing a limit changes nothing. Other arguments change unseeded random numbers, but never the order of a set."""
     graph = Graph("g")
     python = PythonKernel(graph)
     add_script(python, "one", tmp_path, memory_bytes=64 * 2**20)
     add_script(python, "two", tmp_path, memory_bytes=65 * 2**20)
+    add_script(python, "other", tmp_path, args=(2, "x y"))
     done = execute_all(graph, monkeypatch)
-    one, two = (json.loads(done[name].outputs["out/seen.json"]) for name in ("one", "two"))
-    assert one["set"] == two["set"]
-    assert one["random"] != two["random"]
+    one, two, other = (json.loads(done[name].outputs["out/seen.json"]) for name in ("one", "two", "other"))
+    assert one == two
+    assert one["set"] == other["set"]
+    assert one["random"] != other["random"]
 
 
 @pytest.mark.usefixtures("interpreter")
@@ -169,6 +174,7 @@ def archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> bytes:
 
 
 def serve(monkeypatch: pytest.MonkeyPatch, answer: Callable[[httpx.Request], httpx.Response]) -> None:
+    """Answer in place of the network. The content has to be a list: bytes would count as received before they are."""
     client = httpx.Client(transport=httpx.MockTransport(answer))
     monkeypatch.setattr(httpx, "stream", client.stream)
 
@@ -178,9 +184,10 @@ def test_the_interpreter_is_downloaded_once(archive: bytes, monkeypatch: pytest.
 
     def github(request: httpx.Request) -> httpx.Response:
         asked.append(request.url.host)
+        assert request.headers["accept-encoding"] == "identity", "it would not be unpacked"
         if request.url.host == "github.com":
             return httpx.Response(302, headers={"location": "https://assets.example/python.zip"})
-        return httpx.Response(200, content=archive)
+        return httpx.Response(200, content=[archive])
 
     serve(monkeypatch, github)
     for _ in range(2):
@@ -192,6 +199,10 @@ def test_the_interpreter_is_downloaded_once(archive: bytes, monkeypatch: pytest.
     assert len(asked) == 4
 
 
+def compressed(archive: bytes) -> httpx.Response:
+    return httpx.Response(200, headers={"content-encoding": "gzip"}, content=[gzip.compress(archive)])
+
+
 def unreachable(_: bytes) -> httpx.Response:
     raise httpx.ConnectError("no route to host")
 
@@ -199,9 +210,10 @@ def unreachable(_: bytes) -> httpx.Response:
 @pytest.mark.parametrize(
     ("answer", "reason"),
     [
-        (lambda archive: httpx.Response(200, content=archive[:-1]), "does not match"),
-        (lambda archive: httpx.Response(200, content=archive[:-1] + b"?"), "does not match"),
+        (lambda archive: httpx.Response(200, content=[archive[:-1]]), "does not match"),
+        (lambda archive: httpx.Response(200, content=[archive[:-1] + b"?"]), "does not match"),
         (lambda archive: httpx.Response(200, content=repeat(archive)), "larger than"),  # endless
+        (compressed, "does not match"),  # not unpacked, as a few bytes can grow to gigabytes before anybody counts
         (lambda archive: httpx.Response(404), "404"),
         (unreachable, "no route to host"),
     ],
@@ -232,18 +244,19 @@ def test_a_local_copy_replaces_the_network(archive: bytes, monkeypatch: pytest.M
         PythonKernel(Graph("g"))
     copy.write_bytes(archive)
     assert PythonKernel(Graph("g")).kernel.digest == digest_bytes(HELLO)
+    assert not (tmp_path / "cache").exists(), "it also works where nothing can be written"
 
 
 def test_a_different_standard_library_is_refused(archive: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
     """If some future Python writes zip files differently, that must not quietly change everybody's graphs."""
-    serve(monkeypatch, lambda _: httpx.Response(200, content=archive))
+    serve(monkeypatch, lambda _: httpx.Response(200, content=[archive]))
     monkeypatch.setattr("csci.python.STDLIB_DIGEST", digest_bytes(b"other"))
     with pytest.raises(InterpreterError, match="standard library"):
         PythonKernel(Graph("g"))
 
 
 def test_a_script_becomes_an_ordinary_task(archive: bytes, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    serve(monkeypatch, lambda _: httpx.Response(200, content=archive))
+    serve(monkeypatch, lambda _: httpx.Response(200, content=[archive]))
     graph = Graph("g")
     python = PythonKernel(graph)
     first = python.task("first", write(tmp_path / "count.py", b"pass"), args=[1, "x"])
@@ -279,3 +292,5 @@ def test_a_script_becomes_an_ordinary_task(archive: bytes, monkeypatch: pytest.M
     for taken in ("script/count.py", "/script/count.py", "lib/python313.zip"):
         with pytest.raises(ValueError, match="'third' cannot have files of its own at"):
             python.task("third", tmp_path / "count.py", files={taken: b"something else"})
+    with pytest.raises(TypeError, match=r"'third' must be a pathlib\.Path, not str"):
+        python.task("third", "count.py")  # type: ignore[arg-type]

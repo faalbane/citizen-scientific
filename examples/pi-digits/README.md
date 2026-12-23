@@ -34,11 +34,12 @@ or fails if they disagree. The last block is an extra one, only there to confirm
   evidence that the scripts were really run and nobody altered a digit, unless the two conspired. It does not show that
   the scripts are right, because every computer repeats the same bug faithfully.
 - **Overlap.** Neighbouring blocks reach the 8 digits they share through different intermediate results, because they
-  use different powers of 16. A mistake in the arithmetic garbles the end of a block, and garbled digits pass for the
-  right ones once in 16^8 (4 billion) times. This does not notice a digit altered in the middle of a block; the quorum
-  does.
-- **Known digits.** If every block were off by one position, they would still agree with each other. Only digits known
-  from elsewhere rule that out; see below.
+  use different powers of 16. If the arithmetic goes wrong in one of them, the end of that block is garbled, and garbled
+  digits pass for the right ones once in 16^8 (4 billion) times. This does not notice a digit altered in the middle of a
+  block; the quorum does.
+- **Known digits.** A mistake that all blocks share, such as a wrong term in the formula, goes unnoticed: they agree on
+  the digits of some other number. The same is true if every block is off by one position. Only digits of pi known from
+  elsewhere rule that out; see below.
 
 One link is taken on trust: the interpreter is a ready-made binary of the
 [cpython-wasi-build](https://github.com/brettcannon/cpython-wasi-build) project, pinned by its digest but not rebuilt

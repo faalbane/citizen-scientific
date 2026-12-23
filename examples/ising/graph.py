@@ -52,8 +52,9 @@ def graph(size: int = 32, temperatures: int = 12, seeds: int = 3, sweeps: int = 
                 g.task(
                     f"T{temperature}-{run}",
                     ising,
-                    # The magnet starts out fully ordered. Before measuring, a tenth of the sweeps lets it forget that.
-                    args=[size, temperature, seed, sweeps // 10, sweeps],
+                    # The magnet starts out fully ordered, and the sweeps before measuring let it forget that. It takes
+                    # a few dozen on a small lattice and up to 200 on the largest.
+                    args=[size, temperature, seed, max(200, sweeps // 10), sweeps],
                     limits=limits,
                     verify=verify,
                 )
