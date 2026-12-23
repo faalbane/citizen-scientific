@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from csci.kernels import build
-from csci.runtime.abi import MAX_IOVECS, MAX_OPEN_FILES, MAX_OUTPUT_FILES
+from csci.runtime.abi import MAX_CREATED_ENTRIES, MAX_IOVECS, MAX_OPEN_FILES, MAX_OUTPUT_FILES
 from csci.runtime.engine import Execution
 from csci.runtime.wasi import MODULE, SIGNATURES
 from tests.conftest import make_unit, run_wasm, wat
@@ -335,3 +335,25 @@ def test_the_number_of_buffers_in_one_call_is_limited() -> None:
         fd = 1 if name == "fd_write" else 0
         most, more = (run_wasm(performing((name, [fd, 4096, count, 1032]))) for count in (MAX_IOVECS, MAX_IOVECS + 1))
         assert (returned(most)[-1], returned(more)[-1]) == (0, 28)
+
+
+def test_the_number_of_files_and_directories_ever_created_is_limited() -> None:
+    """Also of those that were deleted again: each costs a little memory for as long as somebody holds it open."""
+    letters = "".join(
+        f"(i32.store8 (i32.const {4100 + n}) (i32.add (i32.const 97) "
+        f"(i32.and (i32.shr_u (local.get $n) (i32.const {4 * n})) (i32.const 15))))"
+        for n in range(4)
+    )
+    kernel = wat(f"""(module
+      (import "{MODULE}" "path_create_directory" (func $make (param i32 i32 i32) (result i32)))
+      (import "{MODULE}" "path_remove_directory" (func $remove (param i32 i32 i32) (result i32)))
+      (import "{MODULE}" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1) (data (i32.const 4096) "tmp/aaaa")
+      (func (export "_start") (local $n i32) (local $code i32)
+        (loop $more {letters}
+          (local.set $code (call $make (i32.const 3) (i32.const 4096) (i32.const 8)))
+          (drop (call $remove (i32.const 3) (i32.const 4096) (i32.const 8)))
+          (local.set $n (i32.add (local.get $n) (i32.const 1)))
+          (br_if $more (i32.eqz (local.get $code))))
+        (call $exit (local.get $n))))""")
+    assert run_wasm(kernel).outcome.exit_code == MAX_CREATED_ENTRIES + 1, "the first one that was refused"

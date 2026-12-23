@@ -46,14 +46,18 @@ Then these rules apply:
 1. **Any disagreement goes to the referee.** The referee is the hub's own computer running the task in the same sandbox.
    There is no counting of votes against each other: with deterministic tasks a majority of liars is still wrong.
 2. **Agreement counts in full only between independent volunteers with a history.** They must come from different networks,
-   have at least three accepted results since their last wrong one (or be approved by the operator), and answer while
-   their lease is alive. Anything less is checked by the referee first, or needs an extra vote and is checked afterwards.
+   have at least three accepted results since their last wrong one, and must not have let go of the task in between. Anything
+   less is checked by the referee first, or needs an extra vote and is checked afterwards. Volunteers whom the operator
+   approved always count in full, whatever their network and history: the operator vouches for them.
 3. **Failures always go to the referee.** Claiming that a task crashed takes no computing.
 4. **So do tasks whose answer is already public.** Agreeing with a published answer shows only that somebody can read.
 5. **Accepted results are audited at random**, after the votes are in. The probability starts at 100 % for newcomers and
    falls towards 5 % as they accumulate accepted results. It is high whenever only a few tasks were on offer, because that
-   is when two colluding volunteers are likely to be handed the same one. An idle referee audits more.
+   is when two colluding volunteers are likely to be handed the same one. With an approved volunteer among those who agree, it
+   is 5 % from the start. An idle referee audits more.
 6. **Volunteers cannot make a task fail.** Errors, timeouts and nonsense only make the referee look sooner.
+7. **Tasks are dealt at random**, and whoever returns many more than they hand in has to pause, for longer each time.
+   Otherwise colluding volunteers could return tasks until both of them hold the one they want.
 
 When an accepted result turns out to be wrong, the hub writes a retraction to the public log, records the right result, and
 recomputes what depended on it. A finished run is marked *retracted*. Volunteers who returned the same wrong answer as
@@ -61,13 +65,14 @@ somebody else are suspended, since hardware faults do not agree with each other,
 audited again, which exposes whoever else signed with them. A single wrong answer costs a volunteer only their standing:
 memory errors happen.
 
-If the hub overrules more than ten volunteers in a day, it stops and asks its operator. So many "liars" at once are more
-likely a compiler bug on one kind of processor.
+The hub's own computer can be wrong as well. Once it has overruled ten volunteers with accepted results in a day, it stops
+overruling anybody and asks its operator. So many "liars" at once are more likely a compiler bug on one kind of processor.
+Newcomers do not count here, because anybody can make up as many of them as it takes to stop a hub.
 
 ## How likely is a false result?
 
-Suppose colluding volunteers do a share *f* of all work, honestly except when they are handed all *k* copies of the same
-task. For *n* tasks, the chance that this happens at least once is 1 - (1 - f^k)^n:
+Suppose colluding volunteers do a share *f* of all work, honestly except when chance hands them all *k* copies of the same
+task. For *n* tasks, the probability that this happens at least once is 1 - (1 - f^k)^n:
 
 | tasks | quorum | f = 1 % | f = 2 % | f = 5 % | f = 10 % |
 |---:|---:|---:|---:|---:|---:|
@@ -78,16 +83,24 @@ task. For *n* tasks, the chance that this happens at least once is 1 - (1 - f^k)
 | 1,000 | 3 | 0 % | 1 % | 12 % | 63 % |
 | 10,000 | 3 | 1 % | 8 % | 71 % | 100 % |
 
-A quorum of two protects a task well and a large computation poorly. Audits are what makes lying a bad plan: one that hits
-exposes the pair and everything they ever vouched for. Lying five times survives 5 % audits with probability 77 %, twenty
-times with 36 %, sixty times with 5 %. But somebody who lies exactly once, about a task chosen by luck, gets away with it
-19 times out of 20 unless more is audited.
+A quorum of two protects a task well and a large computation poorly.
+
+**A ring that helps chance along gets much more than that.** Volunteers decide when they ask for work, and may return tasks.
+If a few keys ask at the same moment again and again, they are dealt a common task sooner or later, and one is enough. We
+simulated computations of 300 tasks with `quorum(3)`. Three keys with a long and honest record, which did 0.3 % of the work, got a
+false result into 11 of 12 of them, where the table says 0.001 %. They could not choose which task it was. So the table shows
+what a larger quorum does against accidents and opportunists. It is no protection against a patient conspiracy.
+
+What makes lying a bad plan is audits: one that hits exposes the ring and everything they ever vouched for. Lying five times
+survives 5 % audits with probability 77 %, twenty times with 36 %, sixty times with 5 %. But somebody who lies exactly once gets
+away with it 19 times out of 20 unless more is audited.
 
 What to do about it:
 
 * use `quorum(3)` for large computations and for claims that nothing exists;
 * give the referee more cores, or let it work through the results after a run: the run page shows how many were audited;
-* for anything that matters, run `csci verify --replay all`. That is the only check that does not involve probabilities.
+* for anything that matters, run `csci verify --replay all`. That is the only check that does not involve probabilities, and it
+  finds every lie, whoever agreed on it.
 
 A quorum is also worth nothing if the answer can be guessed. A search that finds nothing gives the same output for every
 range, so a volunteer could skip the work and say "nothing". Kernels should fold every case they examine into a checksum
@@ -119,10 +132,12 @@ one off the list, but then it has signed something that its own log refutes, for
 
 Kernels come from strangers. They run as WebAssembly, in a separate process at the lowest priority, with an in-memory file
 system, a virtual clock and no network. On Linux that process also gives up, before it looks at the kernel, every right to
-open files, create sockets, start programs or signal other processes (Landlock and seccomp). It never sees the volunteer's
-key. The volunteer sets the limits for memory, disk, processor cores and time.
+open files, create sockets, start programs or signal other processes (Landlock and seccomp), and it cannot take more memory
+than was set aside for the task. It never sees the volunteer's key. The volunteer sets the limits for memory, disk, processor
+cores and time.
 
-On macOS and Windows, WebAssembly is the only barrier in this version, and `csci work` says so before it starts.
+On macOS and Windows, WebAssembly is the only barrier in this version, and `csci work` says so before it starts. There, nothing
+stops a kernel that is unusually expensive to compile from taking more memory than the volunteer allowed.
 
 A hub learns a volunteer's public key, chosen name, kind of system (such as `linux-x86_64`) and, like any web server, the IP
 address, of which it keeps only a keyed hash of the network part. Results are public and permanent, together with the key
@@ -134,7 +149,8 @@ that signed them.
   [wasmtime](https://wasmtime.dev), pinned to one version. Every harness checks itself against a reference computation before
   it starts working.
 * **Confidentiality.** Everything submitted to a hub is public.
-* **An attacker with most of the computing power.** See the table above.
+* **A conspiracy of volunteers with a good record.** It does not take much computing power, see above. Audits may find it, and
+  computing everything again does.
 * **Attacks that only cost the hub time**, such as floods of requests, beyond simple limits. Newcomers share a limited
   number of places, so floods of fake volunteers cannot keep established ones from working.
 * **Losing the hub's data.** Volunteers take a log that got shorter for tampering, rightly. After a real loss, start a new

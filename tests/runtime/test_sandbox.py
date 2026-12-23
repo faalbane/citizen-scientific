@@ -6,8 +6,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import pytest
 
@@ -16,6 +17,8 @@ from csci.runtime import sandbox, selftest
 from csci.runtime.errors import HostError
 from csci.runtime.frames import FrameError, read_frame, write_frame
 from tests.conftest import HELLO, SPIN, make_unit, run_wasm, wat
+
+T = TypeVar("T")
 
 
 def test_sandbox_agrees_with_direct_execution() -> None:
@@ -311,23 +314,34 @@ def _groups_share_the_processor() -> bool:
         return False
 
 
-@pytest.mark.skipif(
-    not _groups_share_the_processor(), reason="needs a Linux that divides the processor between sessions"
-)
-def test_other_programs_go_first_even_those_of_other_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The sandbox process has the lowest priority there is. It still got half of a core that another program wanted."""
-    groups: list[str] = []
+def _seen_at_work(monkeypatch: pytest.MonkeyPatch, look: Callable[[int], T]) -> T:
+    """What ``look`` finds out about the process that runs a long task."""
+    found: list[T] = []
 
     class Spy(subprocess.Popen):  # type: ignore[type-arg]
         def kill(self) -> None:
             if self.poll() is None:
-                groups.append(Path(f"/proc/{self.pid}/autogroup").read_text(encoding="ascii"))
+                found.append(look(self.pid))
             super().kill()
 
     monkeypatch.setattr(subprocess, "Popen", Spy)
     with pytest.raises(HostError):
         sandbox.run(make_unit(SPIN, fuel=10**15), SPIN, {}, wall_seconds=2)
-    assert groups[0].endswith(" nice 19\n")
+    return found[0]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux has this priority")
+def test_a_task_only_gets_the_time_that_nobody_else_wants(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _seen_at_work(monkeypatch, os.sched_getscheduler) == os.SCHED_IDLE
+
+
+@pytest.mark.skipif(
+    not _groups_share_the_processor(), reason="needs a Linux that divides the processor between sessions"
+)
+def test_other_programs_go_first_even_those_of_other_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sandbox process has the lowest priority there is. It still got half of a core that another program wanted."""
+    group = _seen_at_work(monkeypatch, lambda pid: Path(f"/proc/{pid}/autogroup").read_text(encoding="ascii"))
+    assert group.endswith(" nice 19\n")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="only Linux has these mechanisms")

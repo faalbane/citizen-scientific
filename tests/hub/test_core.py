@@ -14,7 +14,8 @@ import pytest
 from csci import Graph, Limits, certificate, quorum
 from csci.canonical import digest_bytes
 from csci.evidence import AcceptEntry, LogView, RetractEntry
-from csci.hub.core import Conflict, Forbidden, Gone, HubError, NotFound, TooMany
+from csci.hub.core import Conflict, Forbidden, Gone, Hub, HubError, NotFound, TooMany
+from csci.hub.decisions import DOUBTFUL
 from csci.identity import Identity
 from csci.model import Outcome, Unit
 from csci.protocol import RegisterRequest
@@ -487,6 +488,19 @@ def test_votes_from_lapsed_leases_count_but_are_not_independent(world: World) ->
     assert world.one("SELECT review FROM jobs") == "audit"
 
 
+def test_answers_from_lapsed_leases_are_accepted_but_earn_no_trust(world: World) -> None:
+    """Trust is for those who can be relied on. The work itself counts as much as anybody's."""
+    world.submit(simple_graph())
+    alice, bob = world.join("alice", streak=5), world.join("bob", streak=5)
+    (hers,), (his,) = world.lease(alice), world.lease(bob)
+    world.pass_time(80)
+    world.answer(alice, hers)
+    world.answer(bob, his)
+    assert world.referee() == 1
+    for who in (alice, bob):
+        assert (about(world, who, "accepted"), about(world, who, "streak")) == (6, 5)
+
+
 def test_retrying_a_vote_is_harmless(world: World) -> None:
     world.submit(simple_graph())
     alice = world.join("alice")
@@ -607,6 +621,25 @@ def test_taking_and_returning_tasks_leaves_nothing_behind(world: World) -> None:
     assert world.rows("SELECT state FROM leases ORDER BY issued_at") == [("revoked",), ("expired",)]
     with pytest.raises(NotFound):
         world.hub.heartbeat(alice.id, "0" * 32)
+
+
+def test_heartbeats_do_not_keep_a_task_for_ever(tmp_path: Path) -> None:
+    """A computer that hangs, but still says that it is alive, would hold up a computation until somebody notices."""
+    world = World(tmp_path, max_lease_seconds=600, lease_seconds=60, straggler_seconds=10**6)
+    world.submit(simple_graph())
+    alice, bob, carol = (world.join(name, streak=9) for name in ("alice", "bob", "carol"))
+    (stuck,), (_,) = world.lease(alice), world.lease(bob)
+    for _ in range(600 // 30):
+        world.pass_time(30)
+        world.hub.heartbeat(alice.id, stuck.lease)
+    assert world.rows("SELECT state FROM leases WHERE id = ?", stuck.lease) == [("active",)]
+    world.pass_time(30)
+    with pytest.raises(Gone, match="maximum duration"):
+        world.hub.heartbeat(alice.id, stuck.lease)
+    assert world.rows("SELECT state FROM leases WHERE id = ?", stuck.lease) == [("expired",)]
+    assert len(world.lease(carol)) == 1
+    world.answer(alice, stuck)
+    assert world.one("SELECT count(*) FROM votes") == 1, "her result is welcome all the same"
 
 
 def test_a_result_for_the_lease_before_the_last_one_still_counts(world: World) -> None:
@@ -746,6 +779,9 @@ def test_votes_are_checked_field_by_field(world: World) -> None:
     attempt("never had", log=LogView(size=1, root=other))
     attempt("never had", log=LogView(size=99, root=other))
     attempt("more fuel", outcome.model_copy(update={"fuel": first.unit.limits.fuel + 1}))
+    attempt(
+        "must list stdout and stderr", outcome.model_copy(update={"outputs": {"stdout": outcome.outputs["stdout"]}})
+    )
     many = {f"out/{n}": outcome.outputs["stdout"] for n in range(1000)}
     attempt(
         "too many outputs",
@@ -933,6 +969,34 @@ def test_retraction_entries_can_be_checked_by_anyone(tmp_path: Path) -> None:
     assert retraction.outcome == truth(wrong.unit)[0] != wrong.outcome
 
 
+def test_liars_do_not_vouch_for_each_other(world: World) -> None:
+    """Three volunteers agreed on a result, so without one of them there is still a quorum. Without two there is not."""
+    keep_busy = world.submit(simple_graph(name="busy"))
+    for name in ("x", "y"):
+        world.work(world.join(name))
+    assert world.one("SELECT review FROM jobs WHERE run = ?", keep_busy) == "audit", "and the referee does not come"
+    agreed = world.submit(simple_graph(name="agreed", args=["agreed"]))
+    m1, m2, honest = (world.join(name) for name in ("m1", "m2", "honest"))
+    for who in (m1, m2, honest):
+        assert world.work(who) == 1
+    job, state = world.rows("SELECT id, state FROM jobs WHERE run = ?", agreed)[0]
+    assert state == "accepted"
+    before = world.one("SELECT priority FROM audits WHERE job = ?", job)
+
+    world.submit(simple_graph(name="lie", args=["lie"]))
+    for who in (m1, m2):
+        world.work(who, lie)
+    world.work(world.join("another"))
+    waiting = [row[0] for row in world.rows("SELECT id FROM jobs WHERE state = 'review' AND review = 'audit'")]
+    review = world.hub.next_review("execute", waiting)
+    assert review is not None
+    assert review.kind == "dispute"
+    assert world.hub.unit_executed(review, truth(review.unit)[0], reproduced=True)
+    assert [about(world, who, "proven_wrong") for who in (m1, m2, honest)] == [1, 1, 0]
+    assert world.one("SELECT priority FROM audits WHERE job = ?", job) == DOUBTFUL
+    assert before == 1, "it was only owed until then"
+
+
 def test_nobody_is_overruled_by_a_vote_the_referee_had_not_seen(world: World) -> None:
     """When it began, everybody agreed. Now it would contradict somebody, so it has to make sure of its result first."""
     world.submit(simple_graph())
@@ -1034,22 +1098,49 @@ def test_a_graph_cannot_reveal_an_undecided_result(world: World) -> None:
     assert world.one("SELECT count(*) FROM public_blobs WHERE digest = ?", digest_bytes(guess)) == 1
 
 
+def make_all_files_old(world: World) -> None:
+    for digest in list(world.hub.blobs):
+        os.utime(world.hub.blobs.path(digest), (0, 0))
+
+
 def test_garbage_collection_keeps_what_matters(world: World) -> None:
     world.submit(simple_graph())
     mallory, alice = world.join("mallory", approved=True), world.join("alice", approved=True)
     world.work(mallory, lie)
     junk = world.hub.blobs.put(b"abandoned upload")
-
-    def age_everything() -> None:
-        for digest in list(world.hub.blobs):
-            os.utime(world.hub.blobs.path(digest), (0, 0))
-
-    age_everything()
+    make_all_files_old(world)
     assert world.hub.collect_garbage() == 1
     assert junk not in world.hub.blobs
     world.work(alice)
     world.referee()
-    age_everything()
+    make_all_files_old(world)
     assert world.hub.collect_garbage() == 1, "the rejected answer"
     for (digest,) in world.rows("SELECT digest FROM public_blobs"):
         assert str(digest) in world.hub.blobs
+
+
+def test_uploads_of_a_computer_that_fell_asleep_are_kept(world: World) -> None:
+    """It has uploaded its outputs and not handed in the result. It may still do that, and does not upload them again."""
+    world.submit(simple_graph())
+    alice = world.join("alice")
+    (grant,) = world.lease(alice)
+    outcome, outputs = truth(grant.unit)
+    for data in outputs:
+        world.hub.uploaded(alice.id, grant.lease, world.hub.blobs.put(data), len(data))
+    world.pass_time(100)
+    assert world.one("SELECT state FROM leases") == "expired"
+    make_all_files_old(world)
+    assert world.hub.collect_garbage() == 0
+    world.hub.vote(alice.id, grant.lease, world.ballot(alice, grant, outcome))
+
+
+@pytest.mark.parametrize(("durable", "level"), [(True, 2), (False, 0)])
+def test_what_a_hub_has_signed_survives_a_power_cut(tmp_path: Path, durable: bool, level: int) -> None:
+    """Nobody can pull the plug in a test. But this is the setting that makes SQLite wait for the disk."""
+    Hub.create(tmp_path / "hub", "Test hub")
+    hub = Hub(tmp_path / "hub", durable=durable)
+    try:
+        with hub.db.write() as tx:
+            assert tx.execute("PRAGMA synchronous").fetchone()[0] == level
+    finally:
+        hub.close()

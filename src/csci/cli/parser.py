@@ -239,6 +239,9 @@ what to fix before you submit the graph.
 The same sources give the same file on every computer, so others can check that your
 published kernel is your published source. Everything after -- goes to the compiler.
 
+WebAssembly is a 32-bit platform: long, size_t and pointers have 32 bits. Count with
+long long, int64_t or uint64_t. The stack has 1 MiB. docs/kernels.md says more.
+
   csci kernel build sieve.c -o sieve.wasm -- -O3 -DLIMIT=100
 """,
     )

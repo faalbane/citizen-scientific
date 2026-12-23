@@ -59,10 +59,10 @@ of a copy. The result is the file `out/pi.txt` of the task `join`:
 193  BA7C9045 F12C7F99 24A19947 B3916CF7 0801F2E2 858EFC16 636920D8 71574E69
 ```
 
-That takes about 40 seconds of processor time, nearly all of it for compiling the interpreter, which every task does
-anew. Python kernels are therefore best at tasks that run for minutes or hours. `start` sets the first position,
-`blocks` the number of blocks and `digits` their length. The work grows with the position; at a million it takes a
-little over a minute:
+The first time, that takes about 40 seconds of processor time, nearly all of it for compiling the interpreter. The result
+of that is kept, and from then on each task takes about a second. Every volunteer's computer goes through the same once, so
+Python kernels are best at tasks that run for minutes or hours. `start` sets the first position, `blocks` the number of
+blocks and `digits` their length. The work grows with the position; at a million it takes about 15 seconds per task:
 
     csci run examples/pi-digits/graph.py -p start=1e6 -p digits=64
 
@@ -73,7 +73,7 @@ little over a minute:
 
 To go further out, ask volunteers:
 
-    csci submit examples/pi-digits/graph.py -p start=1e8 -p blocks=20
+    csci submit examples/pi-digits/graph.py -p start=1e7 -p blocks=20
 
 ## How we know the answer
 

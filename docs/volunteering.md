@@ -13,11 +13,12 @@ uv run csci work https://hub.example.org
 
 The first time, this creates a key pair for you, checks that your computer calculates correctly, and shows the hub's identity.
 Then it fetches tasks until you stop it. Ctrl-C once finishes the current tasks. Ctrl-C twice stops at once and gives them back.
+Ctrl-Z pauses everything until you type `fg`.
 
 | Option | Default | |
 |---|---|---|
 | `--cores N` | half of them | tasks to run at the same time |
-| `--memory SIZE` | a quarter of yours | for all tasks together |
+| `--memory SIZE` | a quarter of yours | for all tasks together. Each needs about 160 MiB more than its author allows it |
 | `--disk SIZE` | 2 GiB | for programs and data kept between tasks |
 | `--max-task-time TIME` | 6 hours | give a task back if it takes longer |
 | `--name NAME` | a random one | shown on the hub's public pages |
@@ -34,8 +35,12 @@ Tasks are programs written by people you do not know. csci treats them according
 * On Linux, the operating system enforces that a second time, in case the sandbox has a hole.
 * They run at the lowest priority, so your own programs go first, and within the limits you set.
 
-On macOS and Windows, the second barrier does not exist yet. `csci work` tells you and asks you to confirm with `--wasm-only`.
-Running it in Docker gives you the Linux protection.
+On macOS and Windows, the second barrier does not exist yet, and a task that is unusually expensive to compile can take more
+memory than you allowed. `csci work` tells you and asks you to confirm with `--wasm-only`. Running it in Docker gives you the Linux
+protection.
+
+Containers and systemd services share the processor among themselves before the priority inside them counts. If csci runs in
+one of its own, give that a low weight as well: `docker run --cpu-shares 2`, or `CPUWeight=idle` in the unit.
 
 Only volunteer for projects whose people you find trustworthy. The sandbox protects your computer. It cannot tell you whether
 your electricity serves a good purpose.

@@ -71,6 +71,16 @@ def test_a_known_hub_needs_no_key(finished: RealHub, cli: Cli, bundle: Path) -> 
     assert f"knows the hub {short_id(finished.hub.id)} from {finished.url}" in result.err
 
 
+def test_knowing_another_hub_says_nothing_about_this_one(cli: Cli, bundle: Path, home: Path) -> None:
+    """Anybody can make a hub, volunteers and a bundle. It must not count as known because some hub is."""
+    stranger = Identity.from_seed(b"h" * 32).id
+    (home / "known_hubs.json").write_text(json.dumps({"https://hub.example.org": stranger}), encoding="utf-8")
+    result = cli("verify", bundle, "--replay", "0")
+    assert result.status == 2
+    assert "taken as confirmed" not in result.err
+    assert "pass --hub-key" in result.out
+
+
 def test_the_hub_can_be_asked_for_news(finished: RealHub, cli: Cli, bundle: Path, home: Path) -> None:
     result = cli("verify", bundle, "--replay", "all", "--online", finished.url)
     assert result.status == 0

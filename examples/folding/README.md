@@ -117,10 +117,10 @@ The best of them, starting at the bracket. Dotted lines are contacts.
          P---P   P---P   P---P
 ```
 
-Longer chains need more seeds and longer searches, and that is where volunteers come in. With `sweeps=1e8` a task for
-this protein takes some minutes. If you raise `seeds` later, the hub reuses the folds it already has.
+Longer chains need more seeds and longer searches, and that is where volunteers come in. With `sweeps=3e7` a task for
+this protein takes about two minutes. If you raise `seeds` later, the hub reuses the folds it already has.
 
-    csci submit examples/folding/graph.py -p seeds=1000 -p sweeps=1e8 -p sequence=...
+    csci submit examples/folding/graph.py -p seeds=1000 -p sweeps=3e7 -p sequence=...
 
 ## References
 

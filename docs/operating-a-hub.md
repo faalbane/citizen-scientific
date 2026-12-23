@@ -42,23 +42,29 @@ check every result itself.
 The hub's own computer settles disagreements, audits results and runs certificate checkers, in the same sandbox as volunteers.
 Tasks that are too big for it are refused when a graph is submitted. In `hub.toml`:
 
-* `referee_cores`: one core keeps up with the audits of about forty volunteer cores;
-* `referee_memory_bytes`, `max_fuel`: the largest task you accept;
+* `referee_cores`: under a quorum of 2, one core keeps up with the audits of about forty volunteer cores. With certificates, it is
+  about twenty, because every task needs its checker and is computed only once. While most volunteers are new, it is about four;
+* `referee_memory_bytes`, `max_fuel`: the largest task you accept. `init` chooses the memory to fit your computer. Each core needs
+  about 200 MiB more than that;
 * `audit_rate`: the share of established volunteers' results that is executed again;
 * `idle_audits`: whether to use spare time for more. Turn it off if you pay by the processor second.
 
+If `csci hub status` shows more and more owed audits, the referee does not keep up. Nothing goes wrong because of that, but
+false results are found later.
+
 A new hub has only newcomers, whose results all need checking. If you know some of your volunteers, speed things up with
-`csci hub approve /srv/csci ID`.
+`csci hub approve /srv/csci ID`. Results on which approved volunteers agree are accepted at once, even if they share a network.
+So approve people, not computers: somebody whom you approve twice can answer for two.
 
 ## Watching it
 
-`GET /healthz` answers 200 if results are being decided and 503 with the reason if not. Point your monitoring at it.
-`csci hub status` and the dashboard show the rest.
+`GET /healthz` answers 200 if results are being decided and 503 with the reason if not, also when the hub waits for you. Point
+your monitoring at it. `csci hub status` and the dashboard show the rest.
 
-If the hub overrules more than `max_overruled_per_day` volunteers in a day, it stops judging and says that it needs you. Look
-at `csci hub volunteers`: do the suspended ones share a kind of system? Then you have probably found a bug that breaks
-reproducibility. Please report it, and do not proceed. If they look like one person with many accounts,
-`csci hub trust-referee` tells the hub to carry on.
+Once the hub has overruled `max_overruled_per_day` volunteers in a day who had results accepted before, it stops overruling
+anybody and says that it needs you. Everything on which volunteers agree goes on. Look at `csci hub volunteers`: do those with
+rejected results share a kind of system? Then you have probably found a bug that breaks reproducibility. Please report it, and
+do not proceed. If they look like one person with many accounts, `csci hub trust-referee` tells the hub to carry on.
 
 `csci hub suspend` and `reinstate` override the hub's own judgement about a volunteer, and `csci hub cancel` stops a run, whoever
 submitted it.

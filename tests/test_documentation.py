@@ -5,18 +5,51 @@ from __future__ import annotations
 import re
 import shlex
 import shutil
+import sys
 import tomllib
 from pathlib import Path
+from typing import get_args
 
 import pytest
+from starlette.routing import Route
 
 import csci
 from csci import kernels
 from csci.blobs import BlobStore
+from csci.bundle import BundleIndex
 from csci.cli.parser import build_parser
-from csci.loader import load_graph
+from csci.evidence import MAX_VOTES
+from csci.hub.app import MANIFEST_BODY, create_app
+from csci.hub.config import HubConfig
+from csci.hub.core import Hub
+from csci.hub.graphs import MAX_NODE_BYTES
+from csci.loader import load_graph, parse_params
 from csci.local import run_graph
+from csci.model import (
+    MAX_ARG_CHARS,
+    MAX_ARGS,
+    MAX_FILES,
+    MAX_GUEST_PATH,
+    MAX_NODES,
+    CertificatePolicy,
+    Limits,
+    Manifest,
+    Model,
+    QuorumPolicy,
+)
+from csci.protocol import (
+    HubInfo,
+    LeaseGrant,
+    LeaseReply,
+    LeaseRequest,
+    Platform,
+    RegisterRequest,
+    ReleaseReason,
+    ReleaseRequest,
+    VoteRequest,
+)
 from csci.runtime import abi
+from csci.text import is_plain
 
 ROOT = Path(__file__).parents[1]
 PAGES = sorted([*ROOT.glob("*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("examples/*/README.md")])
@@ -131,5 +164,111 @@ def test_the_first_kernel_and_graph(tmp_path: Path) -> None:
     (tmp_path / "sum.c").write_text(code("docs/kernels.md", "c"))
     (tmp_path / "graph.py").write_text(code("docs/kernels.md", "python"))
     assert kernels.build([tmp_path / "sum.c"], tmp_path / "sum.wasm") == "", "no warnings"
-    parts = results_of(tmp_path / "graph.py", limit="1e4")
-    assert sum(int(part["out/sum.txt"]) for part in parts.values()) == sum(n * n for n in range(10**4))
+    page = (ROOT / "docs" / "kernels.md").read_text(encoding="utf-8")
+    (limit,) = re.findall(r"^csci run graph\.py -p limit=(\S+)$", page, re.MULTILINE)
+    parts = results_of(tmp_path / "graph.py", limit=limit)
+    n = int(float(limit))
+    # With a larger limit, the numbers do not fit into 64 bits, and the first thing that newcomers compute is wrong.
+    assert sum(int(part["out/sum.txt"]) for part in parts.values()) == (n - 1) * n * (2 * n - 1) // 6
+
+
+EXAMPLE_PAGES = sorted(ROOT.glob("examples/*/README.md"))
+
+
+@pytest.mark.parametrize("page", EXAMPLE_PAGES, ids=lambda page: page.parent.name)
+def test_a_new_hub_accepts_what_the_examples_suggest_to_submit(page: Path) -> None:
+    commands = re.findall(r"^    csci submit (\S+)((?: -p \S+)*)", page.read_text(encoding="utf-8"), re.MULTILINE)
+    assert commands
+    config = HubConfig()
+    for path, options in commands:
+        params = parse_params(re.findall(r"-p (\S+)", options))
+        if params.get("sequence") == "...":
+            params["sequence"] = "HP" * 32
+        graph = load_graph(ROOT / path, params).plan()
+        for node in graph.nodes.values():
+            checker = [node.policy.checker.limits] if isinstance(node.policy, CertificatePolicy) else []
+            for limits in (node.limits, *checker):
+                assert limits.fuel <= config.max_fuel
+                assert limits.memory_bytes <= config.referee_memory_bytes
+
+
+# --- docs/protocol.md -----------------------------------------------------------------------------------
+
+PROTOCOL = (ROOT / "docs" / "protocol.md").read_text(encoding="utf-8")
+
+
+def test_the_protocol_page_lists_the_characters_that_are_refused() -> None:
+    """Another verifier that is off by one character calls an honest bundle malformed, or a malformed one fine."""
+    (text,) = re.findall(r"^\"Characters\" are Unicode code points\..*?\n\n", PROTOCOL, re.MULTILINE | re.DOTALL)
+    refused: set[int] = set()
+    for first, last in re.findall(r"U\+([0-9A-F]+)(?:\s+to\s+U\+([0-9A-F]+))?", text):
+        refused |= set(range(int(first, 16), int(last or first, 16) + 1))
+    assert refused == {code for code in range(sys.maxunicode + 1) if not is_plain(chr(code))}
+
+
+def test_the_protocol_page_states_the_limits_that_apply() -> None:
+    def bounds(model: type[Model], field: str) -> tuple[int, int]:
+        found = {type(limit).__name__: limit for limit in model.model_fields[field].metadata}
+        if "MinLen" in found:
+            return found["MinLen"].min_length, found["MaxLen"].max_length
+        return found["Ge"].ge, found["Le"].le
+
+    rows = dict(re.findall(r"^\| (`[^|]*?|paths of files) \| (.*) \|$", PROTOCOL, re.MULTILINE))
+    expected = {
+        "`nodes`": f"1 to {MAX_NODES:,}. A hub accepts up to {MAX_NODE_BYTES // 2**20} MiB for each and "
+        f"{MANIFEST_BODY // 2**20} MiB for the whole",
+        "`kernels`": "{} to {:,} of".format(*bounds(Manifest, "kernels")),
+        "`args`": f"up to {MAX_ARGS:,}, each up to {MAX_ARG_CHARS:,} characters",
+        "`env`": f"up to {MAX_ARGS:,}. ",
+        "`files`": f"up to {MAX_FILES:,}, ",
+        "paths of files": f"up to {MAX_GUEST_PATH:,} characters",
+        "`fuel`": "1 to 10^15",
+        "`memory_bytes`": "65,536 to 2^32",
+        "`output_bytes`": "0 to 2^30",
+        "`quorum`": "{} to {}".format(*bounds(QuorumPolicy, "quorum")),
+        "`outputs` of a policy": "{} to {}, ".format(*bounds(CertificatePolicy, "outputs")),
+        "`votes`, `dissent`": f"up to {MAX_VOTES} ",
+    }
+    for row, beginning in expected.items():
+        assert rows[row].startswith(beginning), row
+    assert bounds(Limits, "fuel") == (1, 10**15)
+    assert bounds(Limits, "memory_bytes") == (65_536, 2**32)
+    assert bounds(Limits, "output_bytes") == (0, 2**30)
+
+
+def test_the_protocol_page_names_everything_that_can_be_sent() -> None:
+    for words in (Platform, ReleaseReason):
+        for word in get_args(words):
+            assert f"`{word}`" in PROTOCOL
+    for model in (
+        HubInfo,
+        RegisterRequest,
+        LeaseRequest,
+        LeaseGrant,
+        LeaseReply,
+        ReleaseRequest,
+        VoteRequest,
+        BundleIndex,
+    ):
+        for name, field in model.model_fields.items():
+            assert re.search(rf"\b{field.alias or name}\b", PROTOCOL), f"{model.__name__}.{name}"
+
+
+def test_the_protocol_page_lists_every_path(tmp_path: Path) -> None:
+    Hub.create(tmp_path / "hub", "A hub")
+    hub = Hub(tmp_path / "hub")
+    try:
+        routes = [route for route in create_app(hub).routes if isinstance(route, Route)]
+    finally:
+        hub.close()
+    offered = {
+        (method, re.sub(r"\{\w+\}", "{}", route.path))
+        for route in routes
+        for method in (route.methods or set()) - {"HEAD"}
+        if route.path.startswith("/v1/")
+    }
+    listed = set()
+    for row in re.findall(r"^\| `(?:GET|PUT|POST) /.*? \|", PROTOCOL, re.MULTILINE):
+        method = row[3:].split()[0]
+        listed |= {(method, re.sub(r"\{\w+\}", "{}", path)) for path in re.findall(r"(/v1/[^` ]+)`", row)}
+    assert listed == offered

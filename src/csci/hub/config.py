@@ -67,9 +67,8 @@ class HubConfig(BaseModel):
     def load(cls, path: Path) -> Self:
         try:
             text = path.read_text(encoding="utf-8")
-            if (
-                not text.strip()
-            ):  # a disk that was full, or a crash. It must not silently open an approved-only hub to everybody
+            if not text.strip():
+                # A disk that was full, or a crash. That must not silently open an approved-only hub to everybody.
                 raise ConfigError(f"{path} is empty; restore it from a backup")
             return cls._parse(text, str(path))
         except FileNotFoundError:

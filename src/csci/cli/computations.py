@@ -74,16 +74,20 @@ def submit(args: argparse.Namespace, console: Console) -> int:
 def _check_limits(plan: Plan, hub: HubInfo) -> None:
     """The hub would say so as well, but only after everything was uploaded."""
     for node in plan.nodes.values():
-        if node.limits.fuel > hub.max_fuel:
-            raise CliError(
-                f"task {node.id} may use {node.limits.fuel:.1e} fuel, and {hub.name} accepts up to {hub.max_fuel:.1e}. Split the "
-                "work into smaller tasks."
-            )
-        if node.limits.memory_bytes > hub.max_memory_bytes:
-            raise CliError(
-                f"task {node.id} may use {format_size(node.limits.memory_bytes)} of memory, and {hub.name} accepts up to "
-                f"{format_size(hub.max_memory_bytes)}."
-            )
+        programs = [(f"task {node.id}", node.limits)]
+        if isinstance(node.policy, CertificatePolicy):
+            programs.append((f"the checker of task {node.id}", node.policy.checker.limits))
+        for program, limits in programs:
+            if limits.fuel > hub.max_fuel:
+                raise CliError(
+                    f"{program} may use {limits.fuel:.1e} fuel, and {hub.name} accepts up to {hub.max_fuel:.1e}. Split the "
+                    "work into smaller tasks."
+                )
+            if limits.memory_bytes > hub.max_memory_bytes:
+                raise CliError(
+                    f"{program} may use {format_size(limits.memory_bytes)} of memory, and {hub.name} accepts up to "
+                    f"{format_size(hub.max_memory_bytes)}."
+                )
 
 
 def _describe(console: Console, graph: Graph, plan: Plan, hub: str) -> None:
@@ -126,9 +130,10 @@ def risk_warning(plan: Plan) -> str:
     if risk <= RISK_WORTH_MENTIONING:
         return ""
     return (
-        f"if volunteers who lie together did {ASSUMED_COLLUSION:.0%} of the work, they would agree on at least one false result "
-        f"with a probability of {risk:.0%}. Consider quorum({max(3, min(sizes) + 1)}), ask the operator for more audits, and "
-        "check the finished run with csci verify --replay all."
+        f"if volunteers who lie together did {ASSUMED_COLLUSION:.0%} of the work, chance alone would let them agree on a false "
+        f"result with a probability of {risk:.0%}, and with some effort they get further. Consider "
+        f"quorum({max(3, min(sizes) + 1)}), ask the operator for more audits, and check the finished run with "
+        "csci verify --replay all."
     )
 
 

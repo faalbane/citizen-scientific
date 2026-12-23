@@ -9,8 +9,8 @@ disagree, that is a bug in one of them.
 
 **Canonical JSON** is the subset of [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) without floating-point numbers: objects
 with ASCII keys sorted by byte value, arrays, strings, integers up to ±(2^53 - 1), booleans and null, in UTF-8 without
-whitespace. Readers reject duplicate keys, floating-point numbers and nesting deeper than 64 levels. Every field of an object is
-always present; a missing value is `null`.
+whitespace. Readers reject duplicate keys, floating-point numbers and nesting deeper than 64 levels. In everything that is hashed
+or signed, every field is present, and a missing value is `null`. In a request, fields with a default may be left out.
 
 **Structured objects** are hashed and signed with a prefix that says what they are:
 
@@ -21,8 +21,12 @@ always present; a missing value is `null`.
 `kind` is one of `unit`, `core`, `seed`, `outcome`, `policy`, `manifest`, `submission`, `attestation`, `receipt`, `retracted`,
 `request`, `response`. Plain files are hashed as they are.
 
-**Identities** are Ed25519 public keys, written `ed25519:` followed by 64 lowercase hex digits. The seven encodings of points of
-small order are refused. Signatures are base64.
+**Identities** are Ed25519 public keys, written `ed25519:` followed by 64 lowercase hex digits. Keys for which anybody can make
+signatures are refused: the seven values that libsodium's `ge25519_has_small_order` knows, each with either sign bit, hence
+fourteen keys.
+
+**Signatures** are standard base64 with padding, 88 characters. Only the canonical spelling is valid: encoding the 64 bytes again
+must give the same text.
 
 ## Work
 
@@ -35,13 +39,48 @@ An **outcome** is `{status, reason, exit_code, fuel, outputs}`; see [the runtime
 
 A **policy** is `{mode: "quorum", quorum}` or `{mode: "certificate", checker: {kernel, args, limits}, outputs}`.
 
-Under a certificate policy, outcomes are reported in reduced form: fuel 0, and only the outputs the policy names. The checker is a
-unit with the task's runtime and files, plus every named output under `claim/`, and the environment variable `CSCI_CHALLENGE`
-set to 64 random hex digits by whoever runs it. It accepts by succeeding.
+Under a certificate policy, a success is reported in reduced form: fuel 0, and only the outputs the policy names. If one of them
+is missing, it is a failure: `{status: "failed", reason: "missing_output", exit_code: null, fuel: 0}` with `stdout` and `stderr` as
+its outputs. Every other failure is reported in full, as under a quorum.
+
+The checker is a unit with the policy's kernel, `args` and `limits` and the task's runtime and files, plus every named output
+under `claim/`, such as `claim/out/fold.txt` or `claim/stdout`, and the environment variable `CSCI_CHALLENGE` set to 64 random hex
+digits by whoever runs it. It accepts by succeeding.
 
 A **manifest** is `{schema: "csci/manifest/v1", runtime, name, title, description, url, contact, license, kernels, nodes}`. A node is
 `{id, kernel, args, env, files, limits, policy}`, where each file is `{blob: digest}` or `{node, output}`. A node becomes a unit once
-the outcomes of all nodes it refers to are known.
+the outcomes of all nodes it refers to are known. Nodes must not depend on each other in a circle, and of a node with a certificate
+policy, others can only read the outputs that the policy names.
+
+### Which values are allowed
+
+Hubs and verifiers refuse everything else as malformed.
+
+| | |
+|---|---|
+| `name`, `id`, names of kernels and runs | 1 to 128 letters, digits, `.`, `_` and `-`, beginning with a letter or digit |
+| `title`, `contact`, `license` | one line of 1 to 200 characters |
+| `description` | up to 10,000 characters, with LF between lines |
+| `url`, `source` | up to 2,000 characters, beginning with `http://` or `https://`, no spaces |
+| `runtime` | 1 to 128 characters |
+| `kernels` | 1 to 1,000 of `name: {digest, source}`. Every kernel and checker that a node uses has to be among them |
+| `nodes` | 1 to 50,000. A hub accepts up to 2 MiB for each and 64 MiB for the whole manifest |
+| `args` | up to 1,024, each up to 65,536 characters without NUL |
+| `env` | up to 1,024. Names are up to 128 letters, digits and `_`, not beginning with a digit, and in a manifest not with `CSCI_`. Values are like arguments |
+| `files` | up to 10,000, for a checker including the claimed outputs |
+| paths of files | up to 1,024 characters: parts of 1 to 255 letters, digits, `.`, `_`, `+`, `@`, `=` and `-`, separated by `/`, but neither `.` nor `..`. The first part is not `out`, `tmp`, `dev` or `proc`, and in a manifest not `claim`. Nothing can be both a file and a directory |
+| names of outputs | `stdout`, `stderr`, or a path below `out/` |
+| `fuel` | 1 to 10^15 |
+| `memory_bytes` | 65,536 to 2^32 |
+| `output_bytes` | 0 to 2^30 |
+| `quorum` | 1 to 9 |
+| `outputs` of a policy | 1 to 64, sorted, each once |
+| `votes`, `dissent` | up to 64 each |
+
+"Characters" are Unicode code points. Where a line of text is expected, these are refused because they hide, move or reorder what
+people read, or mean nothing: U+0000 to U+001F, U+007F to U+00A0, U+00AD, U+061C, U+1680, U+180E, U+2000 to U+200F, U+2028 to
+U+202F, U+205F to U+206F, U+3000, U+D800 to U+F8FF, U+FDD0 to U+FDEF, U+FEFF, U+FFF0 to U+FFFB, U+FFFE, U+FFFF, U+13430 to U+1343F,
+U+1BCA0 to U+1BCA3, U+1D173 to U+1D17A, U+E0000 to U+E00FF, and U+F0000 to U+10FFFF.
 
 ## Evidence
 
@@ -73,7 +112,8 @@ csci-retracted sha256:52159c09…
 — ed25519:4f0c… Az3grlgt…
 ```
 
-The digest there is of kind `retracted` over the ascending list of the indexes of all retracted entries.
+The digest there is of kind `retracted` over the ascending list of the indexes of all retracted entries, without repetition. The
+identity in front of the signature is the hub's as well.
 
 ## HTTP
 
@@ -86,38 +126,45 @@ except where noted.
 |---|---|
 | `Csci-Identity` | the caller |
 | `Csci-Timestamp` | Unix time in seconds, at most 300 off the hub's clock (`time` in `GET /v1/hub`) |
-| `Csci-Nonce` | 32 random hex digits, never used before |
+| `Csci-Nonce` | 32 random lowercase hex digits, never used before |
 | `Csci-Body-Sha256` | hex digest of the body |
 | `Csci-Signature` | over kind `request`: `{hub, method, path, body_sha256, timestamp, nonce}` |
 
 **Answers** to any request with a `Csci-Nonce` carry `Csci-Hub-Signature`, over kind `response`: `{hub, method, path, nonce,
 identity, status, body_sha256}`. `identity` is the request's `Csci-Identity`, or empty. The nonce alone would not do: somebody in
 between could put it on a question of their own and pass on the hub's genuine answer to that. A client that has pinned a hub's
-key treats everything else as a network failure. In particular, only a signed refusal (403, 404 or 410) ends a task. Files are the
-exception: their digest is their name.
+key treats everything else as a network failure. Files are the exception: their digest is their name.
 
-A signed 401, 408, 429 or 5xx is not a refusal. The caller signs the request again, after setting its clock by `GET /v1/hub` in the
-case of 401, or tries again later.
+Errors are `{"error": "…"}` with one of these statuses, and only if the answer is signed do they mean anything:
 
-Errors are `{"error": "…"}` with a suitable status.
+| Status | What the caller does |
+|---|---|
+| 401 | sets its clock by `GET /v1/hub`, and signs the request again with another nonce |
+| 408, 429, 5xx | tries again later |
+| 403, 404, 410 | stops: this is not allowed, not known, or no longer wanted. For a harness, the task is over |
+| 400, 409, 413 | gives up: the same request will be refused again. It is malformed, contradicts what the hub knows, or is too large. A harness returns the task with the reason `declined` |
 
 ### For volunteers (signed)
 
 | | |
 |---|---|
-| `POST /v1/workers` | register: `{name, platform}` |
-| `POST /v1/leases` | ask for work: `{slots, memory_bytes, runtime}`. Answer: `{leases: [{lease, unit, policy}], retry_after, waiting, drained}` |
-| `POST /v1/leases/{lease}/heartbeat` | every `heartbeat_seconds`. 410 means stop. An expired lease comes back to life |
-| `PUT /v1/leases/{lease}/outputs/{digest}` | upload an output (the file itself) |
+| `POST /v1/workers` | register, or change the name: `{name, platform}`. The name is one line of 1 to 40 characters, the platform `linux-x86_64`, `linux-arm64`, `macos-arm64`, `macos-x86_64`, `windows-x86_64` or `other` |
+| `POST /v1/leases` | ask for up to `slots` (1 to 256) tasks that need up to `memory_bytes` each: `{slots, memory_bytes, runtime}`. Answer: `{leases: [{lease, unit, policy}], retry_after, waiting, drained}`. `retry_after` are seconds, `waiting` says for how many tasks this volunteer cannot be used and why, and `drained` that there is nothing left to compute |
+| `POST /v1/leases/{lease}/heartbeat` | every `heartbeat_seconds`, without a body. 410 means stop |
+| `PUT /v1/leases/{lease}/outputs/{digest}` | upload an output (the file itself), at most `output_bytes` for the whole task. Empty files need not be uploaded |
 | `POST /v1/leases/{lease}/result` | `{vote, outcome}`, after the uploads. Repeating it is harmless |
-| `POST /v1/leases/{lease}/release` | give the task back: `{reason, detail}` |
+| `POST /v1/leases/{lease}/release` | give the task back: `{reason, detail}`, the latter a text of up to 2,000 characters. Reasons: `shutdown` and `cancelled` if the same volunteer may take it again, `declined` and `timeout` if it is not for this computer, and `crashed`, `engine`, `mismatch`, `protocol`, `stack_overflow` and `unsupported` if the sandbox failed |
+
+A lease expires after three intervals without a heartbeat, and the task goes to somebody else. The next heartbeat brings it back to
+life as long as the task is undecided and the lease is not older than the hub allows, usually a day. A result is welcome under an
+expired lease as well.
 
 ### For scientists (signed, by keys the operator allowed)
 
 | | |
 |---|---|
 | `PUT /v1/blobs/{digest}` | upload a kernel or input file. Files that are already public need not be uploaded |
-| `POST /v1/runs` | `{manifest, signature}`; the signature is over kind `submission`: `{hub, manifest}` |
+| `POST /v1/runs` | `{manifest, signature}`. The signature is over kind `submission`: `{hub, manifest}`, with the digest of kind `manifest`. Answer: `{run}` |
 | `POST /v1/runs/{run}/cancel` | |
 
 ### For everybody
@@ -126,7 +173,7 @@ Errors are `{"error": "…"}` with a suitable status.
 |---|---|
 | `GET /v1/hub` | `{hub, name, version, runtime, time, registration, heartbeat_seconds, max_fuel, max_memory_bytes}` |
 | `GET /v1/stats`, `/v1/runs` | what the hub is doing |
-| `GET /v1/runs/{run}` | one computation. `progress` has a letter for every task in topological order: `w` waiting, `p` in progress, `c` being checked by the hub, `d` done, `f` failed, `s` skipped, `x` cancelled |
+| `GET /v1/runs/{run}` | one computation. `manifest` is the digest of the manifest's canonical JSON as a file, to be fetched from `/v1/blobs/`. `progress` has a letter for every task in topological order: `w` waiting, `p` in progress, `c` being checked by the hub, `d` done, `f` failed, `s` skipped, `x` cancelled |
 | `GET /v1/runs/{run}/nodes/{offset}` | up to 500 tasks from there on; `next` is where to go on, or `null` |
 | `GET /v1/runs/{run}/contributors` | who computed its accepted results |
 | `GET /v1/workers`, `/v1/workers/{id}` | volunteers |
@@ -134,9 +181,12 @@ Errors are `{"error": "…"}` with a suitable status.
 | `GET /v1/log/checkpoint` | the current checkpoint (text) |
 | `GET /v1/log/entries/{index}` | one entry |
 | `GET /v1/log/leaves/{size}` | the hashes of the first `size` entries, 32 bytes each |
-| `GET /v1/log/retracted/{size}` | indexes retracted by the first `size` entries |
-| `GET /v1/log/inclusion/{index}/{size}`, `/v1/log/consistency/{first}/{second}` | proofs, as base64 hashes |
+| `GET /v1/log/retracted/{size}` | `{retracted: [index, …]}` by the first `size` entries |
+| `GET /v1/log/inclusion/{index}/{size}`, `/v1/log/consistency/{first}/{second}` | `{proof: [hash, …]}` as in RFC 6962, the hashes in base64 |
+| `GET /v1/log/recent` | the latest entries in brief, for the dashboard |
 | `GET /healthz` | 200 or 503 |
+
+A size beyond the end of the log is an error (400).
 
 ## What a harness must do
 
@@ -148,14 +198,37 @@ Errors are `{"error": "…"}` with a suitable status.
 
 ## Bundles
 
-A bundle is a zip archive of `bundle.json` (`{schema: "csci/bundle/v1", hub, run, nodes: {id: index}, retracted}`), `manifest.json`,
-`checkpoint`, `leaves`, `entries/{index}.json` and `blobs/{hex digest}`. Whoever is told that a bundle is fine believes everything
-they find in it, so it must not hold anything that was not checked, and no program may find something else in it than the verifier
-did. Hence: only the entries and blobs that the computation needs; every member a regular file, stored or deflated; one directly
-after the other from the first byte on, without comments, extra fields (but for the offsets of files beyond 2 GiB) or other data
-in between, before or after.
+A bundle is a zip archive with these members, all of them in canonical JSON unless noted:
 
-A verifier refuses anything else, and checks in this order:
+| | |
+|---|---|
+| `bundle.json` | `{schema: "csci/bundle/v1", hub, run, nodes: {id: index}, retracted}`: the hub's identity, the index of the `run` entry, the index of each task's `accept` entry, and the indexes of all retracted entries |
+| `manifest.json` | the manifest |
+| `checkpoint` | the hub's checkpoint (text), with the hub's signature and no other |
+| `leaves` | the hashes of all entries that the checkpoint covers, 32 bytes each |
+| `entries/{index}.json` | the entries that `bundle.json` names, and no others |
+| `blobs/{hex digest}` | the needed files, and no others |
+
+Needed are: every kernel in the manifest's `kernels`, every input file of every task, whether it comes from the manifest or from
+another task, all outputs of tasks under a certificate policy, and all outputs of tasks that no other task reads from. Every task
+must have succeeded; there are no bundles of partial results.
+
+Whoever is told that a bundle is fine believes everything they find in it. So it holds nothing that was not checked, and no program
+may find something else in it than the verifier did. A zip file says most things twice, and programs differ in what they believe.
+Hence there is only one valid way to write one, down to the last byte outside the compressed content:
+
+- The members follow each other from the first byte on, then their directory in the same order, then the end, and nothing else.
+- Every member is stored or deflated, and what is deflated ends where its member ends. Flags and disk numbers are 0, times and dates
+  say midnight on 1 January 1980, and there are no comments. It takes version 2.0 to extract, and it was made by the same version on
+  Unix (3), with the external attributes `0o644 << 16`.
+- CRC-32 and both sizes are given in front of the member as well as in the directory. No member is larger than 2^31 - 1 bytes.
+- If a member begins beyond 2^31 - 1, its directory entry says offset 2^32 - 1, version 4.5 twice, and has the ZIP64 field with the
+  real offset alone. There are no other extra fields.
+- If there are more than 65,535 members, or the directory begins beyond 2^31 - 1 or is larger than that, the end consists of the
+  ZIP64 record (56 bytes, version 4.5), its locator, and the usual record, in which numbers that do not fit are all ones.
+  Otherwise it is the usual record alone.
+
+A verifier refuses anything else, also a JSON file that is not in canonical form, and checks in this order:
 
 1. the checkpoint's signature, and that the leaves give its root;
 2. the list of retractions;

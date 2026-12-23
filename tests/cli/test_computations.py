@@ -126,8 +126,18 @@ def test_other_refusals_are_passed_on(cli: Cli, world: World, tmp_path: Path) ->
 @pytest.mark.parametrize(
     ("limits", "complaint"),
     [
-        ("fuel=2 * 10**13", "task big may use 2.0e+13 fuel, and A csci hub accepts up to 1.0e+13. Split the work into"),
-        ("memory_bytes=3 * 2**30", "task big may use 3.0 GiB of memory, and A csci hub accepts up to 2.0 GiB."),
+        (
+            "limits=Limits(fuel=2 * 10**13)",
+            "task big may use 2.0e+13 fuel, and A csci hub accepts up to 1.0e+13. Split the work into",
+        ),
+        (
+            "limits=Limits(memory_bytes=3 * 2**30)",
+            "task big may use 3.0 GiB of memory, and A csci hub accepts up to 2.0 GiB.",
+        ),
+        (
+            "verify=certificate(k, outputs=['stdout'], limits=Limits(memory_bytes=3 * 2**30))",
+            "the checker of task big may use 3.0 GiB of memory, and A csci hub accepts up to 2.0 GiB.",
+        ),
     ],
 )
 def test_tasks_that_are_too_large_are_noticed_before_anything_is_uploaded(
@@ -136,9 +146,10 @@ def test_tasks_that_are_too_large_are_noticed_before_anything_is_uploaded(
     monkeypatch.setattr(HubClient, "upload", lambda *_: pytest.fail("nothing may be uploaded"))
     path = tmp_path / "graph.py"
     path.write_text(
-        "from csci import Graph, Limits\n"
+        "from csci import Graph, Limits, certificate\n"
         "graph = Graph('large')\n"
-        f"graph.task('big', graph.kernel('k', b'kernel'), limits=Limits({limits}))\n"
+        "k = graph.kernel('k', b'kernel')\n"
+        f"graph.task('big', k, {limits})\n"
     )
     result = cli("submit", path, "--yes")
     assert result.status == 2

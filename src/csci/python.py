@@ -20,8 +20,8 @@ any other kernel. What to expect:
 
 * The standard library is there, except for what needs threads, processes, the network or a C library such as ``zlib``,
   ``sqlite3`` or ``ctypes``. Packages with compiled parts, NumPy among them, do not work.
-* A computer that runs its first Python task compiles the interpreter once, which takes about ten seconds of CPU time.
-  After that, a script runs about four times slower than usual.
+* A computer that runs its first Python task compiles the interpreter, which takes about ten seconds of CPU time, and
+  keeps the result. After that, a script runs about four times slower than usual.
 * Random numbers are the same each time a task is repeated, but differ between tasks with other arguments, environment
   or files. Pass a seed in ``args`` if they matter.
 """
@@ -56,7 +56,7 @@ _STDLIB_FOLDER: Final = "lib/python3.13/"  # in the download
 _STDLIB_PATH: Final = "lib/python313.zip"  # in the sandbox: where CPython looks when PYTHONHOME is /
 
 # Without a fixed hash seed, sets of strings would be ordered by the sandbox's random numbers, and the output of a
-# script that prints one would change along with unrelated details of the task, such as its memory limit.
+# script that prints one would change along with unrelated details of the task, such as the name of an input file.
 _ENVIRONMENT: Final = {"PYTHONHOME": "/", "PYTHONHASHSEED": "0"}
 
 
