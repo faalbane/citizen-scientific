@@ -1,0 +1,61 @@
+"""The documentation makes claims. The ones a machine can check are checked here."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import csci
+from csci.runtime import abi
+
+ROOT = Path(__file__).parents[1]
+PAGES = sorted([*ROOT.glob("*.md"), *ROOT.glob("docs/*.md"), *ROOT.glob("examples/*/README.md")])
+
+
+def anchors(page: Path) -> set[str]:
+    """The anchors GitHub derives from headings."""
+    found = set()
+    for heading in re.findall(r"^#+ (.+)$", page.read_text(encoding="utf-8"), re.MULTILINE):
+        text = re.sub(r"[`*]|\[([^\]]*)\]\([^)]*\)", r"\1", heading).strip().lower()
+        found.add(re.sub(r"[^\w\- ]", "", text).replace(" ", "-"))
+    return found
+
+
+@pytest.mark.parametrize("page", PAGES, ids=lambda page: str(page.relative_to(ROOT)))
+def test_links_lead_somewhere(page: Path) -> None:
+    text = re.sub(r"```.*?```", "", page.read_text(encoding="utf-8"), flags=re.DOTALL)
+    for target in re.findall(r"\]\(([^)\s]+)\)", text):
+        if re.match(r"[a-z]+:", target):
+            continue
+        path, _, anchor = target.partition("#")
+        destination = (page.parent / path).resolve() if path else page
+        assert destination.exists(), f"{target} does not exist"
+        if anchor:
+            assert anchor in anchors(destination), f"{target}: no such heading"
+
+
+def test_versions_agree() -> None:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert project["version"] == csci.__version__
+    assert f"wasmtime=={abi.ENGINE_VERSION}" in project["dependencies"]
+    assert f"## [{csci.__version__}]" in (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert f"\nversion: {csci.__version__}\n" in (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    for page in ("docs/runtime.md", "CHANGELOG.md"):
+        assert abi.RUNTIME_ID in (ROOT / page).read_text(encoding="utf-8")
+
+
+def test_the_odds_in_the_trust_model_are_right() -> None:
+    text = (ROOT / "docs" / "trust-model.md").read_text(encoding="utf-8")
+    rows = re.findall(r"^\| ([\d,]+) \| (\d) \| (\d+) % \| (\d+) % \| (\d+) % \| (\d+) % \|$", text, re.MULTILINE)
+    assert len(rows) == 6
+    for tasks, quorum, *stated in rows:
+        n, k = int(tasks.replace(",", "")), int(quorum)
+        for share, percent in zip((0.01, 0.02, 0.05, 0.10), stated, strict=True):
+            exact = 100 * (1 - (1 - share**k) ** n)
+            assert abs(exact - int(percent)) <= 0.51, (tasks, quorum, share, exact)
+    for lies, percent in ((5, 77), (20, 36), (60, 5)):
+        assert round(100 * 0.95**lies) == percent
+        assert f"{percent} %" in text

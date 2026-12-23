@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from csci.canonical import digest_bytes
-from csci.model import Limits, Outcome, Unit
+from csci.model import Limits, Outcome, QuorumPolicy, Unit, policy_digest
 from csci.runtime import abi
 
 D = digest_bytes(b"")
@@ -30,10 +30,18 @@ def test_unit_key_is_a_pure_function_of_content() -> None:
     assert len({first.key, unit().key, *(item.key for item in different)}) == 8
 
 
-def test_unit_key_is_frozen() -> None:
-    """Changing this value breaks every receipt ever issued. Bump the protocol version instead."""
-    frozen = unit(args=["a"], env={"K": "v"}, files={"in/x": D})
-    assert frozen.key == "sha256:6ff75999e33087529dbc5bd4222813063bd46306953bc3513c0d8d37a204b1b5"
+def test_digests_are_frozen() -> None:
+    """Every receipt ever issued depends on these. If one changes, the protocol's version has to change with it."""
+    frozen = unit(runtime="csci-wasi-1+wasmtime-51.0.0", args=["a"], env={"K": "v"}, files={"in/x": D})
+    assert frozen.key == "sha256:c8a616a4323ea621da7080f506289cda013570880b4760531c1972100908d5c0"
+    assert frozen.core_key == "sha256:5b77a37914631b755ff9115ab72d8be27e9779e26cc755b83e36cfd889d9b572"
+    assert frozen.random_seed.hex() == "22e1fb7db57cbffc4ff54a9e1c9176d67238c320e49c9285ccf96d7cf095c7cc"
+    outcome = Outcome(status="ok", reason="exit", exit_code=0, fuel=5, outputs={"stdout": D, "stderr": D})
+    assert outcome.digest == "sha256:879025a6d6f6d07454fd3a7fae5768bcf15e4b953cb92dbfd71cdf678cc0bb6f"
+    assert (
+        policy_digest(QuorumPolicy(quorum=2))
+        == "sha256:4bc3bcbe1fbb2396d523def47e9461f2cb9f3e0d1dae63f555f76e4a4cd23d7e"
+    )
 
 
 @pytest.mark.parametrize(
