@@ -251,8 +251,8 @@ class Decisions(Graphs):
 
     def _queue_audit(self, tx: sqlite3.Connection, job: int, priority: float) -> None:
         if priority < OWED:
-            queued = tx.execute("SELECT count(*) FROM audits").fetchone()[0]
-            if self._random.random() >= priority or queued >= AUDIT_QUEUE_LIMIT:
+            optional = tx.execute("SELECT count(*) FROM audits WHERE priority < ?", (OWED,)).fetchone()[0]
+            if self._random.random() >= priority or optional >= AUDIT_QUEUE_LIMIT:
                 return
         tx.execute(
             "INSERT INTO audits (job, priority, not_before) VALUES (?, ?, ?) "
@@ -274,9 +274,8 @@ class Decisions(Graphs):
     def _strike(self, tx: sqlite3.Connection, worker: str) -> None:
         """One wrong result. Could be a cosmic ray, so it costs trust first and membership only when it keeps happening."""
         tx.execute(
-            f"UPDATE workers SET overruled_at = CASE WHEN {_HAS_A_RECORD} THEN :now ELSE overruled_at END, "
-            "rejected = rejected + 1, streak = 0 WHERE id = :worker",
-            {"worker": worker, "now": self.now(), "probation": self.config.probation},
+            "UPDATE workers SET overruled_at = ?, rejected = rejected + 1, streak = 0 WHERE id = ?",
+            (self.now(), worker),
         )
         row = tx.execute("SELECT accepted, rejected FROM workers WHERE id = ?", (worker,)).fetchone()
         if row["rejected"] >= max(MIN_STRIKES, row["accepted"] / 100):
@@ -645,11 +644,16 @@ class Decisions(Graphs):
 
         If a compiler bug made one family of processors compute differently, every honest volunteer who owns one would
         look like a liar. Better to stop and ask than to throw them all out. Those who never had a result accepted do not
-        count, and are not protected: anybody can make up as many of them as it takes to stop a hub.
+        count, and are not protected: anybody can make up as many of them as it takes to stop a hub. For the same reason,
+        everybody on one network counts as one, except those whom the operator approved.
         """
         row = row_or_none(tx.execute("SELECT value FROM meta WHERE key = 'breaker_reset'"))
         since = max(self.now() - 86400, float(row["value"]) if row is not None else 0.0)
-        count = tx.execute("SELECT count(*) FROM workers WHERE overruled_at > ?", (since,)).fetchone()[0]
+        count = tx.execute(
+            "SELECT count(DISTINCT CASE WHEN approved THEN id ELSE network END) FROM workers "
+            f"WHERE overruled_at > :since AND {_HAS_A_RECORD}",
+            {"since": since, "probation": self.config.probation},
+        ).fetchone()[0]
         return int(count) >= self.config.max_overruled_per_day
 
     def _ask_operator(self, tx: sqlite3.Connection, review: Review) -> None:

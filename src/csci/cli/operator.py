@@ -270,10 +270,7 @@ def _overruled_lately(tx: sqlite3.Connection, now: float) -> Counter[str]:
     If nearly all of them share one, they are hardly liars. The hub itself stops only once it has overruled many volunteers
     with a record, because anybody can make up new ones. On a hub where all are new, this is where the operator can see it.
     """
-    query = (
-        "SELECT w.platform, count(DISTINCT w.id) AS volunteers FROM votes v JOIN workers w ON w.id = v.worker "
-        "WHERE v.verdict = 'rejected' AND v.received_at > ? GROUP BY w.platform"
-    )
+    query = "SELECT platform, count(*) AS volunteers FROM workers WHERE overruled_at > ? GROUP BY platform"
     return Counter({row["platform"]: row["volunteers"] for row in tx.execute(query, (now - 86400,))})
 
 

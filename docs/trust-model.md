@@ -68,8 +68,9 @@ audited again, which exposes whoever else signed with them. A single wrong answe
 memory errors happen.
 
 The hub's own computer can be wrong as well. Once it has overruled ten volunteers with accepted results in a day, it stops
-overruling anybody and asks its operator. So many "liars" at once are more likely a compiler bug on one kind of processor.
-Newcomers do not count here, because anybody can make up as many of them as it takes to stop a hub.
+overruling such volunteers and asks its operator. So many "liars" at once are more likely a compiler bug on one kind of
+processor. Newcomers do not count here, and everybody on one network counts as one, unless the operator approved them.
+Otherwise a single person could make up as many volunteers as it takes to stop a hub.
 
 ## How likely is a false result?
 

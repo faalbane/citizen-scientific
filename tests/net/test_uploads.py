@@ -280,6 +280,24 @@ def test_coming_second_is_no_offence(
     assert begin(wire, alice, another, b"on time").answer().status == 200
 
 
+def test_results_of_a_cancelled_computation_were_not_left_behind(
+    wire: Wire, alice: Identity, grant: LeaseGrant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After an hour the hub forgot that they had been handed in, and for a day it refused whatever alice computed."""
+    monkeypatch.setattr(app, "MAX_LITTER_BYTES", 0)
+    world = wire.world
+    world.answer(alice, grant)
+    with world.hub.db.write() as tx:
+        tx.execute("UPDATE uploads SET size = 1000000")
+    world.hub.cancel(str(world.one("SELECT id FROM runs")))
+    world.pass_time(3700)
+    world.hub.collect_garbage()
+    assert world.one("SELECT count(*) FROM leases") == 0
+    world.submit(simple_graph(1, name="corrected", args=["corrected"], limits=Limits(output_bytes=LIMIT)))
+    (another,) = world.lease(alice)
+    assert begin(wire, alice, another, b"on time").answer().status == 200
+
+
 Usage = namedtuple("Usage", "total used free")
 
 

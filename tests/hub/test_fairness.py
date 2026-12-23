@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from csci import Graph, Limits, quorum
-from csci.hub import core, queries
+from csci.hub import core, decisions, queries
 from csci.hub.server import Service
 from csci.identity import Identity
 from csci.model import Outcome, Unit
@@ -70,6 +70,20 @@ def test_strangers_cannot_stop_a_hub(world: World) -> None:
     assert world.one("SELECT count(*) FROM jobs WHERE state != 'accepted'") == 0
 
 
+def test_nor_can_one_person_with_many_keys(world: World) -> None:
+    """Three honest results each are quickly made. Ten keys on one network could then stop a hub with one lie each."""
+    veteran = world.join("veteran", approved=True)
+    keys = [world.join(f"key{n}", network="one place", streak=3) for n in range(12)]
+    lab = [world.join(f"lab{n}", network="another place", approved=True) for n in range(12)]
+    for group, stops in ((keys, False), (lab, True)):
+        for who in group:
+            world.submit(simple_graph(name=f"for-{who.id[-8:]}", args=[who.id]))
+            world.work(who, on_an_odd_processor)
+            world.work(veteran)
+            world.referee()
+        assert world.hub.needs_operator() == stops, "those whom the operator approved count one by one"
+
+
 def test_nor_do_they_profit_while_the_hub_waits_for_its_operator(world: World) -> None:
     """Then nobody with a record is overruled, but everything else goes on."""
     with world.hub.db.write() as tx:
@@ -117,26 +131,78 @@ def test_nobody_is_called_a_liar_without_a_reason(tmp_path: Path) -> None:
     assert world.rows("SELECT max(priority) FROM audits") == [(1.0,)]
 
 
+def test_audits_that_are_owed_do_not_push_out_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """While many results of newcomers waited for their audit, nothing that established volunteers agreed on was audited."""
+    monkeypatch.setattr(decisions, "AUDIT_QUEUE_LIMIT", 20)
+    world = World(tmp_path, audit_rate=0.9)
+    world.submit(simple_graph(100))
+    queued = "SELECT count(*) FROM audits WHERE priority"
+    for name in ("a", "b", "c"):
+        who = world.join(name, streak=50)
+        with world.hub.db.write() as tx:  # the referee is behind with everything that newcomers did
+            tx.execute(
+                "INSERT OR IGNORE INTO audits (job, priority, not_before) SELECT id, 1, 0 FROM jobs WHERE id <= 50"
+            )
+        world.work(who)
+    assert world.one(f"{queued} >= 1") >= 50  # type: ignore[operator]
+    assert world.one(f"{queued} < 1") == 20
+
+
 # --- which task ----------------------------------------------------------------------------------------------
 
 
-def test_nobody_can_wait_for_a_certain_task(world: World) -> None:
-    """Returning tasks until the right one came took seconds. So a ring could agree on what to falsify."""
+@pytest.mark.parametrize("reason", ["shutdown", "cancelled", "declined", "timeout", "stack_overflow"])
+def test_nobody_can_wait_for_a_certain_task(world: World, reason: str) -> None:
+    """Returning tasks until the right one came took seconds. So a ring could agree on what to falsify.
+
+    Later it did for most reasons, but two keys that "declined" the others still held the one they wanted after 8 seconds.
+    """
     world.submit(simple_graph(3000))
     mallory = world.join("mallory", approved=True)
     for _ in range(2):  # everything one may hold, twice
         for grant in world.lease(mallory, 100):
-            world.give_up(mallory, grant, "shutdown")
+            world.give_up(mallory, grant, reason)
     assert about(world, mallory, "returned") == 128
     for pause in (60, 120, 240):
         (grant,) = world.lease(mallory)
-        world.give_up(mallory, grant, "cancelled")
+        world.give_up(mallory, grant, reason)
         world.pass_time(pause - 1)
         assert list(world.ask(mallory).waiting) == ["paused, because you returned very many tasks unfinished"]
         world.pass_time(1)
     for grant in world.lease(mallory, 10):
         world.answer(mallory, grant)
     assert about(world, mallory, "returned") == 131 - 10, "every result makes up for one of them"
+
+
+def test_a_short_pause_does_not_replace_a_long_one(world: World) -> None:
+    world.submit(simple_graph(3000))
+    mallory = world.join("mallory", approved=True)
+    for _ in range(2):
+        for grant in world.lease(mallory, 64):
+            world.give_up(mallory, grant, "cancelled")
+    *others, last = world.lease(mallory, 64)
+    for grant in others:
+        world.give_up(mallory, grant, "cancelled")
+    assert about(world, mallory, "paused_until") == world.clock.time + 3600
+    world.give_up(mallory, last, "crashed")  # which costs a minute
+    assert about(world, mallory, "paused_until") == world.clock.time + 3600
+    world.hub.reinstate(mallory.id)
+    (grant,) = world.lease(mallory)
+    world.give_up(mallory, grant, "cancelled")
+    assert world.lease(mallory) != [], "a fresh start means that the next task may be returned"
+
+
+def test_strangers_cannot_send_every_task_to_the_referee(world: World) -> None:
+    """Three of them only had to claim that a task recurses too deep. It cost them nothing, so they said it of all of them."""
+    world.submit(simple_graph(50))
+    for _ in range(20):
+        for name in ("one", "two", "three"):
+            who = world.people.get(name) or world.join(name)
+            for grant in world.lease(who, 2):
+                world.give_up(who, grant, "stack_overflow")
+    assert world.one("SELECT count(*) FROM leases WHERE state = 'error'") == 6, "each of them once, for a start"
+    world.pass_time(60)
+    assert len(world.lease(world.people["one"], 2)) == 0, "the second one costs two minutes"
 
 
 def test_switching_off_a_computer_every_night_is_fine(world: World) -> None:

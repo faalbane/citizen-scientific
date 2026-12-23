@@ -36,7 +36,7 @@ CREATE TABLE workers (
     accepted      INTEGER NOT NULL DEFAULT 0,
     rejected      INTEGER NOT NULL DEFAULT 0,
     streak        INTEGER NOT NULL DEFAULT 0,  -- accepted since the last rejection: the basis of trust
-    overruled_at  REAL,                   -- when the referee last contradicted this volunteer, who had a record by then
+    overruled_at  REAL,                   -- when the referee last contradicted this volunteer
     errors        INTEGER NOT NULL DEFAULT 0,  -- consecutive failures of this computer to run a task
     returned      INTEGER NOT NULL DEFAULT 0,  -- tasks given back or let go of, less the results handed in since
     paused_until  REAL NOT NULL DEFAULT 0,

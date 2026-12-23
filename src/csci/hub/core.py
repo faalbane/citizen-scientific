@@ -391,17 +391,20 @@ class Hub(Decisions):
             }.get(request.reason, "error")
             if state == "forgotten":
                 tx.execute("DELETE FROM leases WHERE id = ?", (lease,))
-                self._count_returned(tx, worker)
             else:
                 detail = clean(f"{request.reason}: {request.detail}")
                 tx.execute("UPDATE leases SET state = ?, detail = ? WHERE id = ?", (state, detail, lease))
+            # How deep a kernel may recurse is much the same everywhere, so that is hardly the computer's fault. But anybody can
+            # say so without having tried, and three who do keep the referee busy. Newcomers can only do it now and then.
+            volunteer = self._worker(tx, worker)
+            blameless = request.reason == "stack_overflow" and self._is_established(volunteer)
+            if state != "error" or blameless:
+                self._count_returned(tx, worker)
+            else:
+                # A computer that fails instantly would otherwise always be first in line for the next task.
+                self._pause(tx, worker, volunteer["errors"] + 1)
+                tx.execute("UPDATE workers SET errors = errors + 1 WHERE id = ?", (worker,))
             if state == "error":
-                # A computer that fails instantly would otherwise always be first in line for the next task. How deep a kernel
-                # may recurse, however, is much the same everywhere: that one is hardly the computer's fault.
-                if request.reason != "stack_overflow":
-                    errors = tx.execute("SELECT errors FROM workers WHERE id = ?", (worker,)).fetchone()["errors"] + 1
-                    self._pause(tx, worker, errors)
-                    tx.execute("UPDATE workers SET errors = ? WHERE id = ?", (errors, worker))
                 failed_on = tx.execute(
                     "SELECT count(DISTINCT worker) FROM leases WHERE job = ? AND state = 'error'", (job["id"],)
                 ).fetchone()[0]
@@ -413,7 +416,7 @@ class Hub(Decisions):
 
     def _pause(self, tx: sqlite3.Connection, worker: str, times: int) -> None:
         pause = min(30.0 * 2 ** min(times, 10), MAX_PAUSE_SECONDS)
-        tx.execute("UPDATE workers SET paused_until = ? WHERE id = ?", (self.now() + pause, worker))
+        tx.execute("UPDATE workers SET paused_until = max(paused_until, ?) WHERE id = ?", (self.now() + pause, worker))
 
     def _count_returned(self, tx: sqlite3.Connection, worker: str) -> None:
         """Every result handed in makes up for one task that was not.
@@ -548,7 +551,7 @@ class Hub(Decisions):
             self._known_worker(tx, worker)
             tx.execute(
                 "UPDATE workers SET status = 'active', status_reason = NULL, suspended_at = NULL, proven_wrong = 0, "
-                "rejected = 0, streak = 0, errors = 0, paused_until = 0 WHERE id = ?",
+                "rejected = 0, streak = 0, errors = 0, returned = 0, paused_until = 0 WHERE id = ?",
                 (worker,),
             )
 
@@ -642,9 +645,12 @@ class Hub(Decisions):
         """
         deleted, cutoff = 0, self.now() - UNREFERENCED_BLOB_SECONDS
         self._forget_old_leases()
-        with self.db.write() as tx:  # who sent a file no longer matters once it is public
-            tx.execute("DELETE FROM uploads WHERE digest IN (SELECT digest FROM public_blobs)")
-            tx.execute("DELETE FROM supplies WHERE digest IN (SELECT digest FROM public_blobs)")
+        for table, column in (
+            ("uploads", "lease"),
+            ("supplies", "submitter"),
+        ):  # no longer matters once a file is public
+            found = f"SELECT digest, {column} FROM {table} WHERE digest IN (SELECT digest FROM public_blobs)"
+            self._delete_in_portions(found, {}, f"DELETE FROM {table} WHERE digest = ? AND {column} = ?")
         for digest in list(self.blobs):
             if stop is not None and stop.is_set():
                 break
@@ -677,7 +683,8 @@ class Hub(Decisions):
     def _forget_old_leases(self) -> None:
         """Votes are kept for good. Leases have no purpose once their task is settled, or when nobody can use them any more.
 
-        For a while, a late or repeated request still gets a proper answer.
+        For a while, a late or repeated request still gets a proper answer. What was handed in under a lease is forgotten with
+        it. Otherwise it would look as if it never had been, and too much of that keeps a volunteer from sending more.
         """
         over = (
             "SELECT l.id FROM leases l JOIN jobs j ON j.id = l.job WHERE l.state != 'active' AND "
@@ -685,12 +692,24 @@ class Hub(Decisions):
             " OR (l.state IN ('expired', 'revoked') AND l.issued_at < :too_old))"
         )
         now = self.now()
-        bind = {"late": now - OLD_LEASE_SECONDS, "too_old": now - self.config.max_lease_seconds}
-        with self.db.read() as tx:  # a look at all of them may take a while, and must not hold up anybody
-            old = [(row["id"],) for row in tx.execute(over, bind)]
-        for start in range(0, len(old), 1000):
+        self._delete_in_portions(
+            over,
+            {"late": now - OLD_LEASE_SECONDS, "too_old": now - self.config.max_lease_seconds},
+            "DELETE FROM uploads WHERE lease = (SELECT id FROM leases WHERE id = ? AND state = 'voted')",
+            "DELETE FROM leases WHERE id = ? AND state != 'active'",
+        )
+
+    def _delete_in_portions(self, found: str, bind: Mapping[str, object], *deletions: str) -> None:
+        """Apply ``deletions`` to every row that the query ``found`` finds.
+
+        Finding them and deleting all of them may take a while. That must not hold up anybody.
+        """
+        with self.db.read() as tx:
+            rows = [tuple(row) for row in tx.execute(found, bind)]
+        for start in range(0, len(rows), 1000):
             with self.db.write() as tx:
-                tx.executemany("DELETE FROM leases WHERE id = ? AND state != 'active'", old[start : start + 1000])
+                for deletion in deletions:
+                    tx.executemany(deletion, rows[start : start + 1000])
 
 
 __all__ = [

@@ -62,9 +62,10 @@ So approve people, not computers: somebody whom you approve twice can answer for
 your monitoring at it. `csci hub status` and the dashboard show the rest.
 
 Once the hub has overruled `max_overruled_per_day` volunteers in a day who had results accepted before, it stops overruling
-anybody and says that it needs you. Everything on which volunteers agree goes on. Look at `csci hub volunteers`: do those with
-rejected results share a kind of system? Then you have probably found a bug that breaks reproducibility. Please report it, and
-do not proceed. If they look like one person with many accounts, `csci hub trust-referee` tells the hub to carry on.
+such volunteers and says that it needs you. Those on one network count as one, unless you approved them. Everything on which
+volunteers agree goes on. Look at `csci hub volunteers`: do those with rejected results share a kind of system? Then you have
+probably found a bug that breaks reproducibility. Please report it, and do not proceed. If they look like one person with many
+accounts, `csci hub trust-referee` tells the hub to carry on.
 
 As long as nearly all of your volunteers are new, the hub does not stop by itself, because anybody can make up new volunteers.
 `csci hub status` shows how many were overruled within a day, and on which kind of system.
