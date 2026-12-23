@@ -52,6 +52,11 @@ moves. Hubs and volunteers then have to upgrade together, so such changes are co
 Digests in tests marked *golden* may only change together with the runtime id, or with the kernel they belong to. If one
 differs on your computer and you changed nothing, you have found something important: please report it.
 
+## The page with the recorded dashboard
+
+https://faalbane.github.io/citizen-scientific/ is the branch `gh-pages`. If the dashboard has changed, record it again as described
+in `tools/record_dashboard.py`, and replace the content of that branch.
+
 ## Releasing
 
 1. Update `version` in `pyproject.toml`, `__version__` in `src/csci/__init__.py`, `CHANGELOG.md` and `CITATION.cff`, and run

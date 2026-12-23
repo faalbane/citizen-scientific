@@ -23,6 +23,8 @@ In about a minute, on your computer alone, this starts a hub and four volunteers
 below ten million and fold a small protein. You see the cheat being caught, the results next to the known answers, and what
 happens to somebody who edits the evidence afterwards.
 
+If you only want to look: [a recording of that hub's dashboard](https://faalbane.github.io/citizen-scientific/).
+
 ## Volunteer
 
 ```bash
