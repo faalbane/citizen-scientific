@@ -666,6 +666,41 @@ def test_runs_share_volunteers_fairly(world: World) -> None:
     assert shares == {small: 10, big: 10}
 
 
+def test_accounts_that_nobody_uses_any_more_cost_nothing(world: World) -> None:
+    """Looking for tasks that nobody can finish went through all accounts for each of them, every second, and held the lock."""
+    world.submit(simple_graph(300))
+    alice, bob = world.join("alice", approved=True), world.join("bob")
+    while world.lease(alice, 64):
+        pass
+    with world.hub.db.write() as tx:  # everything has one vote and waits for another one
+        tx.execute(
+            "INSERT INTO votes (job, worker, network, lease, outcome_key, outcome, vote, verdict, lapsed, pool, received_at) "
+            "SELECT id, ?, 'n', 'l', 'k', '{}', '{}', 'pending', 0, 1, 0 FROM jobs",
+            (alice.id,),
+        )
+        tx.execute("DELETE FROM leases")
+        tx.execute("UPDATE jobs SET wanted = 1, changed_at = 0")
+
+    def effort() -> int:
+        """In thousands of steps of the database's machine, which do not depend on how busy this computer is."""
+        steps = []
+        with world.hub.db.read() as tx:
+            tx.set_progress_handler(lambda: steps.append(1) and None, 1000)
+            assert world.hub._starving(tx) == [], "bob could do them"
+            tx.set_progress_handler(None, 0)
+        return len(steps)
+
+    world.lease(bob, 0 + 1)
+    before = effort()
+    with world.hub.db.write() as tx:
+        tx.executemany(
+            "INSERT INTO workers (id, name, platform, status, network, created_at, seen_at, memory_bytes) "
+            "VALUES (?, 'once', 'other', 'active', '', 0, 1, 8000000000)",
+            ((f"ed25519:{number:064x}",) for number in range(3000)),
+        )
+    assert effort() < before + 100, "three thousand accounts are looked at once, and not three hundred times"
+
+
 def test_a_lonely_volunteer_gets_the_hub_as_partner(world: World) -> None:
     run = world.submit(simple_graph(3))
     world.work(world.join("only"))

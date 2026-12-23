@@ -9,7 +9,7 @@ import secrets
 import shutil
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from csci import __version__
@@ -73,6 +73,7 @@ class Hub(Decisions):
         self._refuse_foreign_runtime(tx)
         self._active_volunteers = self._count_active(tx)
         self._ticked_at = self._awake_since = self._last_seen = self.now()
+        self._searched_at = 0.0
 
     def wake_up(self) -> None:
         """Begin to serve, after an absence of any length. Looking at a hub does not need this, and must change nothing."""
@@ -576,12 +577,27 @@ class Hub(Decisions):
                 self._count_returned(tx, row["worker"])
             for job in sorted({row["job"] for row in expired}):
                 self._evaluate(tx, job)
-            for job in self._starving(tx):
-                self._send_to_review(tx, job, "dispute")
             self._active_volunteers = self._count_active(tx)
+        self._help_the_starving()
         self.resume()
 
-    def _starving(self, tx: sqlite3.Connection) -> list[int]:
+    def _help_the_starving(self) -> None:
+        """Let the referee do what no volunteer can.
+
+        To find that, every task that waits for another opinion has to be looked at. That is done now and then, and without
+        making anybody wait for it. Only what was found is looked at again while nobody else can write.
+        """
+        if 0 <= self.now() - self._searched_at < self.config.starvation_seconds / 6:
+            return
+        self._searched_at = self.now()
+        with self.db.read() as tx:
+            found = self._starving(tx)
+        if found:
+            with self.db.write() as tx:
+                for job in self._starving(tx, among=found):
+                    self._send_to_review(tx, job, "dispute")
+
+    def _starving(self, tx: sqlite3.Connection, among: Sequence[int] = ()) -> list[int]:
         """Jobs somebody already worked on, but that no volunteer who is still around may take.
 
         While this hub was absent, nobody could be seen. For a while after that, whoever was around before still counts.
@@ -589,13 +605,16 @@ class Hub(Decisions):
         recent = self.now() - RECENTLY_SEEN_SECONDS
         if recent < self._awake_since:
             recent = min(recent, self._last_seen - RECENTLY_SEEN_SECONDS)
+        only = f"AND j.id IN ({', '.join(map(str, among))}) " if among else ""
         rows = tx.execute(
-            "SELECT j.id FROM jobs j WHERE j.state = 'open' AND j.wanted > 0 AND j.changed_at < :quiet "
+            # Most accounts belong to somebody who tried it once. Going through all of them for every task took seconds.
+            "WITH around AS MATERIALIZED (SELECT id, memory_bytes FROM workers "
+            "  WHERE status = 'active' AND seen_at > :recent AND (approved OR :open)) "
+            f"SELECT j.id FROM jobs j WHERE j.state = 'open' AND j.wanted > 0 AND j.changed_at < :quiet {only}"
             "AND (EXISTS (SELECT 1 FROM votes v WHERE v.job = j.id) "
             "  OR EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.state IN ('error', 'declined'))) "
             "AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.state = 'active') "
-            "AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.status = 'active' AND w.seen_at > :recent "
-            "  AND (w.approved OR :open) AND w.memory_bytes >= j.memory_bytes "
+            "AND NOT EXISTS (SELECT 1 FROM around w WHERE w.memory_bytes >= j.memory_bytes "
             "  AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.job = j.id AND v.worker = w.id) "
             "  AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.job = j.id AND l.worker = w.id AND l.state = 'declined') "
             "  AND (SELECT count(*) FROM leases l WHERE l.job = j.id AND l.worker = w.id AND l.state = 'error') "
