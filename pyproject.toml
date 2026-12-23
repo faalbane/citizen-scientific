@@ -36,6 +36,12 @@ dependencies = [
   "pydantic>=2.11",
 ]
 
+[project.urls]
+Homepage = "https://github.com/faalbane/citizen-scientific"
+Documentation = "https://github.com/faalbane/citizen-scientific/tree/main/docs"
+Changelog = "https://github.com/faalbane/citizen-scientific/blob/main/CHANGELOG.md"
+Issues = "https://github.com/faalbane/citizen-scientific/issues"
+
 [project.optional-dependencies]
 hub = ["starlette>=1.6", "uvicorn>=0.32"]
 kernels = ["ziglang==0.17.1"]

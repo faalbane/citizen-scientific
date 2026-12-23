@@ -11,9 +11,11 @@ change before 1.0.
 
 ## See it work
 
-You need Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). From a checkout of this repository:
+You need Python 3.11 or newer and [uv](https://docs.astral.sh/uv/).
 
 ```bash
+git clone https://github.com/faalbane/citizen-scientific
+cd citizen-scientific
 uv run csci demo
 ```
 

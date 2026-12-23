@@ -58,6 +58,4 @@ differs on your computer and you changed nothing, you have found something impor
    `uv lock`, because `uv.lock` names the version as well.
 2. Push a tag such as `v0.1.1`. The release workflow tests, builds and publishes it.
 
-Before the very first release, say where the project lives, once that is decided: `[project.urls]` in `pyproject.toml` (the release
-workflow insists on it), `repository-code` in `CITATION.cff`, and full addresses for the links in `README.md`, since relative ones
-lead nowhere on PyPI.
+Before the very first release, use full addresses for the links in `README.md`, since relative ones lead nowhere on PyPI.
