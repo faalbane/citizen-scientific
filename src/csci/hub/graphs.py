@@ -6,6 +6,7 @@ is iterative, because graphs may be tens of thousands of tasks deep.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from collections import deque
@@ -272,14 +273,18 @@ class Graphs(HubState):
         return job, None
 
     @staticmethod
-    def _memory_needed(tx: sqlite3.Connection, unit: Unit) -> int:
-        """What a harness sets aside for ``unit``. One that has less would take the task, and give it back."""
+    def _sizes(tx: sqlite3.Connection, unit: Unit) -> dict[str, int]:
+        """Of the kernel and every input file. All of them are public by the time that a unit exists."""
+        digests = json.dumps([unit.kernel, *unit.files.values()])
+        rows = tx.execute(
+            "SELECT digest, size FROM public_blobs WHERE digest IN (SELECT value FROM json_each(?))", (digests,)
+        )
+        return {row["digest"]: row["size"] for row in rows}
 
-        def size(digest: str) -> int:
-            row = row_or_none(tx.execute("SELECT size FROM public_blobs WHERE digest = ?", (digest,)))
-            return 0 if row is None else int(row["size"])
-
-        return memory_needed(unit.limits, size(unit.kernel), sum(map(size, set(unit.files.values()))))
+    def _memory_needed(self, tx: sqlite3.Connection, unit: Unit) -> int:
+        """What a harness sets aside for ``unit``. One that has less would only give the task back."""
+        sizes = self._sizes(tx, unit)
+        return memory_needed(unit.limits, sizes[unit.kernel], sum(sizes[digest] for digest in set(unit.files.values())))
 
     def _forget_votes(self, tx: sqlite3.Connection, job: int, *, only_incomplete: bool) -> None:
         """Clear a job's history so that everybody may work on it again."""

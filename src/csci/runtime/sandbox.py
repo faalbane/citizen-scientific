@@ -167,7 +167,7 @@ class _Watchdog:
             gives_way = gives_way or lower_group_priority(self._process.pid)
             if self._cancel is not None and self._cancel.is_set():
                 self.reason = "cancelled"
-            elif _awake() >= self._deadline:
+            elif awake() >= self._deadline:
                 self.reason = "timeout"
             else:
                 continue
@@ -184,7 +184,7 @@ _running_lock: Final = threading.Lock()
 _paused_seconds: Final = [0.0]  # in a list because it changes
 
 
-def _awake() -> float:
+def awake() -> float:
     """Seconds on a clock that stands still during :func:`paused`."""
     with _running_lock:
         return time.monotonic() - _paused_seconds[0]
@@ -221,7 +221,7 @@ def run(
     """
     if unit.runtime != abi.RUNTIME_ID:
         raise HostError("unsupported", f"unit needs runtime {unit.runtime!r}, this is {abi.RUNTIME_ID!r}")
-    started = _awake()
+    started = awake()
     distinct = {unit.files[path]: data for path, data in files.items()}  # one file may have many names
     position = {digest: index for index, digest in enumerate(distinct)}
     cap = _for_sandbox(unit.limits, len(wasm), sum(map(len, distinct.values())))
@@ -249,7 +249,7 @@ def run(
         reply, answer = _ask(request, contents, unit.limits.output_bytes, started, wall_seconds, cancel)
         if "stale" not in reply:
             execution, lockdown = _parse_reply(unit, reply, answer)
-            return SandboxResult(execution, _awake() - started, lockdown)
+            return SandboxResult(execution, awake() - started, lockdown)
         compiled = b""  # it was made for another processor, or by another build of the engine
     raise HostError("engine", "this computer cannot load what it has just compiled")
 
@@ -309,7 +309,7 @@ def _ask(
         process.wait()
         watchdog.stop()
         if watchdog.reason is not None:
-            raise HostError(watchdog.reason, f"stopped after {_awake() - started:.0f} s") from exc
+            raise HostError(watchdog.reason, f"stopped after {awake() - started:.0f} s") from exc
         for helper in helpers:
             helper.join(1)
         detail = diagnostics.decode("utf-8", "replace").strip()

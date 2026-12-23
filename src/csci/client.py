@@ -326,21 +326,15 @@ class HubClient:
         store: BlobStore,
         max_bytes: int,
         cancel: threading.Event | None = None,
-        announce: Callable[[int], None] = lambda _: None,
     ) -> None:
-        """Fetch a public blob. Its name is its hash, so nothing needs to be signed.
-
-        ``announce`` is told the size before anything is stored, if the hub says it, and may raise an exception.
-        """
+        """Fetch a public blob. Its name is its hash, so nothing needs to be signed."""
         try:
             with self._http.stream("GET", f"{self.url}/v1/blobs/{digest}") as response:
                 if response.status_code != 200:
                     raise HubUnreachable(f"cannot download {digest}: HTTP {response.status_code}")
                 announced = response.headers.get("Content-Length", "")
-                if announced.isdecimal():
-                    if int(announced[:20]) > max_bytes:
-                        raise BlobTooLarge(f"blob is larger than {max_bytes} bytes")
-                    announce(int(announced))
+                if announced.isdecimal() and int(announced[:20]) > max_bytes:
+                    raise BlobTooLarge(f"blob is larger than {max_bytes} bytes")
                 store.put_stream(_arriving(response, cancel), digest, max_bytes)
         except httpx.HTTPError as exc:
             raise self._unreachable(exc) from exc

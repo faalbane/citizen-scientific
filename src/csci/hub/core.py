@@ -240,7 +240,7 @@ class Hub(Decisions):
             size, job = len(pool), pool.pop(self._random.randrange(len(pool)))
             grants.append(self._grant(tx, job, size, worker, network))
             size_of = "SELECT length(CAST(unit AS BLOB)) + length(CAST(policy AS BLOB)) FROM jobs WHERE id = ?"
-            described += tx.execute(size_of, (job,)).fetchone()[0]
+            described += tx.execute(size_of, (job,)).fetchone()[0] + 100 * len(grants[-1].sizes)
             effort[run] += 1
         if not grants and room > 0:
             straggler = self._straggler(tx, bind)
@@ -309,7 +309,8 @@ class Hub(Decisions):
         )
         tx.execute("UPDATE jobs SET wanted = max(wanted - 1, 0), changed_at = ? WHERE id = ?", (now, job))
         row = self._job(tx, job)
-        return LeaseGrant(lease=lease, unit=unit_of(row), policy=policy_of(row))
+        unit = unit_of(row)
+        return LeaseGrant(lease=lease, unit=unit, policy=policy_of(row), sizes=self._sizes(tx, unit))
 
     @staticmethod
     def _why_no_work(tx: sqlite3.Connection, worker: str, memory: int) -> dict[str, int]:

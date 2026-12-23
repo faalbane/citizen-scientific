@@ -227,8 +227,8 @@ def test_every_event_gets_a_line_and_running_tasks_are_counted(capsys: pytest.Ca
     assert [line[10:] for line in lines] == [
         "started       aaa",
         "started       bbb",
-        "offline       cannot reach the hub; will keep trying",
-        "online        the hub is back",
+        "interrupted   cannot reach the hub; will keep trying",
+        "continuing    the hub is back",
         "handed in     aaa  after 2 min",
         "started       ccc",
         "not needed    bbb  already [2J accepted",
@@ -280,20 +280,34 @@ def test_stopping(
 
 @pytest.mark.slow
 @pytest.mark.skipif(sys.platform != "linux", reason="looks at processes in /proc")
-def test_ctrl_z_pauses_the_tasks_as_well(tmp_path: Path) -> None:
-    """The shell said "Stopped", and the sandboxes went on computing, without heartbeats and without a time limit."""
+@pytest.mark.parametrize("has_a_shell", [True, False])
+def test_ctrl_z_pauses_the_tasks_as_well(tmp_path: Path, has_a_shell: bool) -> None:
+    """The shell said "Stopped", and the sandboxes went on computing, without heartbeats and without a time limit.
+
+    Without a shell, as in a window that was opened for this program alone, nobody could make it go on. It must not stop there.
+    """
+
+    def sandboxes() -> list[int]:
+        tasks = Path(f"/proc/{harness.pid}/task").iterdir()
+        return [int(pid) for task in tasks for pid in (task / "children").read_text().split()]
+
+    def about(pid: int) -> list[str]:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
 
     def states() -> set[str]:
-        family = [harness.pid]
-        for task in Path(f"/proc/{harness.pid}/task").iterdir():
-            family += map(int, (task / "children").read_text().split())
-        return {Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] for pid in family}
+        return {about(pid)[0] for pid in [harness.pid, *sandboxes()]}
 
-    def wait_for(condition: Callable[[set[str]], bool]) -> None:
+    def wait_for(condition: Callable[[], bool]) -> None:
         deadline = time.monotonic() + 30
-        while not condition(states()):
+        while not condition():
             assert time.monotonic() < deadline, states()
             time.sleep(0.05)
+
+    def compute() -> None:
+        """Wait until both sandboxes have used more of the processor's time than now."""
+        for pid in sandboxes():
+            so_far = int(about(pid)[11])
+            wait_for(lambda pid=pid, so_far=so_far: int(about(pid)[11]) > so_far)  # type: ignore[misc]
 
     Hub.create(tmp_path / "hub", "Test hub")
     graph = Graph("spin")
@@ -305,13 +319,21 @@ def test_ctrl_z_pauses_the_tasks_as_well(tmp_path: Path) -> None:
         me = Identity.load_or_create(tmp_path / "me.pem")
         hub.authorize(me.id, "me")
         submit_graph(HubClient(url, KnownHubs(tmp_path / "known.json"), me), graph)
-        with process("work", url, "--cores", "2", ANYWHERE) as harness:
+        # A shell starts every program in a group of its own, and stays in the same session to look after it.
+        options: dict[str, object] = {"process_group": 0} if has_a_shell else {"start_new_session": True}
+        with process("work", url, "--cores", "2", ANYWHERE, **options) as harness:
             read_until(harness, "started")
             read_until(harness, "started")
+            wait_for(lambda: len(sandboxes()) == 2)
+            compute()
             harness.send_signal(signal.SIGTSTP)
-            wait_for(lambda found: found == {"T"})
-            harness.send_signal(signal.SIGCONT)
-            wait_for(lambda found: "T" not in found and "R" in found)
+            if has_a_shell:
+                wait_for(lambda: states() == {"T"})
+                harness.send_signal(signal.SIGCONT)
+            else:
+                time.sleep(1)
+            wait_for(lambda: "T" not in states())
+            compute()
             harness.send_signal(signal.SIGTERM)
             assert "Stopping now" in harness.communicate(timeout=60)[0]
 

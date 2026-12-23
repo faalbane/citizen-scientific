@@ -23,6 +23,7 @@ from csci import __version__
 from csci.canonical import digest_bytes
 from csci.cli.console import Console
 from csci.cli.errors import BAD, FINE, CliError, gist
+from csci.cli.locks import directory_of_our_own
 from csci.cli.session import hub_address, own_identity, pinned_hubs
 from csci.cli.signals import INTERRUPT, SUSPEND, TERMINATE, handling
 from csci.cli.values import format_duration, format_size, parse_volunteer_name, plural
@@ -192,8 +193,10 @@ def work(args: argparse.Namespace, console: Console) -> int:
         # file may be full, or the terminal gone.
         console.may_lose_lines = True
         reporter = Reporter(console)
-        agent = Agent(client, identity, options, cache=cache_dir(), state=config_dir() / "hub-logs", on_event=reporter)
-        supervise(agent, reporter, console)
+        state, compiled = config_dir() / "hub-logs", cache_dir() / "compiled"
+        with directory_of_our_own(cache_dir()) as files:
+            agent = Agent(client, identity, options, cache=files, compiled=compiled, state=state, on_event=reporter)
+            supervise(agent, reporter, console)
         console.say(_summary(client, identity, agent.finished))
     return FINE
 
@@ -257,9 +260,9 @@ def _sentence(event: Event) -> str:
         case "waiting":
             return f"waiting       {detail or 'the hub has nothing to do at the moment'}"
         case "offline":
-            return f"offline       {detail}; will keep trying"
+            return f"interrupted   {detail}; will keep trying"
         case "online":
-            return "online        the hub is back"
+            return "continuing    the hub is back"
 
 
 def supervise(agent: Agent, reporter: Reporter, console: Console) -> None:
@@ -289,7 +292,10 @@ def supervise(agent: Agent, reporter: Reporter, console: Console) -> None:
             if received in SUSPEND:
                 # The terminal has stopped nobody but us: every sandbox has a session of its own.
                 with sandbox.paused():
-                    os.kill(os.getpid(), signal.SIGSTOP)  # until somebody types fg or bg
+                    ours = signal.signal(received, signal.SIG_DFL)
+                    # Until somebody types fg or bg. In a window without a shell nobody could, and there the system ignores this.
+                    os.kill(os.getpid(), received)
+                    signal.signal(received, ours)
             elif received == INTERRUPT and not draining:
                 draining = True
                 agent.drain()

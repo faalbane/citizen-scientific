@@ -23,11 +23,11 @@ from typing import Final, Literal
 
 from pydantic import ValidationError
 
-from csci.blobs import BlobMismatch, BlobMissing, BlobStore, BlobTooLarge
+from csci.blobs import BlobMismatch, BlobMissing, BlobStore, BlobTooLarge, on_disk
 from csci.client import MAX_WORK_BYTES, HubClient, HubRefused, HubUnreachable, printable
 from csci.evidence import Attestation, Vote
 from csci.identity import Identity
-from csci.model import CertificatePolicy, Outcome, Unit, policy_digest
+from csci.model import CertificatePolicy, Outcome, policy_digest
 from csci.protocol import (
     MAX_SLOTS,
     LeaseGrant,
@@ -42,7 +42,7 @@ from csci.runtime import sandbox
 from csci.runtime.abi import RUNTIME_ID
 from csci.runtime.errors import HostError
 from csci.runtime.sandbox import CompileCache, SandboxResult, memory_needed
-from csci.worker.disk import COMPILED_SHARE, Announce, NoRoom, Shelf
+from csci.worker.disk import COMPILED_SHARE, Shelf
 from csci.worker.platform import platform_name
 from csci.worker.witness import Witness
 
@@ -89,8 +89,13 @@ class _Task:
     grant: LeaseGrant
     cancel: threading.Event = field(default_factory=threading.Event)
     unwanted: str = ""  # why the hub told us to stop, if it did
-    memory_bytes: int | None = None  # what it needs, as soon as that is known
+    memory_bytes: int = field(init=False)  # what it needs, and later what its results take
     held_bytes: int = 0  # results that wait to be delivered
+
+    def __post_init__(self) -> None:
+        unit, sizes = self.grant.unit, self.grant.sizes
+        inputs = sum(sizes.get(digest, 0) for digest in set(unit.files.values()))
+        self.memory_bytes = memory_needed(unit.limits, sizes.get(unit.kernel, 0), inputs)
 
     @property
     def label(self) -> str:
@@ -108,14 +113,16 @@ class Agent:
         *,
         cache: Path,
         state: Path,
+        compiled: Path | None = None,
         on_event: Callable[[Event], None] = lambda _: None,
     ) -> None:
+        """``cache`` must not be in use by another harness. ``compiled``, by default a part of it, may be."""
         self._client = client
         self._identity = identity
         self._options = options
         self._store = BlobStore(cache / "blobs")
         self._shelf = Shelf(self._store, options.disk_bytes, options.slots)
-        self._compiled = CompileCache(cache / "compiled", max_bytes=options.disk_bytes // COMPILED_SHARE)
+        self._compiled = CompileCache(compiled or cache / "compiled", max_bytes=options.disk_bytes // COMPILED_SHARE)
         self._state = state
         self._on_event = on_event
         self._draining = threading.Event()
@@ -184,10 +191,7 @@ class Agent:
         while True:
             with self._lock:
                 running = len(self._tasks)
-                reserved = sum(
-                    memory_needed(task.grant.unit.limits) if task.memory_bytes is None else task.memory_bytes
-                    for task in self._tasks.values()
-                )
+                reserved = sum(task.memory_bytes for task in self._tasks.values())
                 rest = self._rest_until - time.monotonic()
             free = self._options.slots - running
             if self._options.max_tasks is not None:
@@ -293,17 +297,15 @@ class Agent:
     # --- one task --------------------------------------------------------------------------------------
 
     def _work(self, task: _Task) -> None:
-        started = time.monotonic()
+        started = sandbox.awake()
         try:
-            result = self._compute(task)
-            self._deliver(task, result, time.monotonic() - started)
+            try:
+                result = self._compute(task)
+            finally:
+                self._shelf.release(task.grant.lease)  # it needs its files no longer, and delivering may take hours
+            self._deliver(task, result, sandbox.awake() - started)
         except _Declined as exc:
             self._give_back(task, "declined", str(exc))
-        except NoRoom:
-            if task.cancel.is_set():
-                self._interrupted(task)
-            else:  # this may be different in an hour, so we may get it again
-                self._give_back(task, "cancelled", "its files do not fit on the disk next to those of other tasks")
         except HostError as exc:
             if task.cancel.is_set():
                 self._interrupted(task)
@@ -313,80 +315,78 @@ class Agent:
             problem = str(exc) or type(exc).__name__
             self._give_back(task, "cancelled", f"this computer has a problem: {problem}", private=True)
         finally:
-            self._shelf.release(task.grant.lease)
             self._use_memory(-task.held_bytes)
 
     def _compute(self, task: _Task) -> SandboxResult:
-        self._accept_locally(task.grant.unit)
+        self._accept_locally(task)
+        if not self._shelf.reserve(task.grant.lease, task.grant.sizes, task.cancel.is_set):
+            raise HostError("cancelled", "stopped before it began")
         for _ in range(CACHE_ATTEMPTS):
             try:
-                need = self._fetch(task)
-                with self._memory_for(task, need):
+                self._fetch(task)
+                with self._memory_for(task):
                     result = self._execute(task)
                     task.memory_bytes = task.held_bytes = sum(map(len, result.execution.outputs.values()))
-                    self._use_memory(task.held_bytes)  # delivering them may take hours
+                    self._use_memory(task.held_bytes)  # until they are delivered
                     return result
             except (BlobMissing, BlobMismatch):
-                pass  # tidied up by another harness that shares the cache, or damaged on disk: fetch it again
+                pass  # damaged on the disk, or deleted by somebody: fetch it again
         raise _Declined("its inputs do not survive in the cache")
 
-    def _accept_locally(self, unit: Unit) -> None:
-        """The hub does not get to decide what this machine puts up with."""
+    def _accept_locally(self, task: _Task) -> None:
+        """The hub does not get to decide what this computer puts up with."""
+        unit, sizes = task.grant.unit, task.grant.sizes
         if unit.runtime != RUNTIME_ID:
             raise _Declined(f"needs runtime {unit.runtime}")
-        if memory_needed(unit.limits) > self._options.memory_bytes:
+        if sizes.keys() != {unit.kernel, *unit.files.values()}:
+            raise _Declined("the hub does not say how large its files are")
+        space = sum(map(on_disk, sizes.values()))
+        if sizes[unit.kernel] > MAX_KERNEL_BYTES or sum(sizes.values()) > self._options.max_input_bytes:
+            raise _Declined("its files are larger than allowed here")
+        if space > self._shelf.max_input_bytes:
+            raise _Declined("its files need more space on the disk than allowed here")
+        if task.memory_bytes > self._options.memory_bytes:
             raise _Declined("needs more memory than allowed here")
 
-    def _fetch(self, task: _Task) -> int:
-        """Download the inputs that are not cached. Returns how much memory the task needs."""
-        unit, total = task.grant.unit, 0
-        most = min(self._options.max_input_bytes, self._shelf.max_input_bytes)
-        for digest in sorted({unit.kernel, *unit.files.values()}):
-            limit = min(most - total, MAX_KERNEL_BYTES if digest == unit.kernel else most)
-            download = partial(self._download, task, digest, limit)
-            size = self._shelf.obtain(task.grant.lease, digest, download, task.cancel.is_set)
-            if size > limit:
-                raise _Declined("its inputs are larger than allowed here")
-            total += size
-        inputs = sum(self._store.size(digest) for digest in set(unit.files.values()))
-        return memory_needed(unit.limits, self._store.size(unit.kernel), inputs)
+    def _fetch(self, task: _Task) -> None:
+        """Download what is not here yet."""
+        for digest, size in sorted(task.grant.sizes.items()):
+            self._shelf.fetch(digest, partial(self._download, task, digest, size), task.cancel.is_set)
+            if task.cancel.is_set():
+                raise HostError("cancelled", "stopped while downloading")
+            if self._store.size(digest) != size:  # everything has been reckoned with what the hub said
+                raise _Declined("the hub gave a wrong size for one of its files")
 
-    def _download(self, task: _Task, digest: str, limit: int, announce: Announce) -> None:
+    def _download(self, task: _Task, digest: str, size: int) -> None:
         """Get one file, however often the network fails for a while."""
-        deadline, delay, damaged = time.monotonic() + DOWNLOAD_SECONDS, 1.0, 0
+        deadline, delay, damaged = sandbox.awake() + DOWNLOAD_SECONDS, 1.0, 0
         while not task.cancel.is_set():
             try:
-                self._client.download(digest, self._store, limit, task.cancel, announce)
+                self._client.download(digest, self._store, size, task.cancel)
                 self._connection()
                 return
-            except BlobTooLarge:
-                raise _Declined("its inputs are larger than allowed here") from None
-            except BlobMismatch:
+            except (BlobMismatch, BlobTooLarge):  # the login page of a wireless network, for example
                 damaged += 1
                 if damaged == MAX_DAMAGED:
                     raise _Declined(f"{digest} arrived damaged {damaged} times") from None
             except HubUnreachable as exc:
-                if time.monotonic() > deadline:
+                if sandbox.awake() > deadline:
                     raise _Declined(f"could not fetch its inputs: {exc}") from None
                 if not task.cancel.is_set():
                     self._connection(str(exc))
             task.cancel.wait(delay * random.uniform(0.5, 1.5))  # noqa: S311
             delay = min(delay * 2, 60.0)
-        raise HostError("cancelled", "stopped while downloading")
 
     @contextlib.contextmanager
-    def _memory_for(self, task: _Task, need: int) -> Iterator[None]:
+    def _memory_for(self, task: _Task) -> Iterator[None]:
         """Hold a task back until it fits next to the ones that are executing.
 
-        The limit is the volunteer's. Whatever the hub hands out at the same time, this is what keeps it.
+        The limit is the volunteer's. Whatever the hub hands out at the same time, this is what keeps it. Tasks wait in a line,
+        or many small ones would keep a large one from ever starting.
         """
-        if need > self._options.memory_bytes:
-            raise _Declined("needs more memory than allowed here, inputs included")
-        task.memory_bytes = need
+        need = task.memory_bytes
         with self._memory_freed:
-            self._waiting_for_memory.append(
-                task
-            )  # in a line, or many small tasks would keep a large one from ever starting
+            self._waiting_for_memory.append(task)
             try:
                 while not task.cancel.is_set() and (
                     self._waiting_for_memory[0] is not task or self._memory_used + need > self._options.memory_bytes
@@ -433,7 +433,7 @@ class Agent:
         """Upload and vote, patiently: the work is done, and the network may take its time."""
         outcome, contents = self.outcome_to_report(task.grant, result), result.execution.outputs
         missing = {digest: contents[name] for name, digest in outcome.outputs.items() if contents[name]}
-        deadline, delay = time.monotonic() + DELIVERY_SECONDS, 1.0
+        deadline, delay = sandbox.awake() + DELIVERY_SECONDS, 1.0
         while True:
             try:
                 self._hand_in(task, outcome, missing)
@@ -449,7 +449,7 @@ class Agent:
                 else:
                     self._give_back(task, "declined", f"the hub refused the result: {exc}")
                 return
-            if time.monotonic() > deadline:
+            if sandbox.awake() > deadline:
                 self._on_event(Event("failed", task.label, f"could not deliver the result: {trouble}"))
                 return
             if task.cancel.wait(delay * random.uniform(0.5, 1.5)):  # noqa: S311

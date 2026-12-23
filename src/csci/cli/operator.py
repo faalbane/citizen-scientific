@@ -13,12 +13,11 @@ import os
 import shutil
 import socket
 import sqlite3
-import sys
 import tarfile
 import tempfile
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from ipaddress import ip_address
 from pathlib import Path
 from typing import IO, Final
@@ -26,6 +25,7 @@ from typing import IO, Final
 from csci.blobs import BlobStore
 from csci.cli.console import Console, logging_to_stderr
 from csci.cli.errors import FINE, CliError, needs_extra
+from csci.cli.locks import held
 from csci.cli.session import own_identity
 from csci.cli.values import format_size, format_time, plural
 from csci.hub import queries
@@ -89,23 +89,12 @@ def serving_alone(directory: Path) -> Iterator[None]:
     Two servers on one directory would each hand out leases and run their own referee. The operating system releases the lock
     when the process ends, however it ends, so there is never a stale one to delete.
     """
-    with (directory / LOCK_FILE).open("a+b") as handle:
+    with ExitStack() as stack:
         try:
-            _lock(handle)
+            stack.enter_context(held(directory / LOCK_FILE))
         except OSError as exc:
             raise CliError(f"the hub in {directory} is already being served by another process.") from exc
         yield
-
-
-def _lock(handle: IO[bytes]) -> None:
-    if sys.platform == "win32":
-        import msvcrt  # noqa: PLC0415 - Windows only
-
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl  # noqa: PLC0415 - POSIX only
-
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _is_served(directory: Path) -> bool:

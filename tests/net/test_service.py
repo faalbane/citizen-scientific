@@ -217,7 +217,7 @@ def test_files_that_do_not_belong_here_are_ignored(tmp_path: Path) -> None:
     (store.root / "Thumbs.db").write_bytes(b"x")
     (store.root / "ab").mkdir(exist_ok=True)
     assert list(store) == [digest]
-    assert store.trim(0) == 4
+    assert store.trim(0) == 4096
 
 
 def test_a_disk_that_fills_up_while_a_file_is_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

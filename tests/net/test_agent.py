@@ -28,7 +28,6 @@ from csci.runtime.errors import HostError
 from csci.runtime.sandbox import SandboxResult, memory_needed
 from csci.worker import agent as agent_module
 from csci.worker.agent import MIB, Agent, Event, _Task
-from csci.worker.disk import NoRoom
 from csci.worker.witness import LogTampered
 from tests.hub.world import World, outcome_with, simple_graph
 from tests.net.support import (
@@ -45,10 +44,16 @@ from tests.net.support import (
     result_of,
 )
 
-pytestmark = pytest.mark.usefixtures("hurry")
+pytestmark = pytest.mark.usefixtures("hurry", "_every_byte_counts")
 
 GONE = (410, {"error": "this task is already accepted"})
 Compute = Callable[[_Task], SandboxResult]
+
+
+@pytest.fixture
+def _every_byte_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Files on a disk take whole blocks. That is tested elsewhere."""
+    monkeypatch.setattr("csci.blobs.BLOCK_BYTES", 1)
 
 
 @pytest.fixture
@@ -93,12 +98,12 @@ def votes(fake: FakeHub) -> list[Vote]:
         (grant(limits=Limits(memory_bytes=2048 * MIB)), "needs more memory than allowed here"),
         (grant(limits=Limits(output_bytes=1000 * MIB)), "needs more memory than allowed here"),
         (grant(runtime="csci-wasi-2+wasmtime-99"), "needs runtime csci-wasi-2+wasmtime-99"),
-        (grant(files={"in/big": digest_bytes(b"x" * 5000)}), "its inputs are larger than allowed here"),
+        (grant(files={"in/big": digest_bytes(b"x" * 5000)}), "its files are larger than allowed here"),
         (
             grant(files={f"in/{n}": digest_bytes(bytes([n]) * 900) for n in range(5)}),
-            "its inputs are larger than allowed here",
+            "its files are larger than allowed here",
         ),
-        (grant(kernel=digest_bytes(b"k" * 3000)), "its inputs are larger than allowed here"),
+        (grant(kernel=digest_bytes(b"k" * 3000)), "its files are larger than allowed here"),
     ],
     ids=["memory", "outputs", "runtime", "one input", "many inputs", "kernel"],
 )
@@ -115,7 +120,7 @@ def test_the_hub_does_not_decide_what_this_computer_does(
     fake.replies["leases"] = [fake.offer(offer)]
     computed: list[_Task] = []
     harness = volunteer(computed.append, max_input_bytes=4000, memory_bytes=2048 * MIB).start().finish()
-    assert computed == []
+    assert (computed, fake.named("blobs")) == ([], []), "it knows before it has downloaded anything"
     assert releases(fake) == [("declined", why)]
     assert (harness.finished, harness.kinds()) == (0, ["started", "failed"])
 
@@ -128,7 +133,7 @@ def test_inputs_need_memory_too(fake: FakeHub, volunteer: Callable[..., Voluntee
     for number, memory in enumerate((enough - 1, enough)):
         fake.replies["leases"] = [fake.offer(grant(number, **unit))]
         assert volunteer(memory_bytes=memory).start().finish().finished == number
-    assert releases(fake) == [("declined", "needs more memory than allowed here, inputs included")]
+    assert releases(fake) == [("declined", "needs more memory than allowed here")]
 
 
 def test_the_memory_limit_holds_for_all_tasks_together(fake: FakeHub, volunteer: Callable[..., Volunteer]) -> None:
@@ -675,17 +680,36 @@ def test_a_file_that_never_comes(
 
 def test_an_endless_file(fake: FakeHub, volunteer: Callable[..., Volunteer], tmp_path: Path) -> None:
     fake.replies["leases"] = [fake.offer(grant())]
-    fake.replies["blobs"] = [response(200, endless())]
+    fake.usual["blobs"] = lambda _: response(200, endless())
     volunteer(max_input_bytes=10**6).start().finish()
-    assert releases(fake) == [("declined", "its inputs are larger than allowed here")]
+    assert releases(fake) == [("declined", f"{digest_bytes(b'kernel')} arrived damaged 3 times")]
     assert list((tmp_path / "cache" / "blobs" / "incoming").iterdir()) == []
+
+
+@pytest.mark.parametrize("stated", [None, 5, 7])
+def test_a_hub_that_is_wrong_about_the_size_of_a_file(
+    fake: FakeHub, volunteer: Callable[..., Volunteer], stated: int | None
+) -> None:
+    """Disk space and memory are reckoned with what it says. It must not get away with something else."""
+    digest = digest_bytes(b"kernel")
+    fake.replies["leases"] = [fake.offer(grant(sizes={} if stated is None else {digest: stated}))]
+    assert volunteer().start().finish().finished == 0
+    ((reason, detail),) = releases(fake)
+    assert (reason, detail) == (
+        "declined",
+        {
+            None: "the hub does not say how large its files are",
+            5: f"{digest} arrived damaged 3 times",
+            7: "the hub gave a wrong size for one of its files",
+        }[stated],
+    )
 
 
 @pytest.mark.parametrize("damage", ["deleted", "changed"])
 def test_a_cache_that_somebody_else_tidies_or_damages(
     fake: FakeHub, volunteer: Callable[..., Volunteer], damage: str
 ) -> None:
-    """Two harnesses can share one cache, and disks fail."""
+    """People clean up, and disks fail."""
     seen = []
 
     def compute(task: _Task) -> SandboxResult:
@@ -836,20 +860,6 @@ def test_tasks_take_turns_if_their_files_do_not_fit_next_to_each_other(
     assert harness.start().finish().finished == 4
     assert most == 1
     assert releases(fake) == []
-
-
-def test_tasks_that_block_each_other_go_back_for_now(
-    fake: FakeHub, volunteer: Callable[..., Volunteer], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake.replies["leases"] = [fake.offer(grant())]
-    harness = volunteer()
-
-    def everybody_waits(*_: object) -> int:
-        raise NoRoom
-
-    monkeypatch.setattr(harness._shelf, "obtain", everybody_waits)
-    harness.start().finish()
-    assert releases(fake) == [("cancelled", "its files do not fit on the disk next to those of other tasks")]
 
 
 # --- this computer's own trouble ------------------------------------------------------------------------

@@ -251,8 +251,10 @@ class FakeHub:
         return response(200, self.blobs[digest]) if digest in self.blobs else response(404, b"")
 
     def offer(self, *grants: LeaseGrant) -> dict[str, Any]:
-        """A lease reply with these tasks."""
+        """A lease reply with these tasks, and the true sizes of files for which the grant does not say something else."""
         leases = [grant.to_wire() for grant in grants]
+        for lease in leases:
+            lease["sizes"] = {name: size or len(self.blobs.get(name, b"")) for name, size in lease["sizes"].items()}
         return {"leases": leases, "retry_after": 0, "waiting": {}, "drained": False}
 
     def named(self, name: str) -> list[Heard]:
@@ -285,7 +287,9 @@ def name_of(path: str) -> str:
     return [word for word in path.split("/") if word.isalpha()][-1]
 
 
-def grant(number: int = 0, *, lease: str | None = None, policy: Any = None, **unit: Any) -> LeaseGrant:
+def grant(
+    number: int = 0, *, lease: str | None = None, policy: Any = None, sizes: dict[str, int] | None = None, **unit: Any
+) -> LeaseGrant:
     """A task for a harness: the kernel is ``b"kernel"``, which :class:`FakeHub` can serve."""
     fields = {
         "runtime": RUNTIME_ID,
@@ -294,7 +298,12 @@ def grant(number: int = 0, *, lease: str | None = None, policy: Any = None, **un
         "limits": Limits(),
         **unit,
     }
-    return LeaseGrant(lease=lease or f"{number:032x}", unit=Unit(**fields), policy=policy or QuorumPolicy())
+    work = Unit(**fields)
+    if sizes is None:
+        sizes = {
+            digest: 6 if digest == digest_bytes(b"kernel") else 0 for digest in (work.kernel, *work.files.values())
+        }
+    return LeaseGrant(lease=lease or f"{number:032x}", unit=work, policy=policy or QuorumPolicy(), sizes=sizes)
 
 
 # --- a harness without a sandbox ------------------------------------------------------------------------

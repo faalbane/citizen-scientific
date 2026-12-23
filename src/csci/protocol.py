@@ -7,7 +7,20 @@ from typing import Annotated, Final, Literal
 from pydantic import AfterValidator, Field
 
 from csci.evidence import Signature, Vote
-from csci.model import IdentityId, Line, Manifest, Model, NodeId, Outcome, Policy, Unit, _one_line, at_most
+from csci.model import (
+    MAX_FILES,
+    Digest,
+    IdentityId,
+    Line,
+    Manifest,
+    Model,
+    NodeId,
+    Outcome,
+    Policy,
+    Unit,
+    _one_line,
+    at_most,
+)
 
 LeaseId = Annotated[str, Field(pattern=r"\A[0-9a-f]{32}\z")]
 WorkerName = Annotated[str, Field(min_length=1, max_length=40), AfterValidator(_one_line)]
@@ -46,6 +59,8 @@ class LeaseGrant(Model):
     lease: LeaseId
     unit: Unit
     policy: Policy
+    # Of the kernel and every input file, so that a harness knows what a task takes before it downloads anything.
+    sizes: Annotated[dict[Digest, Annotated[int, Field(ge=0)]], at_most(MAX_FILES + 1)]
 
 
 class LeaseReply(Model):

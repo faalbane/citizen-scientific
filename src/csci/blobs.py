@@ -18,6 +18,12 @@ from typing import Final, Self
 from csci.canonical import digest_bytes, digest_hex, is_digest
 
 ABANDONED_SECONDS: Final = 24 * 3600
+BLOCK_BYTES = 4096
+
+
+def on_disk(size: int) -> int:
+    """What a file of ``size`` bytes takes on most disks. With thousands of small files, that is many times as much."""
+    return -(-size // BLOCK_BYTES) * BLOCK_BYTES
 
 
 class BlobError(Exception):
@@ -105,13 +111,16 @@ class BlobStore:
         self._durable = durable  # fsync before a blob becomes visible, for stores a database refers to
         self._incoming = root / "incoming"
         self._incoming.mkdir(parents=True, exist_ok=True)
-        self._sweep()
+        self.sweep(ABANDONED_SECONDS)
 
-    def _sweep(self) -> None:
-        """Delete what was being written when some process was killed. Another one may be writing right now, hence the age."""
+    def sweep(self, seconds: float) -> None:
+        """Delete what was being written when some process was killed, longer than ``seconds`` ago.
+
+        Another one may be writing right now. Somebody who knows that there is none can delete everything.
+        """
         for leftover in self._incoming.iterdir():
             with contextlib.suppress(OSError):
-                if time.time() - leftover.stat().st_mtime > ABANDONED_SECONDS:
+                if time.time() - leftover.stat().st_mtime >= seconds:
                     leftover.unlink()
 
     def path(self, digest: str) -> Path:
@@ -171,7 +180,7 @@ class BlobStore:
                         yield digest
 
     def trim(self, max_bytes: int, keep: Collection[str] = ()) -> int:
-        """Delete least recently used blobs until, besides those to ``keep``, at most ``max_bytes`` remain.
+        """Delete least recently used blobs until, besides those to ``keep``, the others take at most ``max_bytes``.
 
         Returns how many bytes that freed.
         """
@@ -180,7 +189,7 @@ class BlobStore:
             if digest not in keep:
                 with contextlib.suppress(FileNotFoundError):
                     info = self.path(digest).stat()
-                    entries.append((info.st_mtime_ns, info.st_size, digest))
+                    entries.append((info.st_mtime_ns, on_disk(info.st_size), digest))
         total, freed = sum(size for _, size, _ in entries), 0
         for _, size, digest in sorted(entries):
             if total - freed <= max_bytes:

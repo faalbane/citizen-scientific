@@ -14,7 +14,12 @@ import pytest
 
 from csci.blobs import BlobMissing, BlobStore
 from csci.canonical import digest_bytes
-from csci.worker.disk import Announce, NoRoom, Shelf
+from csci.worker.disk import Shelf
+
+
+@pytest.fixture(autouse=True)
+def _every_byte_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("csci.blobs.BLOCK_BYTES", 1)
 
 
 @pytest.fixture
@@ -22,24 +27,25 @@ def store(tmp_path: Path) -> BlobStore:
     return BlobStore(tmp_path / "blobs")
 
 
-def sending(store: BlobStore, data: bytes, *, announced: bool = True) -> Callable[[Announce], None]:
-    def download(announce: Announce) -> None:
-        if announced:
-            announce(len(data))
-        store.put(data)
-
-    return download
+def sizes(*files: bytes) -> dict[str, int]:
+    return {digest_bytes(data): len(data) for data in files}
 
 
-def never(_: Announce) -> None:
+def sending(store: BlobStore, data: bytes) -> Callable[[], None]:
+    return lambda: store.put(data) and None
+
+
+def never() -> None:
     pytest.fail("this file is here already")
 
 
 def test_files_stay_until_the_last_task_has_let_go(store: BlobStore) -> None:
     shelf, data = Shelf(store, 160, 1), b"x" * 50
     digest = digest_bytes(data)
-    assert shelf.obtain("a", digest, sending(store, data)) == 50
-    assert shelf.obtain("b", digest, never) == 50
+    assert shelf.reserve("a", sizes(data))
+    shelf.fetch(digest, sending(store, data))
+    assert shelf.reserve("b", sizes(data))
+    shelf.fetch(digest, never)
     shelf.release("a")
     assert digest in store
     shelf.release("b")
@@ -49,85 +55,92 @@ def test_files_stay_until_the_last_task_has_let_go(store: BlobStore) -> None:
 def test_a_file_that_several_tasks_need_counts_once(store: BlobStore) -> None:
     shelf, shared = Shelf(store, 200, 4), b"s" * 60
     for task in ("a", "b", "c"):
-        shelf.obtain(task, digest_bytes(shared), sending(store, shared))
-    shelf.obtain("a", digest_bytes(b"x" * 40), sending(store, b"x" * 40))
-    assert shelf.max_input_bytes == 60 + 40
+        assert shelf.reserve(task, sizes(shared))
+    assert shelf.reserve("d", sizes(shared, b"x" * 40)), "60 and 40 are half of what there is"
+    for task in ("a", "b", "c", "d"):
+        shelf.release(task)
+    assert shelf.reserve("e", sizes(b"y" * 100)), "and nothing is counted any more"
+
+
+def test_small_files_count_as_much_as_the_disk_takes_for_them(
+    store: BlobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("csci.blobs.BLOCK_BYTES", 4096)
+    files = [b"%d" % number for number in range(100)]
+    shelf = Shelf(store, 2 * 100 * 4096, 1)
+    assert shelf.reserve("a", sizes(*files, b""))
+    assert not shelf.reserve("b", sizes(b"one more"), lambda: True)
+    for data in files:
+        store.put(data)
+    shelf.release("a")
+    assert len(list(store)) == 25, "an eighth"
 
 
 def test_a_task_waits_until_there_is_room(store: BlobStore) -> None:
     shelf = Shelf(store, 200, 2)
-    shelf.obtain("a", digest_bytes(b"x" * 80), sending(store, b"x" * 80))
-    waiting = threading.Thread(target=shelf.obtain, args=("b", digest_bytes(b"y" * 30), sending(store, b"y" * 30)))
-    waiting.start()
-    time.sleep(0.1)
-    assert waiting.is_alive()
-    assert digest_bytes(b"y" * 30) not in store, "that it does not fit was clear before anything was stored"
-    shelf.release("a")
-    waiting.join(10)
-    assert set(store) == {digest_bytes(b"y" * 30)}
+    assert shelf.reserve("a", sizes(b"x" * 80))
+    with ThreadPoolExecutor(1) as pool:
+        waiting = pool.submit(shelf.reserve, "b", sizes(b"y" * 30))
+        time.sleep(0.1)
+        assert not waiting.done()
+        shelf.release("a")
+        assert waiting.result(10)
 
 
-def test_when_everybody_waits_for_everybody_one_gives_up(store: BlobStore) -> None:
-    """Each of them holds what the other one needs. Without this rule, both would wait for ever."""
-    shelf, begun, turned_away = Shelf(store, 200, 2), threading.Barrier(2), []
+def test_first_come_first_served(store: BlobStore) -> None:
+    """Otherwise small tasks would keep a large one from ever starting. Those that need no room do not have to wait."""
+    shelf, order = Shelf(store, 200, 4), []
 
-    def work(task: str) -> None:
-        try:
-            for size in (50, 40):
-                data = task.encode() * size
-                shelf.obtain(task, digest_bytes(data), sending(store, data))
-                if size == 50:
-                    begun.wait(10)
-        except NoRoom:
-            turned_away.append(task)
-        finally:
-            shelf.release(task)
+    def reserve(task: str, *files: bytes) -> None:
+        assert shelf.reserve(task, sizes(*files))
+        order.append(task)
 
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(work, "ab", timeout=20))
-    assert len(turned_away) == 1
+    reserve("first", b"x" * 60)
+    threads = []
+    for task, data in (("large", b"y" * 90), ("small", b"z" * 10), ("the same file", b"x" * 60)):
+        threads.append(threading.Thread(target=reserve, args=(task, data)))
+        threads[-1].start()
+        time.sleep(0.1)
+    assert order == ["first", "the same file"]
+    shelf.release("first")
+    shelf.release("the same file")
+    for thread in threads:
+        thread.join(10)
+    assert order[2:] == ["large", "small"]
 
 
 def test_waiting_ends_when_the_task_is_cancelled(store: BlobStore) -> None:
     shelf, cancel = Shelf(store, 200, 2), threading.Event()
-    shelf.obtain("a", digest_bytes(b"x" * 80), sending(store, b"x" * 80))
-    with ThreadPoolExecutor(1) as pool:
-        waiting = pool.submit(shelf.obtain, "b", digest_bytes(b"y" * 30), sending(store, b"y" * 30), cancel.is_set)
+    assert shelf.reserve("a", sizes(b"x" * 80))
+    with ThreadPoolExecutor(2) as pool:
+        waiting = pool.submit(shelf.reserve, "b", sizes(b"y" * 30), cancel.is_set)
+        time.sleep(0.05)
+        behind = pool.submit(shelf.reserve, "c", sizes(b"z" * 20))
+        time.sleep(0.05)
         cancel.set()
-        with pytest.raises(NoRoom):
-            waiting.result(10)
-
-
-def test_a_size_that_was_not_announced_counts_afterwards(store: BlobStore) -> None:
-    shelf = Shelf(store, 100, 1)
-    shelf.obtain("a", digest_bytes(b"x" * 30), sending(store, b"x" * 30, announced=False))
-    with ThreadPoolExecutor(1) as pool:
-        second = pool.submit(shelf.obtain, "b", digest_bytes(b"y" * 21), sending(store, b"y" * 21, announced=False))
-        time.sleep(0.1)
-        assert not second.done()
-        shelf.release("a")
-        assert second.result(10) == 21
-    assert list(store) == [digest_bytes(b"y" * 21)]
+        assert waiting.result(10) is False
+        assert behind.result(10) is True, "it is no longer in the way of those behind it"
 
 
 def test_one_download_at_a_time_and_another_attempt_if_it_fails(store: BlobStore) -> None:
     shelf, data, attempts = Shelf(store, 1000, 4), b"data", []
     lock = threading.Lock()
 
-    def unreliable(announce: Announce) -> None:
+    def unreliable() -> None:
         with lock:
             attempts.append(threading.current_thread().name)
             first = len(attempts) == 1
         time.sleep(0.05)
         if first:
             raise ConnectionError
-        sending(store, data)(announce)
+        store.put(data)
 
     failures: list[str] = []
 
     def work(task: str) -> None:
+        assert shelf.reserve(task, sizes(data))
         try:
-            shelf.obtain(task, digest_bytes(data), unreliable)
+            shelf.fetch(digest_bytes(data), unreliable)
         except ConnectionError:
             failures.append(task)
 
@@ -139,23 +152,19 @@ def test_one_download_at_a_time_and_another_attempt_if_it_fails(store: BlobStore
     assert (len(attempts), len(failures)) == (2, 1), "one failed, one succeeded, and two only waited"
 
 
-def test_whoever_is_cancelled_does_not_wait(store: BlobStore) -> None:
+def test_whoever_is_cancelled_does_not_wait_for_somebody_elses_download(store: BlobStore) -> None:
     shelf, begun, go_on = Shelf(store, 1000, 2), threading.Event(), threading.Event()
 
-    def slow(_: Announce) -> None:
+    def slow() -> None:
         begun.set()
         assert go_on.wait(10)
         store.put(b"data")
 
-    thread = threading.Thread(target=shelf.obtain, args=("a", digest_bytes(b"data"), slow))
+    thread = threading.Thread(target=shelf.fetch, args=(digest_bytes(b"data"), slow))
     thread.start()
     assert begun.wait(10)
-
-    def gives_up(_: Announce) -> None:
-        raise InterruptedError
-
-    with pytest.raises(InterruptedError):
-        shelf.obtain("b", digest_bytes(b"data"), gives_up, lambda: True)
+    shelf.fetch(digest_bytes(b"data"), never, lambda: True)
+    assert digest_bytes(b"data") not in store
     go_on.set()
     thread.join(10)
     assert digest_bytes(b"data") in store
@@ -168,22 +177,29 @@ def test_results_are_kept_if_they_are_small(store: BlobStore) -> None:
     assert set(store) == {digest_bytes(b"a" * 50), digest_bytes(b"b" * 50)}
 
 
+def test_what_a_killed_harness_was_downloading_is_deleted(store: BlobStore) -> None:
+    """Four crashes in the middle of downloads left 164 MiB, for a day. Nobody else uses this directory."""
+    (store.root / "incoming" / "half").write_bytes(b"half a file")
+    Shelf(store, 1000, 1).tidy()
+    assert list((store.root / "incoming").iterdir()) == []
+
+
 @pytest.mark.parametrize("seed", range(5))
 def test_the_limit_holds_at_every_moment(store: BlobStore, monkeypatch: pytest.MonkeyPatch, seed: int) -> None:
     """Many tasks with files and results of all sizes, some of them shared, on a disk that is watched all the time.
 
-    Those that are turned away try again, as they would after a round trip to the hub. In the end, everything is done.
+    Tasks used to reserve one file after the other. Then they blocked each other, gave up and fetched everything again.
     """
     limit, slots, rng = 8000, 6, random.Random(seed)
     files = [bytes([number]) * rng.choice((10, 300, 900, 1300)) for number in range(12)]  # any three fit into half
     shelf, most, lock, put = Shelf(store, limit, slots), 0, threading.Lock(), store.put
 
     def in_use() -> int:
-        sizes = []
+        found = []
         for present in store:
             with contextlib.suppress(BlobMissing):  # just deleted
-                sizes.append(store.size(present))
-        return sum(sizes)
+                found.append(store.size(present))
+        return sum(found)
 
     def watched(data: bytes) -> str:
         nonlocal most
@@ -194,21 +210,15 @@ def test_the_limit_holds_at_every_moment(store: BlobStore, monkeypatch: pytest.M
 
     monkeypatch.setattr(store, "put", watched)
 
-    def attempt(task: str, inputs: list[bytes]) -> bool:
-        try:
-            for data in inputs:
-                shelf.obtain(task, digest_bytes(data), sending(store, data))
-            assert all(digest_bytes(data) in store for data in inputs)
-            return True
-        except NoRoom:
-            return False
-
     def work(slot: int) -> None:
         own = random.Random((seed + 1) * 100 + slot)
         for number in range(10):
             task, inputs = f"{slot}-{number}", own.sample(files, 3)
-            while not attempt(task, inputs):
-                shelf.release(task)
+            assert shelf.reserve(task, sizes(*inputs))
+            for data in inputs:
+                shelf.fetch(digest_bytes(data), sending(store, data))
+            time.sleep(own.random() / 500)
+            assert all(digest_bytes(data) in store for data in inputs)
             shelf.keep([own.randbytes(own.choice((5, 80, 160, 400)))])
             shelf.release(task)
 
