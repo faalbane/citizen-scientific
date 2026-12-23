@@ -17,6 +17,7 @@ import inspect
 import runpy
 import sys
 from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from csci.sdk import Graph
@@ -35,14 +36,10 @@ def _convert(name: str, text: str, default: object) -> object:
         raise LoadError(f"parameter {name!r} must be true or false, not {text!r}")
     if isinstance(default, int):
         try:
-            return int(text.replace("_", ""))
-        except ValueError:
-            pass
-        try:
-            number = float(text)  # so that 1e9 works
-        except ValueError:
-            number = float("nan")
-        if number.is_integer() and abs(number) < 2**53:
+            number = Decimal(text)  # exact, and understands 1e9 and 1_000
+        except InvalidOperation:
+            number = Decimal("NaN")
+        if number.is_finite() and number == number.to_integral_value():
             return int(number)
         raise LoadError(f"parameter {name!r} must be a whole number, not {text!r}")
     if isinstance(default, float):
@@ -81,7 +78,10 @@ def load_graph(path: Path, params: Mapping[str, str] | None = None) -> Graph:
                 known = ", ".join(parameters) or "none"
                 raise LoadError(f"{path} has no parameter {unknown[0]!r}; it has: {known}")
             values = {name: _convert(name, text, parameters[name].default) for name, text in given.items()}
-            found = found(**values)
+            try:
+                found = found(**values)
+            except ValueError as exc:  # includes failed validation of limits, names and paths
+                raise LoadError(f"{path}: {exc}") from exc
         elif given:
             raise LoadError(f"{path} defines a fixed graph and takes no parameters")
     finally:

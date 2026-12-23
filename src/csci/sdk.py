@@ -46,6 +46,13 @@ class Kernel:
 
 
 @dataclass(frozen=True)
+class Blob:
+    """A file added to a graph once and used by many tasks."""
+
+    digest: str
+
+
+@dataclass(frozen=True)
 class Output:
     """A file some task will produce."""
 
@@ -69,7 +76,7 @@ class Task:
 
 
 Policy = QuorumPolicy | CertificatePolicy
-FileSource = Output | bytes | Path
+FileSource = Output | Blob | bytes | Path
 
 
 def quorum(size: int = 2) -> QuorumPolicy:
@@ -131,6 +138,10 @@ class Graph:
         self._kernels[name] = KernelInfo(digest=digest, source=source)
         return Kernel(name, digest)
 
+    def blob(self, data: Path | bytes) -> Blob:
+        """Add a file that several tasks share, so that it is read and hashed only once."""
+        return Blob(self._add_blob(data.read_bytes() if isinstance(data, Path) else data))
+
     def task(
         self,
         id: str,
@@ -145,17 +156,23 @@ class Graph:
         """Add a task.
 
         ``files`` maps guest paths such as ``"in/params.json"`` (the kernel opens ``/in/params.json``) to another task's
-        output, a local :class:`~pathlib.Path`, or raw ``bytes``.
+        output, a :class:`Blob`, a local :class:`~pathlib.Path`, or raw ``bytes``.
         """
         if id in self._nodes:
             raise ValueError(f"task {id!r} is already defined")
         sources: dict[str, BlobRef | OutputRef] = {}
         for path, source in (files or {}).items():
             guest_path = path.removeprefix("/")
+            if guest_path in sources:
+                raise ValueError(f"task {id!r} is given two files for {guest_path!r}")
             if isinstance(source, Output):
                 if source.node not in self._nodes:
                     raise ValueError(f"task {id!r} reads from {source.node!r}, which is not in this graph")
                 sources[guest_path] = OutputRef(node=source.node, output=source.name)
+            elif isinstance(source, Blob):
+                if source.digest not in self.blobs:
+                    raise ValueError(f"file {path!r} of task {id!r} belongs to another graph")
+                sources[guest_path] = BlobRef(blob=source.digest)
             elif isinstance(source, bytes | Path):
                 data = source.read_bytes() if isinstance(source, Path) else source
                 sources[guest_path] = BlobRef(blob=self._add_blob(data))

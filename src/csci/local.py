@@ -17,6 +17,7 @@ from csci.blobs import BlobStore
 from csci.dag import MissingOutput, Plan, checker_unit, resolve
 from csci.model import CertificatePolicy, Node, Outcome, Unit
 from csci.runtime import sandbox
+from csci.runtime.engine import Diagnostics
 from csci.runtime.errors import HostError
 
 DEFAULT_WALL_SECONDS: Final = 24 * 3600.0
@@ -32,6 +33,8 @@ class NodeResult:
     unit: Unit | None = None
     outcome: Outcome | None = None
     wall_seconds: float = 0.0
+    message: str = ""  # the last words of a kernel or checker that failed
+    hints: Diagnostics | None = None
 
 
 def execute_unit(
@@ -56,24 +59,39 @@ def describe_failure(outcome: Outcome) -> str:
     return outcome.reason.replace("_", " ").replace("trap:", "crashed: ")
 
 
-def _run_node(node: Node, unit: Unit, blobs: BlobStore, wall_seconds: float, cancel: threading.Event) -> NodeResult:
+def last_words(stderr: bytes, lines: int = 5) -> str:
+    """The end of a program's error output, safe to print."""
+    text = stderr[-4000:].decode("utf-8", "replace").strip().splitlines()[-lines:]
+    return "\n".join("".join(char if char.isprintable() else " " for char in line)[:300] for line in text)
+
+
+def _run_node(
+    node: Node,
+    unit: Unit,
+    blobs: BlobStore,
+    wall_seconds: float,
+    cancel: threading.Event,
+    cache: sandbox.CompileCache | None,
+) -> NodeResult:
     try:
-        result = execute_unit(unit, blobs, wall_seconds=wall_seconds, cancel=cancel)
-        outcome, seconds = result.execution.outcome, result.wall_seconds
+        result = execute_unit(unit, blobs, wall_seconds=wall_seconds, cancel=cancel, cache=cache)
+        outcome, seconds, hints = result.execution.outcome, result.wall_seconds, result.execution.diagnostics
         if outcome.status != "ok":
-            return NodeResult(node.id, "failed", describe_failure(outcome), unit, outcome, seconds)
+            message = last_words(result.execution.outputs["stderr"])
+            return NodeResult(node.id, "failed", describe_failure(outcome), unit, outcome, seconds, message, hints)
         if isinstance(node.policy, CertificatePolicy):
             outcome = outcome.certified(node.policy.outputs)
             if outcome.status != "ok":
                 expected = ", ".join(node.policy.outputs)
-                return NodeResult(node.id, "failed", f"did not produce {expected}", unit, outcome, seconds)
+                return NodeResult(node.id, "failed", f"did not produce {expected}", unit, outcome, seconds, "", hints)
             check_unit = checker_unit(unit, node.policy, outcome, secrets.token_hex(32))
-            check = execute_unit(check_unit, blobs, wall_seconds=wall_seconds, cancel=cancel)
+            check = execute_unit(check_unit, blobs, wall_seconds=wall_seconds, cancel=cancel, cache=cache)
             verdict = check.execution.outcome
             if verdict.status != "ok":
-                detail = f"checker rejected the output ({describe_failure(verdict)})"
-                return NodeResult(node.id, "failed", detail, unit, outcome, seconds)
-        return NodeResult(node.id, "done", "ok", unit, outcome, seconds)
+                detail = f"the checker rejected the output ({describe_failure(verdict)})"
+                message = last_words(check.execution.outputs["stderr"])
+                return NodeResult(node.id, "failed", detail, unit, outcome, seconds, message, hints)
+        return NodeResult(node.id, "done", "ok", unit, outcome, seconds, "", hints)
     except HostError as exc:
         return NodeResult(node.id, "failed", str(exc), unit)
 
@@ -84,6 +102,7 @@ def run_graph(
     *,
     jobs: int = 1,
     wall_seconds: float = DEFAULT_WALL_SECONDS,
+    cache: sandbox.CompileCache | None = None,
     on_result: Callable[[NodeResult], None] = lambda _: None,
 ) -> dict[str, NodeResult]:
     """Execute every task of ``plan``. A failed task skips its dependents; unrelated branches carry on."""
@@ -123,7 +142,7 @@ def run_graph(
                     except MissingOutput as exc:
                         settle(NodeResult(node.id, "failed", str(exc)))
                         continue
-                    running.add(pool.submit(_run_node, node, unit, blobs, wall_seconds, cancel))
+                    running.add(pool.submit(_run_node, node, unit, blobs, wall_seconds, cancel, cache))
                 if running:
                     finished, running = wait(running, return_when=FIRST_COMPLETED)
                     for future in finished:

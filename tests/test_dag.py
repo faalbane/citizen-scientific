@@ -153,6 +153,10 @@ def test_sdk_mistakes_are_explained() -> None:
         graph.kernel("k", b"")
     with pytest.raises(TypeError, match=r"pathlib\.Path or bytes"):
         graph.task("b", kernel, files={"in/x": "some text"})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="two files for 'in/x'"):
+        graph.task("b", kernel, files={"in/x": b"1", "/in/x": b"2"})
+    with pytest.raises(ValueError, match="belongs to another graph"):
+        graph.task("b", kernel, files={"in/x": Graph("other").blob(b"elsewhere")})
     with pytest.raises(ValueError, match="not in this graph"):
         Graph("other").task("b", kernel, files={"in/x": task.stdout})
     with pytest.raises(ValidationError, match="reserved"):
@@ -160,6 +164,14 @@ def test_sdk_mistakes_are_explained() -> None:
     with pytest.raises(ValidationError, match="reserved"):
         graph.task("b", kernel, env={"CSCI_CHALLENGE": "predictable"})
     assert graph.manifest().blobs() == {kernel.digest}
+
+
+def test_shared_blobs() -> None:
+    graph = Graph("g")
+    kernel, table = graph.kernel("k", b"k"), graph.blob(b"shared")
+    for n in range(3):
+        graph.task(f"t{n}", kernel, files={"in/table": table})
+    assert graph.manifest().blobs() == {kernel.digest, digest_bytes(b"shared")}
 
 
 def test_manifest_digest_round_trip() -> None:

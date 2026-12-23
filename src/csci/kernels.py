@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
-from importlib import metadata
+from importlib import metadata, resources
 from pathlib import Path
 from typing import Final
 
@@ -58,7 +58,10 @@ def build(sources: Sequence[Path], output: Path, extra_flags: Sequence[str] = ()
         raise BuildError("all source files must live in or below the first one's directory") from exc
     with tempfile.TemporaryDirectory(prefix="csci-build-") as scratch:
         built = Path(scratch) / "kernel.wasm"
-        command = [sys.executable, "-m", "ziglang", "cc", *FLAGS, *extra_flags, "-o", str(built), *relative, "-lm"]
+        header = Path(scratch) / "csci_checked_alloc.h"
+        header.write_bytes(resources.files("csci").joinpath("include", header.name).read_bytes())
+        compiler = [sys.executable, "-m", "ziglang", "cc", *FLAGS, "-include", str(header)]
+        command = [*compiler, *extra_flags, "-o", str(built), *relative, "-lm"]
         result = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
         if result.returncode != 0 or not built.exists():
             raise BuildError(result.stderr.strip() or f"compiler exited with status {result.returncode}")

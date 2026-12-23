@@ -26,7 +26,7 @@ def test_file_system_conformance(conformance: bytes) -> None:
 def test_unchecked_malloc_is_caught(tmp_path: Path) -> None:
     pytest.importorskip("ziglang")
     output = tmp_path / "kernel.wasm"
-    build([Path(__file__).with_name("unchecked_malloc.c")], output)
+    build([Path(__file__).with_name("unchecked_malloc.c")], output, ["-DCSCI_UNCHECKED_ALLOC"])
     enough = run_wasm(output.read_bytes(), memory_bytes=256 * 2**20)
     assert (enough.outcome.status, enough.outputs["stdout"]) == ("ok", b"4950\n")
     too_little = run_wasm(output.read_bytes(), memory_bytes=64 * 2**20)

@@ -89,9 +89,12 @@ class Report:
         if self.verdict == "failed":
             return f"FAILED: {self.problems[0]}"
         total, recomputed, rechecked = len(self.levels), self.count("recomputed"), self.count("rechecked")
-        done = f"This computer re-executed {recomputed} of {total} tasks and got exactly the recorded results"
+        steps = []
+        if recomputed:
+            steps.append(f"re-executed {recomputed} of {total} tasks and got exactly the recorded results")
         if rechecked:
-            done += f", and re-ran the checkers of {rechecked} more, which accepted them"
+            steps.append(f"re-ran the checkers of {rechecked} of {total} tasks, which accepted the results")
+        done = "This computer " + (" and ".join(steps) or "did not re-execute anything")
         lines = []
         if self.verdict == "proven":
             lines += [
@@ -182,7 +185,8 @@ class Verifier:
         except ValidationError as exc:
             first = exc.errors(include_url=False, include_input=False)[0]
             self._report.verdict = "failed"
-            self._report.problems.insert(0, f"malformed evidence: {first['msg']}")
+            where = ".".join(str(part) for part in first["loc"])
+            self._report.problems.insert(0, f"malformed evidence at {where}: {first['msg']}")
         return self._report
 
     def _verify(self) -> None:

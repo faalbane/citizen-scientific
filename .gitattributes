@@ -1,0 +1,5 @@
+# Kernels, scripts and test data are hashed. The same bytes must reach every checkout, on every platform.
+* text=auto eol=lf
+*.wasm binary
+*.zip binary
+*.png binary

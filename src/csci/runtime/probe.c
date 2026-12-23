@@ -4,7 +4,7 @@
  * zeros, SIMD lanes, integer edge cases, allocation failure, directory order, clocks and "random" numbers. A machine
  * whose outcome digest differs from csci.runtime.selftest.GOLDEN_PROBE_OUTCOME must not contribute results.
  *
- * Build: csci kernel build probe.c -o probe.wasm -- -msimd128
+ * Build: csci kernel build probe.c -o probe.wasm -- -msimd128 -DCSCI_UNCHECKED_ALLOC
  */
 #include <dirent.h>
 #include <errno.h>

@@ -98,7 +98,7 @@ EnvName = Annotated[str, AfterValidator(_env_name)]
 class Model(BaseModel):
     """Strict, immutable, canonically serialisable."""
 
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, serialize_by_alias=True)
 
     def to_wire(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -378,8 +378,6 @@ class Manifest(Model):
     license: Line | None = None
     kernels: dict[NodeId, KernelInfo] = Field(min_length=1, max_length=1000)
     nodes: list[Node] = Field(min_length=1, max_length=MAX_NODES)
-
-    model_config = ConfigDict(serialize_by_alias=True)
 
     @property
     def digest(self) -> str:

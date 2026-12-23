@@ -56,6 +56,27 @@ def test_certificates_are_checked(tmp_path: Path, checker: bytes, state: str) ->
         assert result.outcome.fuel == 0
 
 
+def test_a_failing_kernel_gets_to_explain_itself(tmp_path: Path) -> None:
+    complain = wat("""
+    (module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 1024) "\\10\\04\\00\\00\\0c\\00\\00\\00")
+      (data (i32.const 1040) "bad\\1b[2Jinput")
+      (func (export "_start")
+        (drop (call $write (i32.const 2) (i32.const 1024) (i32.const 1) (i32.const 1032)))
+        (call $exit (i32.const 3))))
+    """)
+    graph = Graph("g")
+    good, bad = graph.kernel("good", HELLO), graph.kernel("complain", complain)
+    graph.task("kernel", bad)
+    graph.task("checker", good, verify=certificate(bad, outputs=["stdout"]))
+    results = run(graph, tmp_path)
+    assert (results["kernel"].detail, results["kernel"].message) == ("exited with status 3", "bad [2Jinput")
+    assert results["checker"].message == "bad [2Jinput", "and terminal control sequences are defused"
+
+
 def test_host_problems_are_reported(tmp_path: Path) -> None:
     spin = wat('(module (memory (export "memory") 1) (func (export "_start") (loop $l (br $l))))')
     graph = Graph("g")

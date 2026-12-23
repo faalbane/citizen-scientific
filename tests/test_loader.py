@@ -32,6 +32,18 @@ def test_parameters_are_converted(path: Path) -> None:
     params = parse_params(["count=1e1", "scale=2", "label=a=b", "fast=yes"])
     assert load_graph(path, params).name == "demo-10-2.0-a=b-True-7"
     assert load_graph(path, {"count": "1_0"}).name.startswith("demo-10-")
+    assert parse_whole(path, "1e16") == 10**16
+
+
+def parse_whole(path: Path, text: str) -> int:
+    path.write_text("from csci import Graph\ndef graph(n: int = 1): return Graph(f'n-{n}')")
+    return int(load_graph(path, {"n": text}).name[2:])
+
+
+def test_errors_inside_the_graph_function_are_load_errors(path: Path) -> None:
+    path.write_text("def graph(n: int = 1): raise ValueError('n must be odd')")
+    with pytest.raises(LoadError, match="n must be odd"):
+        load_graph(path, {"n": "2"})
 
 
 @pytest.mark.parametrize(
