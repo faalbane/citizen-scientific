@@ -1,3 +1,5 @@
+> **Start here:** Read `README.md` first for project overview, repo map, setup, environment/secret names, CI/CD, and rollback. Do not duplicate `README.md` facts here.
+
 # For agents who work on this repository
 
 Citizen Scientific (`csci`) is volunteer computing whose results anyone can check. Read these first:

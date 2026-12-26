@@ -156,3 +156,64 @@ described in [SECURITY.md](SECURITY.md).
 
 MIT licensed. The compiled kernels contain parts of other open-source projects: see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+---
+
+## Agent Onboarding & Contributor Reference
+
+> **Agent Quick Start:** Read this `README.md` before editing code. Also review `AGENTS.md` and `CLAUDE.md` for existing project-specific agent instructions.
+
+### Overview & Live Status
+- **Repository:** `faalbane/citizen-scientific` (Public, default branch `main`)
+- **Primary Stack:** Python
+- **Live URLs / Domains:** Use only endpoints explicitly documented in this repository or its workflows (none fabricated).
+
+### Repository Map
+| Path | Role |
+|---|---|
+| `.dockerignore` | Repository directory or file |
+| `AGENTS.md` | Universal agent execution instructions |
+| `CHANGELOG.md` | Documentation file |
+| `CITATION.cff` | Repository directory or file |
+| `CLAUDE.md` | Claude Code repository instructions |
+| `CODE_OF_CONDUCT.md` | Documentation file |
+| `CONTRIBUTING.md` | Documentation file |
+| `Dockerfile` | Container build specification |
+| `LICENSE` | Repository directory or file |
+| `README.md` | Primary repository overview and agent onboarding |
+| `SECURITY.md` | Documentation file |
+| `THIRD_PARTY_NOTICES.md` | Documentation file |
+| `deploy` | Repository directory or file |
+| `docs` | Project documentation and design notes |
+| `examples` | Repository directory or file |
+| `pyproject.toml` | Python project manifest and dependencies |
+| `src` | Primary application source code |
+| `tests` | Automated test suite |
+| `tools` | Developer and lab tooling |
+| `uv.lock` | Repository directory or file |
+
+### Local Setup & Verification
+```bash
+uv sync
+uv run pytest
+```
+
+### Environment & Secrets (Names Only)
+Never commit, print, echo, or paste real secret values.
+
+**GitHub Actions Secret Names:**
+- None currently configured in GitHub Actions secrets (`gh secret list` returned none).
+
+**Detected Environment Variable Names:**
+- None detected in top-level manifests or `.env.example`.
+
+### CI/CD, Deployment & Rollback
+- `ci.yml` (CI): triggers on push, pull_request.
+- `release.yml` (Release): triggers on push.
+- **Rollback:** Never force-push `main`. Roll back by reverting the offending commit on `main` (`git revert --no-edit <sha> && git push origin main`).
+
+### Persistent State Guardrails & Contributor Rules
+- Never commit `.env` files, API keys, credentials, or production user data.
+- Keep persistent state outside deploy/build output directories when deploying to hosts or VMs.
+- Run local verification checks before pushing, and update this `README.md` whenever architecture, commands, workflows, or env/secret names change.
+- Keep documentation and user-facing text free of em dashes and en dashes.
