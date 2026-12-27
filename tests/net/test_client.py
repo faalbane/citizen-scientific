@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import gzip
 import json
+import re
 import socket
 import threading
 import time
@@ -411,6 +412,20 @@ def test_nothing_is_unpacked(fake: FakeHub, client: HubClient) -> None:
         client.post(HEARTBEAT, None, len(bomb))
 
 
+def whole_request(connection: socket.socket) -> bytes:
+    """Hanging up on somebody who is still talking makes Windows forget what was said to them."""
+    data = connection.recv(65536)
+    while data:
+        head, end, body = data.partition(b"\r\n\r\n")
+        length = re.search(rb"(?i)content-length: *(\d+)", head)
+        if end and len(body) >= (int(length[1]) if length else 0):
+            break
+        if not (more := connection.recv(65536)):
+            break
+        data += more
+    return data
+
+
 class Line:
     """A server without manners: for every connection it sends the next of ``scripts`` and hangs up."""
 
@@ -431,7 +446,7 @@ class Line:
             with connection:
                 connection.settimeout(5)
                 try:
-                    self.requests.append(connection.recv(65536))
+                    self.requests.append(whole_request(connection))
                     for piece in self.scripts.pop(0) if self.scripts else ():
                         connection.sendall(piece)
                 except OSError:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import random
 import threading
 import time
@@ -179,7 +180,9 @@ def test_results_are_kept_if_they_are_small(store: BlobStore) -> None:
 
 def test_what_a_killed_harness_was_downloading_is_deleted(store: BlobStore) -> None:
     """Four crashes in the middle of downloads left 164 MiB, for a day. Nobody else uses this directory."""
-    (store.root / "incoming" / "half").write_bytes(b"half a file")
+    half = store.root / "incoming" / "half"
+    half.write_bytes(b"half a file")
+    os.utime(half, (time.time() + 100, time.time() + 100))  # somebody has set the clock back since
     Shelf(store, 1000, 1).tidy()
     assert list((store.root / "incoming").iterdir()) == []
 

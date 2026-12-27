@@ -124,7 +124,8 @@ class BlobStore:
         """
         for leftover in self._incoming.iterdir():
             with contextlib.suppress(OSError):
-                if time.time() - leftover.stat().st_mtime >= seconds:
+                # With 0, everything goes, also what seems to come from the future because the clock was set back.
+                if seconds <= 0 or time.time() - leftover.stat().st_mtime >= seconds:
                     leftover.unlink()
 
     def path(self, digest: str) -> Path:
