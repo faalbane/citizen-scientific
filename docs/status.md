@@ -1,6 +1,6 @@
 # Where the project stands
 
-*As of 23 December 2026. Whoever finishes or finds something on this page changes it in the same commit.*
+*As of 27 December 2026. Whoever finishes or finds something on this page changes it in the same commit.*
 
 Version 0.1.0 is complete and on `main`. It is **not released**: there is no tag, no package on PyPI and no public hub, and nobody
 but its authors has used it yet. A [recording of the demo's dashboard](https://faalbane.github.io/citizen-scientific/) is all that is
@@ -33,11 +33,26 @@ online.
 ## What nobody has checked
 
 * The fixes that followed the last review, from commit `9addcc1` on. Their author tested them; nobody else has attacked them.
-* Real volunteers, for days, over the internet. One hub has handled graphs of 40,000 tasks and hundreds of results per second, but
-  only from simulated volunteers.
+* Real volunteers, for days, over the internet. One hub has handled graphs of 40,000 tasks and the load below, but only from simulated
+  volunteers on the same computer.
 * The compose file with a real domain, and the release workflow, which has never run.
 * The dashboard in Firefox and Safari. It was only seen in Chromium.
 * Whether the names `csci` and `citizen-scientific` are free on PyPI.
+
+## How far one hub reaches
+
+Measured on 27 December 2026 with four cores, `tools/load_hub.py` and the simulation of the hub. The walls, in the order in which a
+growing project meets them:
+
+| Wall | Measured | Which means |
+|---|---|---|
+| The hub's own checking | the referee computes 0.07 of a task for every task with `quorum(2)` among volunteers with a record | one core of the hub for about 28 cores of volunteers, fewer while most of them are new |
+| Signs of life | about 390 per second; every running task sends one every 20 seconds | about 7,500 tasks running at once, if the hub did nothing else |
+| Results | about 95 per second | about 8 million a day, or 4 million tasks with `quorum(2)` |
+| Requests from one network | 50 per second, a limit we chose | about 1,000 tasks running at once behind one address, such as that of a university |
+
+The web server uses one core, however many there are. So today one server is enough for hundreds of volunteers, perhaps for a few
+thousand with enough cores for the referee, and not for Folding@home.
 
 ## Known limits, left as they are for now
 
@@ -63,6 +78,10 @@ In this order, unless something turns up that matters more:
 3. **A public hub with a computation that somebody needs.** It takes a server that is always on and a domain, see
    [Running a hub](operating-a-hub.md). The first real volunteers will find what simulated ones cannot.
 4. **A second wall on macOS and Windows.** Volunteers there depend on WebAssembly alone.
+5. **Move the walls of [one hub](#how-far-one-hub-reaches)**, in their order. First a referee that runs on several computers, because
+   checking grows with the project. Then one sign of life for each volunteer instead of each task, and less often for long tasks,
+   which is a small change to the protocol and therefore better made before the first release. More web servers for one hub, or many
+   hubs, come after that.
 
 Ideas that nobody has decided on: other hubs or independent witnesses that sign the log as well, a second implementation of
 `csci verify` in another language, and a harness with a window for people who do not use a terminal.

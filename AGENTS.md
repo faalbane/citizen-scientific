@@ -21,6 +21,7 @@ env -u PYTHONUNBUFFERED uv run pytest tests/hub                  # or tests/runt
 CSCI_SIM_SEEDS=500 uv run pytest tests/hub/test_simulation.py    # after touching src/csci/hub: random hubs full of cheats
 uv run csci demo                                                 # a hub, three honest volunteers and a cheat, for real
 uv run python tools/simulate_ring.py --worlds 48                 # the number that the trust model quotes
+uv run python tools/load_hub.py work                             # how much one hub takes; also: beat
 ```
 
 A push to `main` or a pull request runs all tests on Linux, macOS and Windows, on Intel and ARM, which takes about ten minutes.
