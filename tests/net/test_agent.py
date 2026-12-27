@@ -514,7 +514,7 @@ def test_a_result_survives_the_network_and_arrives_once(
     world = wire.world
     alice = world.join("alice")
     world.submit(simple_graph(3))
-    monkeypatch.setattr(agent_module, "WITNESS_SECONDS", 0)
+    monkeypatch.setattr(agent_module, "WITNESS_SECONDS", -1)
     weather = Weather(wire, step)
 
     def ask_for_work(request: httpx.Request) -> None:
@@ -632,7 +632,7 @@ def test_a_full_disk_does_not_keep_a_finished_result_from_the_hub(
         raise OSError(errno.ENOSPC, "No space left on device", "/home/alice/state")
 
     fake.replies["leases"] = [fake.offer(grant())]
-    monkeypatch.setattr(agent_module, "WITNESS_SECONDS", 0)
+    monkeypatch.setattr(agent_module, "WITNESS_SECONDS", -1)
     attempts = iter([None, full, None])
 
     def update(witness: Any) -> None:
