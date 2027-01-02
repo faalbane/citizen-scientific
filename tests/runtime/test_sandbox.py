@@ -230,7 +230,7 @@ def test_large_files_are_read_and_written_in_one_go(call: str) -> None:
 
 
 def test_machine_code_is_part_of_what_was_set_aside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """It can be many times as large as the kernel. The system does not count it, nor the copy that the harness holds."""
+    """It can be many times as large as the kernel. Linux does not count it, and nobody the copy that the harness holds."""
     requests: list[dict[str, Any]] = []
 
     def ask(header: dict[str, Any], blobs: list[bytes], *_: Any) -> tuple[dict[str, Any], list[bytes]]:
@@ -244,7 +244,8 @@ def test_machine_code_is_part_of_what_was_set_aside(tmp_path: Path, monkeypatch:
         assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=sandbox.CompileCache(tmp_path)).execution == HONEST
     first, second, third = requests
     assert (first["only_compile"], second["only_compile"], third["only_compile"]) == (True, False, False)
-    assert second["memory_bytes"] == third["memory_bytes"] == first["memory_bytes"] - 2 * 5000
+    uncounted = 1 if sys.platform == "win32" else 2
+    assert second["memory_bytes"] == third["memory_bytes"] == first["memory_bytes"] - uncounted * 5000
 
 
 def test_large_kernels_are_compiled_once(tmp_path: Path) -> None:

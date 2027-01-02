@@ -47,12 +47,19 @@ MAX_INPUT_BYTES: Final = GIB
 SELF_TEST_SECONDS: Final = 300.0
 SPEED_FUEL: Final = 5 * 10**9
 
-_BARRIERS: Final = {"landlock": "Landlock"}
+_BARRIERS: Final = {
+    "landlock": "Landlock",
+    "restricted token": "a restricted token",
+    "lowest integrity level": "the lowest integrity level",
+    "job object": "a job object",
+}
+# Each of these alone takes the rights to files and the network away. Landlock alone would leave most system calls open.
+_SECOND_WALLS: Final = frozenset({"seccomp", "restricted token"})
 
 ONLY_WEBASSEMBLY: Final = (
-    "on this system, nothing but WebAssembly itself keeps tasks away from your files and your network, because csci has no "
-    "second barrier here yet. If that is good enough for you, add --wasm-only; if not, run csci in Docker, which brings the "
-    "protection of Linux with it."
+    "on this system, nothing but WebAssembly itself keeps tasks away from your files and your network, because the system does "
+    "not let csci put up its second barrier. If that is good enough for you, add --wasm-only; if not, run csci in Docker, which "
+    "brings the protection of Linux with it."
 )
 
 
@@ -84,8 +91,8 @@ def isolation(lockdown: tuple[str, ...]) -> str:
 
 
 def is_locked_down(lockdown: tuple[str, ...]) -> bool:
-    """Whether the operating system confines the sandbox as well. Landlock alone would leave most system calls open."""
-    return "seccomp" in lockdown
+    """Whether the operating system confines the sandbox as well."""
+    return not _SECOND_WALLS.isdisjoint(lockdown)
 
 
 @cache

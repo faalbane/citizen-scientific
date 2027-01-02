@@ -23,6 +23,9 @@ import time
 from pathlib import Path
 from typing import Final
 
+if sys.platform == "win32":
+    from csci.runtime import lockdown_windows
+
 _PR_SET_PDEATHSIG = 1
 _PR_SET_NO_NEW_PRIVS = 38
 _SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 1, 1
@@ -261,6 +264,8 @@ def apply() -> list[str]:
     Raises OSError if a mechanism exists on this system but could not be applied: that is a broken environment, not
     a reason to carry on with less protection.
     """
+    if sys.platform == "win32":
+        return lockdown_windows.apply()
     if sys.platform != "linux":
         return []
     _wait_until_alone()

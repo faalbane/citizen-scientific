@@ -31,6 +31,9 @@ from csci.runtime.errors import HostError, HostErrorCode
 from csci.runtime.frames import FrameError, read_frame, write_frame
 from csci.runtime.lockdown import lower_group_priority
 
+if sys.platform == "win32":
+    from csci.runtime import lockdown_windows
+
 # What the sandbox process needs besides the kernel's own memory. Small kernels take about 110 MiB, half of it the stack that
 # is reserved for deep recursion. The compiler needs up to ten times the size of the kernel, which itself exists three times.
 OVERHEAD_BYTES: Final = 160 * 2**20
@@ -53,7 +56,10 @@ _KEPT_VARIABLES: Final = (
 
 # Isolated mode ignores the caller's environment, current directory and per-user packages, so hand over the import path
 # explicitly. That keeps `pip install --user` working without trusting PYTHONPATH.
-_BOOTSTRAP: Final = "import sys; sys.path[:0] = sys.argv[1:]; from csci.runtime.child import main; main()"
+# On Windows, Python would ask a service for the kind of processor, which takes it a second. The environment knows it as well.
+_BOOTSTRAP: Final = (
+    "import sys; sys.path[:0] = sys.argv[1:]; sys.modules['_wmi'] = None; from csci.runtime.child import main; main()"
+)
 
 
 @dataclass(frozen=True)
@@ -244,14 +250,29 @@ def run(
             if cache is not None and compiled:
                 cache.put(unit.kernel, compiled)
         contents = [wasm, compiled, *distinct.values()]
-        # Machine code exists once more here, and once more there, where the system does not count it.
-        request = {**header, "memory_bytes": max(cap - 2 * len(compiled), 0)}
+        # Machine code exists once more here, and once more there, where Windows counts it and Linux does not.
+        uncounted = 1 if sys.platform == "win32" else 2
+        request = {**header, "memory_bytes": max(cap - uncounted * len(compiled), 0)}
         reply, answer = _ask(request, contents, unit.limits.output_bytes, started, wall_seconds, cancel)
         if "stale" not in reply:
             execution, lockdown = _parse_reply(unit, reply, answer)
             return SandboxResult(execution, awake() - started, lockdown)
         compiled = b""  # it was made for another processor, or by another build of the engine
     raise HostError("engine", "this computer cannot load what it has just compiled")
+
+
+def _start(memory_bytes: int) -> subprocess.Popen[bytes]:
+    """A new sandbox process. On Windows, it has hardly any rights and a limit for its memory from its first instant."""
+    if sys.platform == "win32":
+        return lockdown_windows.start(_command(), _environment(), memory_bytes)  # type: ignore[return-value]  # all we need of it
+    return subprocess.Popen(
+        _command(),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_environment(),
+        start_new_session=True,  # a Ctrl-C at the terminal is for the harness to handle
+    )
 
 
 def _ask(
@@ -263,18 +284,7 @@ def _ask(
     cancel: threading.Event | None,
 ) -> tuple[dict[str, Any], list[bytes]]:
     """Give ``header`` and ``blobs`` to a new sandbox process and return its answer, of up to ``ceiling`` bytes."""
-    flags = 0
-    if sys.platform == "win32":
-        flags = subprocess.IDLE_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW
-    process = subprocess.Popen(
-        _command(),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=_environment(),
-        creationflags=flags,
-        start_new_session=sys.platform != "win32",  # a Ctrl-C at the terminal is for the harness to handle
-    )
+    process = _start(header["memory_bytes"])
     with _running_lock:
         _running.add(process)
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
