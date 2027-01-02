@@ -55,6 +55,18 @@ moves. Hubs and volunteers then have to upgrade together, so such changes are co
 Digests in tests marked *golden* may only change together with the runtime id, or with the kernel they belong to. If one
 differs on your computer and you changed nothing, you have found something important: please report it.
 
+## Changing the database
+
+Hubs live for years, so every released version of the schema can be brought up to the newest one.
+
+1. Before you change anything, run `uv run python -m tests.hub.old_hubs`. It writes a hub and a schema of the version at hand.
+   Commit both files: from then on, the tests prove that such a hub can go on.
+2. Change the schema in `hub/db.py` and give `SCHEMA_VERSION` the next number.
+3. Add the step to `hub/migrations.py`. It says what goes into every new column and table for the rows that are there already.
+   `tests/hub/test_migrations.py` compares the result with a new hub and names whatever is missing.
+
+As long as no version with the newest number has been released, step 3 is all there is to do.
+
 ## The page with the recorded dashboard
 
 https://faalbane.github.io/citizen-scientific/ is the branch `gh-pages`. If the dashboard has changed, record it again as described

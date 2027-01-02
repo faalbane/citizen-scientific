@@ -2,4 +2,5 @@
 * text=auto eol=lf
 *.wasm binary
 *.zip binary
+*.gz binary
 *.png binary

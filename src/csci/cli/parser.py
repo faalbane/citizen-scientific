@@ -433,6 +433,17 @@ computing and deliver their results when the hub is back.
     )
 
     command(
+        "upgrade",
+        operator.upgrade,
+        "bring a hub's database up to date after csci was upgraded",
+        """\
+csci hub serve does this by itself when it starts. This command does it without starting
+the hub, for example to see how long it takes. The database is checked and copied first.
+Stop the hub before; an older csci cannot open it afterwards, only the copy.
+""",
+    )
+
+    command(
         "status",
         operator.status,
         "show what is going on, and whether the hub needs you",

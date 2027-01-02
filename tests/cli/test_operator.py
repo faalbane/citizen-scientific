@@ -28,6 +28,7 @@ from csci.hub.core import Hub
 from csci.identity import Identity
 from csci.protocol import RegisterRequest
 from tests.cli.conftest import Cli, process, read_until
+from tests.hub.old_hubs import unpack
 from tests.hub.world import World, outcome_with, output_of, simple_graph
 
 COLLEAGUE = Identity.from_seed(b"c" * 32).id
@@ -236,6 +237,35 @@ def test_log_messages_are_shown_and_cannot_control_the_terminal(capsys: pytest.C
         logging.getLogger("csci.http").info("not interesting")
     assert capsys.readouterr().err == "WARNING asked for /x [2J \nfake line\n"
     assert (list(logger.handlers), logger.level, logger.propagate) == before
+
+
+# --- a newer csci ---------------------------------------------------------------------------------------
+
+
+def test_a_hub_of_an_older_csci_is_brought_up_to_date(
+    cli: Cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub, copy = tmp_path / "hub", tmp_path / "hub" / "before-upgrade-1.db"
+    unpack(1, hub)
+    look = cli("hub", "status", hub)
+    assert look.status == 2
+    assert f"bring it up to date: csci hub upgrade {hub}\n" in look.err
+    assert not copy.exists(), "looking at a hub changes nothing"
+    with operator.serving_alone(hub):
+        busy = cli("hub", "upgrade", hub)
+    assert (busy.status, copy.exists()) == (2, False)
+    assert "already being served by another process" in busy.err
+    done = cli("hub", "upgrade", hub)
+    assert done.status == 0
+    assert f"Delete {copy} once you are sure" in done.err
+    assert copy.exists()
+    assert "going-on" not in cli("hub", "status", hub).err
+    assert cli("hub", "upgrade", hub).out == f"The database of the hub in {hub} is up to date.\n"
+
+    unpack(1, tmp_path / "served")
+    monkeypatch.setattr(csci.hub.server, "serve", lambda *_: None)
+    assert cli("hub", "serve", tmp_path / "served", "--port", free_port()).status == 0
+    assert (tmp_path / "served" / "before-upgrade-1.db").exists(), "serving does it by itself"
 
 
 # --- people ---------------------------------------------------------------------------------------------

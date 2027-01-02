@@ -80,5 +80,5 @@ def test_a_database_of_another_version_is_refused(db: Database, tmp_path: Path) 
     with db.write() as tx:
         tx.execute("PRAGMA user_version = 99")
     db.close()
-    with pytest.raises(RuntimeError, match="has schema version 99, this csci needs 1"):
+    with pytest.raises(RuntimeError, match=r"version 99, this csci needs \d+\. A newer csci has"):
         Database(tmp_path / "hub.db")

@@ -18,6 +18,7 @@ from csci.client import HubBusy, HubKeyChanged, HubRefused, HubUnreachable, Inse
 from csci.dag import GraphError
 from csci.hub.config import ConfigError
 from csci.hub.log import LogRolledBack
+from csci.hub.migrations import UpgradeError
 from csci.hub.state import HubError
 from csci.kernels import BuildError
 from csci.loader import LoadError
@@ -57,6 +58,7 @@ EXPLAINED: Final = (
     HubError,
     ConfigError,
     LogRolledBack,
+    UpgradeError,
     ValidationError,
     sqlite3.Error,
     OSError,

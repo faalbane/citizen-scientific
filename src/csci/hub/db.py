@@ -13,7 +13,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Final
 
-SCHEMA_VERSION: Final = 1
+# Another number for every change of what follows that reaches anybody's hub. See csci.hub.migrations.
+SCHEMA_VERSION: Final = 2
 
 _SCHEMA: Final = """
 CREATE TABLE meta (
@@ -194,6 +195,7 @@ CREATE TABLE audits (
     not_before REAL NOT NULL
 ) STRICT;
 CREATE INDEX audits_by_priority ON audits (priority DESC, not_before);
+CREATE INDEX audits_by_age ON audits (not_before);
 
 -- What may be downloaded. Everything else in the blob store is somebody's undecided claim.
 CREATE TABLE public_blobs (
@@ -207,6 +209,7 @@ CREATE TABLE log (
     kind  TEXT NOT NULL,
     entry TEXT NOT NULL                   -- canonical entry
 ) STRICT;
+CREATE INDEX log_by_kind ON log (kind, idx);
 
 CREATE TABLE log_hashes (
     level INTEGER NOT NULL,
@@ -257,7 +260,7 @@ class Database:
                         db.execute(statement)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
-                raise RuntimeError(f"{self._path} has schema version {version}, this csci needs {SCHEMA_VERSION}")
+                raise RuntimeError(wrong_version(self._path, version))
 
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
@@ -304,6 +307,14 @@ class Database:
             for connection in [*self._idle, self._writer]:
                 connection.close()
             self._idle.clear()
+
+
+def wrong_version(path: Path, found: int) -> str:
+    """Why this csci does not open a database, and what to do about it."""
+    what = f"{path} has schema version {found}, this csci needs {SCHEMA_VERSION}"
+    if found > SCHEMA_VERSION:
+        return f"{what}. A newer csci has served this hub: use that one, or restore a backup from before the upgrade"
+    return f"{what}. Stop the hub and bring it up to date: csci hub upgrade {path.parent}"
 
 
 def row_or_none(cursor: sqlite3.Cursor) -> sqlite3.Row | None:

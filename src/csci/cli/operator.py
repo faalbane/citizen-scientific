@@ -28,7 +28,7 @@ from csci.cli.errors import FINE, CliError, needs_extra
 from csci.cli.locks import held
 from csci.cli.session import own_identity
 from csci.cli.values import format_size, format_time, plural
-from csci.hub import queries
+from csci.hub import migrations, queries
 from csci.hub.config import HubConfig
 from csci.hub.core import Hub
 from csci.identity import short_id
@@ -106,6 +106,29 @@ def _is_served(directory: Path) -> bool:
         return True
 
 
+# --- a newer csci ---------------------------------------------------------------------------------------
+
+
+def upgrade(args: argparse.Namespace, console: Console) -> int:
+    directory: Path = args.directory
+    check_is_whole(directory)
+    with serving_alone(directory):
+        copy = _bring_up_to_date(directory, console)
+    if copy is None:
+        console.say(f"The database of the hub in {directory} is up to date.")
+    return FINE
+
+
+def _bring_up_to_date(directory: Path, console: Console) -> Path | None:
+    """Do what a newer csci needs. Call this while nobody else can serve the hub."""
+    copy = migrations.upgrade(directory, console.note)
+    if copy is not None:
+        console.note(
+            f"The database is up to date. Delete {copy} once you are sure that you will not go back to the older csci."
+        )
+    return copy
+
+
 # --- init and serve -------------------------------------------------------------------------------------
 
 
@@ -147,9 +170,11 @@ def serve(args: argparse.Namespace, console: Console) -> int:
     directory: Path = args.directory
     with needs_extra("hub"):
         from csci.hub.server import serve as serve_hub  # noqa: PLC0415 - volunteers do not have these packages
-    with opened(directory) as hub:  # find out what is wrong with it before announcing anything
-        config, identity = hub.config, hub.id
+    check_is_whole(directory)
     with serving_alone(directory):
+        _bring_up_to_date(directory, console)
+        with opened(directory) as hub:  # find out what is wrong with it before announcing anything
+            config, identity = hub.config, hub.id
         check_can_listen(args.host, args.port)
         address = f"http://{_public_host(args.host)}:{args.port}"
         console.say(f"{config.name} is open", "bold")
