@@ -59,8 +59,8 @@ concurrency:
 
 env:
   UV_NO_DEV: "1"
-  LIMITS: ${{ inputs.limits || '1e11' }}
-  PIECE: ${{ inputs.piece || '1e9' }}
+  LIMITS: ${{ inputs.limits || '1e11 1e12' }}
+  PIECE: ${{ inputs.piece || '5e9' }}
   # What volunteers do until all are there. It gives them a record, so that the hub need not check everything they do later.
   WARM_UP: ${{ inputs.limits && '1e11' || '1e10' }}
   WARM_UP_PIECE: ${{ inputs.limits && '2e8' || '1e8' }}
@@ -78,13 +78,13 @@ jobs:
           persist-credentials: false
       - id: plan
         env:
-          LINUX: ${{ inputs.linux || '1' }}
-          ARM: ${{ inputs.arm || '1' }}
-          MACOS: ${{ inputs.macos || '0' }}
-          INTEL_MACOS: ${{ inputs.intel_macos || '0' }}
-          WINDOWS: ${{ inputs.windows || '0' }}
-          LIARS: ${{ inputs.liars || '1' }}
-          VANISHING: ${{ inputs.vanishing || '1' }}
+          LINUX: ${{ inputs.linux || '2' }}
+          ARM: ${{ inputs.arm || '2' }}
+          MACOS: ${{ inputs.macos || '1' }}
+          INTEL_MACOS: ${{ inputs.intel_macos || '1' }}
+          WINDOWS: ${{ inputs.windows || '1' }}
+          LIARS: ${{ inputs.liars || '2' }}
+          VANISHING: ${{ inputs.vanishing || '2' }}
         run: |
           python3 tools/scale_plan.py --linux "$LINUX" --arm "$ARM" --macos "$MACOS" --intel-macos "$INTEL_MACOS" \
             --windows "$WINDOWS" --liars "$LIARS" --vanishing "$VANISHING" | tee -a "$GITHUB_OUTPUT"
@@ -106,10 +106,10 @@ jobs:
         id: open
         env:
           EXPECT: ${{ needs.plan.outputs.expect }}
-          ELSEWHERE: ${{ inputs.elsewhere || '0' }}
+          ELSEWHERE: ${{ inputs.elsewhere || '1' }}
           PATIENCE: ${{ inputs.patience || '240' }}
-          MINUTES: ${{ inputs.minutes || '15' }}
-          AUDIT_MINUTES: ${{ inputs.audit_minutes || '10' }}
+          MINUTES: ${{ inputs.minutes || '30' }}
+          AUDIT_MINUTES: ${{ inputs.audit_minutes || '15' }}
         run: |
           test="$RUNNER_TEMP/test" && mkdir -p "$test"
           read -ra limits <<< "$LIMITS"
@@ -197,3 +197,49 @@ jobs:
         with:
           name: results
           path: everything/hub
+      - if: github.event_name == 'push'
+        run: cd everything && tar czf - hub/summary.json hub/timeline.json hub/volunteers.json volunteer-*/*.json hub/*.log | base64 -w 200
+
+  # Artifacts disappear after 90 days and need an account. A branch can be read by everybody, and by other programs.
+  publish:
+    needs: check
+    if: always() && needs.check.result != 'skipped' && needs.check.result != 'cancelled' && (inputs.branch || github.event_name == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the only job that may change anything, and it runs nothing but git
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: results
+          path: results
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ inputs.branch || 'claude/scale-results' }}
+          REHEARSAL: ${{ github.event_name == 'push' && '--dry-run' || '' }}
+        run: |
+          repository="https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY"
+          git init --quiet --initial-branch "$BRANCH" branch && cd branch
+          if git fetch --quiet --depth 1 "$repository" "refs/heads/$BRANCH"; then git reset --quiet --hard FETCH_HEAD; fi
+          mkdir -p "$GITHUB_RUN_ID" && cp ../results/* "$GITHUB_RUN_ID/"
+          git add --all
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet --message "Results of the scale test $GITHUB_RUN_ID"
+          git push $REHEARSAL "$repository" "HEAD:refs/heads/$BRANCH"
+
+  # Temporary: does the command for computers from elsewhere work?
+  elsewhere:
+    needs: plan
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          until name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name | select(startswith("address."))') && [ -n "$name" ]; do sleep 10; done
+          host=$(echo "$name" | cut -d. -f3)
+          url=https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/tools/join.py
+          python3 -c "import urllib.request as u; exec(u.urlopen('$url').read())" https://$host.trycloudflare.com --commit $GITHUB_SHA

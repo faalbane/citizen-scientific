@@ -1266,7 +1266,7 @@ def _hub_options(parser: argparse.ArgumentParser, **defaults: Any) -> None:
         "minutes": (float, 60.0, "how long the computation may take"),
         "audit-minutes": (float, 45.0, "how long the hub may take afterwards for the audits that it has drawn"),
         "referee-cores": (int, max(1, usable_cores()), "cores with which the hub checks"),
-        "replay": (int, 8, "tasks that csci verify executes again here"),
+        "replay": (int, 2, "tasks that csci verify executes again here"),
         "tunnels": (int, 0, "public addresses to open; without any, only this computer can reach the hub"),
         "port": (int, 0, "port of the hub (default: any free one)"),
         "name": (str, "Citizen Scientific scale test", "the hub's name"),
@@ -1315,7 +1315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     command.add_argument(
         "machines", type=Path, metavar="DIR", help="where the reports of the volunteers' computers are"
     )
-    command.add_argument("--replay", type=int, default=8, help="tasks to execute again here (default: 8)")
+    command.add_argument("--replay", type=int, default=10, help="tasks to execute again here (default: 10)")
     command.set_defaults(run=report)
 
     command = commands.add_parser("follow", help="show the output of a hub that was started in the background")
