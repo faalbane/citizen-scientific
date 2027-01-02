@@ -78,17 +78,15 @@ def logging_to_stderr(
     handler = logging.StreamHandler()
     handler.setFormatter(PlainFormatter(layout) if isinstance(layout, str) else layout)
     loggers = [logging.getLogger(name) for name in ("csci", *also)]
-    before = [(logger, logger.level, logger.propagate) for logger in loggers]
-    for logger in loggers:
-        logger.addHandler(handler)
+    before = [(logger, logger.handlers, logger.level, logger.propagate) for logger in loggers]
+    for logger in loggers:  # only here, or some messages would come twice, and in two formats
+        logger.handlers, logger.propagate = [handler], False
         logger.setLevel(level)
-        logger.propagate = False
     try:
         yield
     finally:
-        for logger, earlier, propagate in before:
-            logger.removeHandler(handler)
-            logger.level, logger.propagate = earlier, propagate
+        for logger, handlers, earlier, propagate in before:
+            logger.handlers, logger.level, logger.propagate = handlers, earlier, propagate
 
 
 class Console:

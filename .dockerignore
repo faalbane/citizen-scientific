@@ -1,9 +1,12 @@
-.git
-.venv
+# Only what the package is built from. A checkout may also contain hubs, with their keys.
+*
+!src
+!examples
+!install
+!tools/assemble_release.py
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!THIRD_PARTY_NOTICES.md
 **/__pycache__
-.mypy_cache
-.pytest_cache
-.ruff_cache
-.hypothesis
-.csci-cache
-dist

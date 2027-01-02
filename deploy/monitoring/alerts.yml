@@ -1,0 +1,104 @@
+# What a hub's operator wants to be woken up for, and what can wait until the morning (severity: warning).
+# docs/operating-a-hub.md says under the name of each alert what to do. Checked by alerts_test.yml.
+groups:
+  - name: csci-hub
+    rules:
+      - alert: HubIsDown
+        expr: up{job="csci-hub"} == 0
+        for: 3m
+        labels: { severity: critical }
+        annotations:
+          summary: The hub does not answer.
+          description: Volunteers keep computing and deliver later, but nobody gets new work.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#hubisdown
+
+      # One of what /healthz checks: housekeeping, referee or disk. The fourth has an alert of its own.
+      - alert: HubIsUnhealthy
+        expr: csci_health{check!="operator"} == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "The hub reports trouble: {{ $labels.check }}."
+          description: As long as it lasts, results are no longer decided or no work is handed out.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#hubisunhealthy
+
+      - alert: HubNeedsADecision
+        expr: csci_health{check="operator"} == 0
+        labels: { severity: critical }
+        annotations:
+          summary: The hub has overruled so many volunteers within a day that it waits for you.
+          description: Either somebody has many accounts, or one kind of computer calculates differently. Only you can tell.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#hubneedsadecision
+
+      - alert: NothingIsAccepted
+        expr: |
+          sum by (job, instance) (csci_tasks{state="open"}) > 0
+          and csci_volunteers_active > 0
+          and time() - csci_last_accepted_timestamp_seconds > 7200
+        for: 15m
+        labels: { severity: critical }
+        annotations:
+          summary: There is work and there are volunteers, but no task has been settled for two hours.
+          description: If single tasks take longer than that, raise the limit in this rule.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#nothingisaccepted
+
+      - alert: CheckingFallsBehind
+        expr: |
+          max by (job, instance) (csci_review_oldest_seconds{reason!="operator"}) > 3600
+          or csci_audit_oldest_seconds > 6 * 3600
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Something has been waiting for the hub's own check for {{ $value | humanizeDuration }}."
+          description: False results are found later than they should be, and computations wait.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#checkingfallsbehind
+
+      - alert: ResultWasRetracted
+        expr: increase(csci_log_entries_total{kind="retract"}[1h]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: An accepted result turned out to be wrong.
+          description: The hub has corrected it and audits everything that rested on the same volunteers. Find out who they were.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#resultwasretracted
+
+      - alert: DiskFillsUp
+        expr: |
+          csci_disk_free_bytes < 2 * csci_disk_reserve_bytes
+          or predict_linear(csci_disk_free_bytes[6h], 3 * 86400) < csci_disk_reserve_bytes
+             and csci_disk_free_bytes offset 5h > 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "The disk has {{ $value | humanize1024 }}B left, or will reach the hub's reserve within three days."
+          description: With less than the reserve, the hub stops handing out work.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#diskfillsup
+
+      - alert: NoRecentBackup
+        expr: |
+          time() - csci_backup_timestamp_seconds > 2 * 86400
+          or csci_info unless on (job, instance) csci_backup_timestamp_seconds
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: The newest good backup is older than two days, or there is none.
+          description: Without one, a broken disk is the end of this hub.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#norecentbackup
+
+      - alert: HubMakesMistakes
+        expr: sum by (job, instance) (increase(csci_requests_total{status="500"}[10m])) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: The hub has answered requests with "internal error".
+          description: The hub's messages say why. This is a bug in csci, or a disk that fails.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#hubmakesmistakes
+
+      - alert: HubIsSlow
+        expr: |
+          histogram_quantile(0.99, sum by (job, instance, le) (rate(csci_request_seconds_bucket{kind=~"lease|heartbeat|result"}[10m]))) > 2
+          or rate(csci_write_seconds_sum[10m]) > 0.8
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: The hub is at its limit.
+          description: One in a hundred volunteers waits for longer than two seconds, or the database is written to nearly all the time.
+          runbook_url: https://github.com/faalbane/citizen-scientific/blob/main/docs/operating-a-hub.md#hubisslow

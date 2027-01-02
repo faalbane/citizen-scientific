@@ -553,10 +553,36 @@ earned again.
         "write everything the hub knows to one tar file",
         """\
 Works while the hub is running. Copying the directory by hand does not: the newest entries
-of the database would be missing. The file contains the hub's private key.
+of the database would be missing. The backup is read again and checked before it counts.
+It contains the hub's private key.
+
+  csci hub backup /srv/csci /backups --keep 7 --every 24h
 """,
     )
-    parser.add_argument("file", type=Path, metavar="FILE", help="the tar file to create")
+    parser.add_argument(
+        "target", type=Path, metavar="FILE|DIR", help="the tar file to create, or a directory to put it into"
+    )
+    parser.add_argument(
+        "--keep", type=parse_count, metavar="N", help="delete this hub's older backups in that directory, except for N"
+    )
+    parser.add_argument(
+        "--every", type=parse_duration, metavar="DURATION", help="go on and make one after every, for example, 24h"
+    )
+
+    parser = _add(
+        hub,
+        "restore",
+        operator.restore,
+        "make a hub out of a backup",
+        """\
+Checks the backup and every file in it. A backup that is older than what volunteers have
+seen is worth nothing, because they refuse a hub whose log got shorter. So give the newest
+checkpoint you can find: the file of that name in the directory of the hub that was lost.
+""",
+    )
+    parser.add_argument("backup", type=Path, metavar="BACKUP", help="what csci hub backup has written")
+    parser.add_argument("directory", type=Path, metavar="DIR", help="the directory to create")
+    parser.add_argument("--checkpoint", type=Path, metavar="FILE", help="refuse the backup if it is older than this")
 
 
 def _add_volunteer_id(parser: argparse.ArgumentParser) -> None:

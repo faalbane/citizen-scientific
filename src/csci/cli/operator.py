@@ -9,41 +9,35 @@ import argparse
 import contextlib
 import errno
 import logging
-import os
 import shutil
 import socket
 import sqlite3
-import tarfile
-import tempfile
+import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from ipaddress import ip_address
 from pathlib import Path
-from typing import IO, Final
+from typing import Final, NoReturn
 
-from csci.blobs import BlobStore
 from csci.cli.console import Console, JsonFormatter, logging_to_stderr
-from csci.cli.errors import EXPLAINED, FINE, TROUBLE, CliError, explain, needs_extra
+from csci.cli.errors import BAD, EXPLAINED, FINE, TROUBLE, CliError, explain, needs_extra
 from csci.cli.locks import held
 from csci.cli.session import own_identity
-from csci.cli.values import format_size, format_time, plural
-from csci.hub import migrations, queries
+from csci.cli.values import format_duration, format_size, format_time, plural
+from csci.hub import backups, migrations, queries
+from csci.hub.backups import KEY, SETTINGS
 from csci.hub.config import HubConfig
 from csci.hub.core import Hub
 from csci.identity import short_id
 from csci.model import Limits
-from csci.paths import patiently
 from csci.runtime.sandbox import memory_needed
 from csci.worker.platform import total_memory
 
 log = logging.getLogger("csci.hub")
 
 LOCK_FILE: Final = "serve.lock"
-SETTINGS: Final = "hub.toml"
-KEY: Final = "hub.pem"
-DATABASE: Final = "hub.db"
-CHECKPOINT: Final = "checkpoint"
+BACKUP_RETRY_SECONDS: Final = 600.0
 
 TRUST_REFEREE: Final = (
     "This hub re-executed tasks and overruled so many volunteers within a day that it stopped judging and waits for you.",
@@ -65,7 +59,7 @@ def check_is_whole(directory: Path) -> None:
     under its old key, which is what its volunteers take for tampering.
     """
     HubConfig.load(directory / SETTINGS)
-    for name in (KEY, DATABASE):
+    for name in (KEY, backups.DATABASE):
         if not (directory / name).is_file():
             raise CliError(
                 f"{directory / name} is missing. Restore the hub from a backup: its volunteers remember its key and its log, "
@@ -293,6 +287,8 @@ def status(args: argparse.Namespace, console: Console) -> int:
     console.say(f"Audits       {stats['audits_waiting']:,} waiting")
     console.say(f"Log entries  {stats['log_size']:,}, of which {stats['retracted']:,} are retracted")
     console.say(f"Disk         {format_size(free)} free")
+    made = directory / backups.STAMP
+    console.say(f"Last backup  {format_time(int(made.stat().st_mtime)) if made.exists() else 'none'}")
     console.say("May submit")
     for row in submitters:
         console.say(f"  {row['id']}  {row['note']}")
@@ -435,67 +431,88 @@ def trust_referee(args: argparse.Namespace, console: Console) -> int:
 
 def backup(args: argparse.Namespace, console: Console) -> int:
     directory: Path = args.directory
-    target: Path = args.file
+    target: Path = args.target
     check_is_whole(directory)
+    if target.is_dir():
+        if args.every is not None:
+            _back_up_for_ever(directory, target, args.every, args.keep, console)
+        return _back_up_into(directory, target, args.keep, console)
+    if args.keep is not None or args.every is not None:
+        raise CliError(f"{target} is not a directory. --keep and --every need one, for several backups.")
     if target.exists():
         raise CliError(f"{target} exists already, and a backup should not replace another one. Choose a new name.")
     if not target.parent.is_dir():
         raise CliError(f"{target.parent} is not a directory.")
-    partial = target.with_name(f"{target.name}.partial")
+    return _back_up(directory, target, console)
+
+
+def _back_up(directory: Path, target: Path, console: Console, *, explain: bool = True) -> int:
     try:
-        # The archive contains the hub's private key, so it must not be readable by others for even a moment.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        with os.fdopen(os.open(partial, flags, 0o600), "wb") as handle:
-            _write_backup(directory, handle, target.parent, console)
-            handle.flush()
-            os.fsync(handle.fileno())
-        patiently(lambda: partial.replace(target))
+        contents = backups.make(directory, target, console.progress)
     except FileExistsError as exc:
-        raise CliError(f"{partial} exists. Another backup is running, or one was interrupted; then delete it.") from exc
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+        raise CliError(
+            f"{target}.partial exists. Another backup is running, or one was interrupted; then delete it."
+        ) from exc
     console.say(f"{target}  ({format_size(target.stat().st_size)})")
-    console.say("To restore it, unpack it into an empty directory with tar -xf and run csci hub serve there.")
-    console.warn(
-        "it contains the hub's private key, so keep it as safe as the hub itself. It is a snapshot: volunteers refuse a hub "
-        "whose log got shorter, so restore only the newest one, and stop a hub before you move it to another computer."
+    console.say(
+        f"Read again and found complete: {plural(contents.log_size, 'log entry', 'log entries')}, "
+        f"{plural(contents.files, 'file')}."
     )
+    if contents.missing:
+        console.warn(
+            f"{plural(len(contents.missing), 'file')} that this hub has published, such as {contents.missing[0]}, cannot be read "
+            "from its disk any more. An earlier backup may have what is missing."
+        )
+        return BAD
+    if explain:
+        console.say(f"To restore it: csci hub restore {target} NEW-DIRECTORY")
+        console.warn(
+            "it contains the hub's private key, so keep it as safe as the hub itself. It is a snapshot: volunteers refuse a hub "
+            "whose log got shorter, so restore only the newest one, and stop a hub before you move it to another computer."
+        )
     return FINE
 
 
-def _write_backup(directory: Path, handle: IO[bytes], workspace: Path, console: Console) -> None:
-    """Pack a hub that may be running.
+def _back_up_into(directory: Path, place: Path, keep: int | None, console: Console, *, explain: bool = True) -> int:
+    """One more backup in ``place``. Older ones are deleted only once the new one is good."""
+    status = _back_up(directory, place / backups.name_for(directory, time.time()), console, explain=explain)
+    if status == FINE and keep is not None:
+        for path in backups.rotate(directory, place, keep):
+            console.say(f"Deleted {path}")
+    return status
 
-    The order matters. The database must not be older than the checkpoint, or the copy would look as if it had been rolled
-    back. And files are stored before the database refers to them, so they come after it.
-    """
 
-    def private(entry: tarfile.TarInfo) -> tarfile.TarInfo:
-        entry.uid = entry.gid = 0
-        entry.uname = entry.gname = ""
-        entry.mode = 0o600
-        return entry
+def _back_up_for_ever(directory: Path, place: Path, every: float, keep: int | None, console: Console) -> NoReturn:
+    """Until somebody stops it. What goes wrong once may go well next time, and the hub's monitoring knows how old the last is."""
+    while True:
+        made = [when for when, _ in backups.existing(directory, place)]
+        wait = max(made[0] + every - time.time(), 0.0) if made else 0.0
+        if wait == 0:
+            try:
+                if _back_up_into(directory, place, keep, console, explain=False) == FINE:
+                    continue
+            except EXPLAINED as exc:
+                console.fail(f"{explain(exc)}. Trying again in {format_duration(min(every, BACKUP_RETRY_SECONDS))}.")
+            wait = min(every, BACKUP_RETRY_SECONDS)
+        time.sleep(min(wait, 3600.0))  # a clock that is set does not change how long this sleeps
 
-    with (
-        tarfile.open(fileobj=handle, mode="w") as archive,
-        tempfile.TemporaryDirectory(prefix=".csci-backup-", dir=workspace) as scratch,
-    ):
-        for name in (KEY, SETTINGS, CHECKPOINT):
-            if name != CHECKPOINT or (directory / name).exists():  # there is none before the first visitor
-                archive.add(directory / name, name, filter=private)
-        console.progress("copying the database")
-        copy = Path(scratch) / DATABASE
-        # A plain copy would lack whatever is still in the write-ahead log, which is the newest and most valuable part.
-        with (
-            contextlib.closing(sqlite3.connect(directory / DATABASE)) as source,
-            contextlib.closing(sqlite3.connect(copy)) as destination,
-        ):
-            source.backup(destination)
-        archive.add(copy, DATABASE, filter=private)
-        blobs = BlobStore(directory / "blobs")
-        for count, digest in enumerate(blobs, 1):
-            console.progress(f"copying file {count}")
-            path = blobs.path(digest)
-            with contextlib.suppress(FileNotFoundError):  # a rejected upload that was cleaned up just now
-                archive.add(path, str(path.relative_to(directory).as_posix()), filter=private)
+
+def restore(args: argparse.Namespace, console: Console) -> int:
+    archive, directory = args.backup, args.directory
+    seen = None if args.checkpoint is None else args.checkpoint.read_bytes()
+    contents = backups.restore(archive, directory, seen, console.progress)
+    console.say(f"Restored the hub {contents.hub} in {directory}")
+    console.say(
+        f"Its log has {plural(contents.log_size, 'entry', 'entries')}, and it has {plural(contents.files, 'file')}, all of which "
+        "were compared with their digests."
+    )
+    console.say(f"Start it with csci hub serve {directory}, and with the options that it had before.")
+    if contents.missing:
+        console.warn(f"{plural(len(contents.missing), 'published file')} had been lost before the backup was made.")
+    if seen is None:
+        console.warn(
+            "everything that happened after the backup is missing. If volunteers have been here since, they have seen a longer "
+            "log and will refuse this hub. To find out, compare it with the newest checkpoint you can find, such as the file "
+            "checkpoint in the hub's old directory: --checkpoint FILE."
+        )
+    return BAD if contents.missing else FINE

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import sys
 import tarfile
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -252,6 +253,7 @@ def test_a_hub_that_is_watched_by_programs(directory: Path) -> None:
         assert (opening["level"], opening["logger"]) == ("info", "csci.hub")
         assert opening["hub"] == Identity.load(directory / "hub.pem").id
         assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", opening["time"])
+        assert json.loads(read_until(server, "without encryption"))["level"] == "warning"
         _wait_for(port)
         with urllib.request.urlopen(f"http://127.0.0.1:{numbers}/metrics", timeout=5) as answer:
             assert b'csci_requests_total{kind="read",status="200"} 1\n' in answer.read()
@@ -262,7 +264,6 @@ def test_a_hub_that_is_watched_by_programs(directory: Path) -> None:
         rest, _ = server.communicate(timeout=60)
         messages = [json.loads(line) for line in rest.splitlines()]
         assert server.returncode == 0
-    assert any("without encryption" in message["message"] for message in messages)
     assert any(message["logger"].startswith("uvicorn") for message in messages), "the web server's are among them"
     assert messages[-1]["message"] == "stopped"
     assert "127.0.0.1" not in rest, "nobody's address is written down"
@@ -427,31 +428,32 @@ def test_siding_with_the_referee_takes_a_deliberate_yes(cli: Cli, tmp_path: Path
 # --- backup ---------------------------------------------------------------------------------------------
 
 
-def restored(archive: Path, directory: Path) -> Hub:
-    with tarfile.open(archive) as tar:
-        tar.extractall(directory, filter="data")
-    return Hub(directory)
-
-
 def test_a_backup_of_a_hub_in_use_is_complete(cli: Cli, busy: World, tmp_path: Path) -> None:
     result = cli("hub", "backup", busy.root, tmp_path / "hub.tar")
     assert result.status == 0
+    assert "Read again and found complete: 4 log entries, " in result.out
+    assert f"csci hub restore {tmp_path / 'hub.tar'} NEW-DIRECTORY" in result.out
     assert "private key" in result.err
     if sys.platform != "win32":
         assert (tmp_path / "hub.tar").stat().st_mode & 0o777 == 0o600
     with tarfile.open(tmp_path / "hub.tar") as tar:
         assert {"hub.db", "hub.pem", "hub.toml", "checkpoint"} < set(tar.getnames())
         assert all(member.mode == 0o600 and member.uid == 0 for member in tar.getmembers())
-    assert sorted(path.name for path in tmp_path.iterdir() if "hub.tar" in path.name or "backup" in path.name) == [
-        "hub.tar"
-    ]
+    left = sorted(path.name for path in tmp_path.iterdir() if "hub.tar" in path.name or "backup" in path.name)
+    assert left == ["hub.tar"]
 
-    hub = restored(tmp_path / "hub.tar", tmp_path / "restored")
+    done = cli("hub", "restore", tmp_path / "hub.tar", tmp_path / "new" / "restored")
+    assert done.status == 0
+    assert f"Restored the hub {busy.hub.id} in " in done.out
+    assert "--checkpoint FILE" in done.err, "nobody can know whether volunteers have seen more"
+    hub = Hub(tmp_path / "new" / "restored")
     assert hub.id == busy.hub.id
+    assert hub.config.name == HubConfig.load(busy.root / "hub.toml").name
     assert set(hub.blobs) == set(busy.hub.blobs)
     with hub.db.read() as copy, busy.hub.db.read() as original:
         assert hub.log.checkpoint(copy) == busy.hub.log.checkpoint(original)
     hub.close()
+    assert [path.name for path in (tmp_path / "new").iterdir()] == ["restored"]
 
 
 def test_what_a_plain_copy_would_lose(busy: World, tmp_path: Path) -> None:
@@ -485,7 +487,8 @@ def test_a_hub_may_go_on_while_it_is_copied(
     assert cli("hub", "backup", busy.root, tmp_path / "hub.tar").status == 0
     monkeypatch.undo()
     assert next(arrivals) > 10
-    hub = restored(tmp_path / "hub.tar", tmp_path / "restored")  # refuses a database older than its checkpoint
+    assert cli("hub", "restore", tmp_path / "hub.tar", tmp_path / "restored").status == 0
+    hub = Hub(tmp_path / "restored")  # refuses a database older than its checkpoint
     with hub.db.read() as tx:
         for row in tx.execute("SELECT digest FROM public_blobs").fetchall():
             assert row["digest"] in hub.blobs, "every file the database refers to comes with it"
@@ -501,6 +504,8 @@ def test_backups_are_never_overwritten(cli: Cli, busy: World, tmp_path: Path) ->
     assert target.read_text() == "precious"
     assert "is not a directory" in cli("hub", "backup", busy.root, tmp_path / "nowhere" / "x.tar").err
     assert "does not exist" in cli("hub", "backup", tmp_path, tmp_path / "x.tar").err
+    for option in (("--keep", 3), ("--every", "1h")):
+        assert "need one, for several backups" in cli("hub", "backup", busy.root, tmp_path / "x.tar", *option).err
     assert not (tmp_path / "x.tar").exists()
 
 
@@ -513,3 +518,199 @@ def test_a_failed_backup_leaves_nothing(cli: Cli, busy: World, tmp_path: Path, m
     result = cli("hub", "backup", busy.root, tmp_path / "hub.tar")
     assert (result.status, result.err) == (2, "csci: No space left on device\n")
     assert set(tmp_path.iterdir()) == before
+    assert "Last backup  none" in cli("hub", "status", busy.root).out
+
+
+@pytest.fixture
+def backups_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
+    """What time it is for the command, and a place for backups."""
+    (tmp_path / "backups").mkdir()
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(operator.time, "time", lambda: now[0])
+    yield now
+
+
+def test_the_newest_backups_stay(cli: Cli, busy: World, tmp_path: Path, backups_at: list[float]) -> None:
+    place, me = tmp_path / "backups", busy.hub.id[8:20]
+    others = ["csci-0123456789ab-2026-01-01T000000Z.tar", "holiday.tar", f"csci-{me}-2026-02-31T000000Z.tar"]
+    for name in others:
+        (place / name).write_text("not ours")
+    for day in range(5):
+        backups_at[0] = 1_800_000_000 + day * 86400
+        result = cli("hub", "backup", busy.root, place, "--keep", 2)
+        assert result.status == 0
+        assert ("Deleted" in result.out) == (day >= 2)
+    kept = sorted(path.name for path in place.iterdir() if path.name not in others)
+    assert kept == [f"csci-{me}-2027-01-18T080000Z.tar", f"csci-{me}-2027-01-19T080000Z.tar"]
+    assert all((place / name).read_text() == "not ours" for name in others)
+    assert "Last backup  20" in cli("hub", "status", busy.root).out
+
+
+def test_a_bad_backup_pushes_out_no_good_one(cli: Cli, busy: World, tmp_path: Path, backups_at: list[float]) -> None:
+    place = tmp_path / "backups"
+    assert cli("hub", "backup", busy.root, place, "--keep", 1).status == 0
+    (good,) = place.iterdir()
+    (busy.root / "last-backup").unlink()
+    busy.hub.blobs.delete(str(busy.one("SELECT digest FROM public_blobs WHERE size > 0")))
+    backups_at[0] += 86400
+    result = cli("hub", "backup", busy.root, place, "--keep", 1)
+    assert result.status == 1
+    assert "1 file that this hub has published, such as sha256:" in result.err
+    assert good.exists()
+    assert not (busy.root / "last-backup").exists(), "the monitoring hears of it as well"
+    restored = cli("hub", "restore", max(place.iterdir()), tmp_path / "restored")
+    assert restored.status == 1
+    assert "1 published file had been lost before the backup was made." in restored.err
+
+
+def test_backups_by_themselves(
+    cli: Cli, busy: World, tmp_path: Path, backups_at: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One at once, one after every interval, and again soon if one fails. A restart does not make one more."""
+    place, made, slept = tmp_path / "backups", [], []
+    make = operator.backups.make
+
+    def sometimes(directory: Path, target: Path, progress: Any) -> Any:
+        made.append(backups_at[0] - 1_800_000_000)
+        if len(made) == 2:
+            raise OSError(28, "No space left on device")
+        return make(directory, target, progress)
+
+    def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        backups_at[0] += seconds
+        if len(slept) % 40 == 0:
+            raise KeyboardInterrupt  # how it is stopped
+
+    monkeypatch.setattr(operator.backups, "make", sometimes)
+    monkeypatch.setattr(operator.time, "sleep", sleep)
+    first = cli("hub", "backup", busy.root, place, "--every", "12h", "--keep", 2)
+    assert first.status == 130
+    assert "No space left on device. Trying again in 10 min." in first.err
+    assert made == [0, 12 * 3600, 12 * 3600 + 600, 24 * 3600 + 600, 36 * 3600 + 600]
+    assert max(slept) == 3600, "a laptop that slept, or a clock that was set, must not delay it by half a day"
+    again = cli("hub", "backup", busy.root, place, "--every", "12h", "--keep", 2)
+    assert again.status == 130
+    assert made[5] == 48 * 3600 + 600
+    assert len(list(place.iterdir())) == 2
+
+
+# --- restoring ------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def archive(cli: Cli, busy: World, tmp_path: Path) -> Path:
+    assert cli("hub", "backup", busy.root, tmp_path / "hub.tar").status == 0
+    return tmp_path / "hub.tar"
+
+
+def test_a_backup_older_than_what_volunteers_have_seen(cli: Cli, busy: World, archive: Path, tmp_path: Path) -> None:
+    """They would take the hub for one that hides something, and no volunteer would ever come back."""
+    seen = tmp_path / "seen"
+    seen.write_bytes((busy.root / "checkpoint").read_bytes())
+    fine = cli("hub", "restore", archive, tmp_path / "in-time", "--checkpoint", seen)
+    assert (fine.status, fine.err) == (0, "")
+
+    busy.submit(simple_graph(1, name="later", args=["later"]))
+    busy.hub.log.publish()
+    seen.write_bytes((busy.root / "checkpoint").read_bytes())
+    refused = cli("hub", "restore", archive, tmp_path / "too-old", "--checkpoint", seen)
+    assert refused.status == 2
+    assert "others have seen a signed log of this hub with 5 entries, and" in refused.err
+    assert "has only 4. " in refused.err
+    assert not (tmp_path / "too-old").exists()
+
+    stranger = Identity.generate()
+    seen.write_text(Checkpoint(stranger.id, 1, b"\7" * 32).sign(stranger), encoding="utf-8")
+    assert (
+        "that is no checkpoint of the hub in"
+        in cli("hub", "restore", archive, tmp_path / "x", "--checkpoint", seen).err
+    )
+
+
+def test_the_newer_checkpoint_is_kept(cli: Cli, busy: World, tmp_path: Path) -> None:
+    """The one in the backup may be older than the database next to it, and older than what others have seen of that."""
+    busy.submit(simple_graph(1, name="later", args=["later"]))  # nobody has asked for a checkpoint since
+    assert cli("hub", "backup", busy.root, tmp_path / "hub.tar").status == 0
+    older = (busy.root / "checkpoint").read_bytes()
+    newest = busy.hub.log.publish()
+    (tmp_path / "seen").write_text(newest, encoding="utf-8", newline="")
+    for name, seen in (("newer", tmp_path / "seen"), ("older", tmp_path / "old")):
+        (tmp_path / "old").write_bytes(older)
+        assert cli("hub", "restore", tmp_path / "hub.tar", tmp_path / name, "--checkpoint", seen).status == 0
+    assert (tmp_path / "newer" / "checkpoint").read_text(encoding="utf-8") == newest
+    assert (tmp_path / "older" / "checkpoint").read_bytes() == older
+
+
+def test_a_hub_is_never_restored_over_another(cli: Cli, busy: World, archive: Path, tmp_path: Path) -> None:
+    before = (busy.root / "hub.toml").read_bytes()
+    result = cli("hub", "restore", archive, busy.root)
+    assert (result.status, result.err) == (2, f"csci: {busy.root} is not empty\n")
+    assert (busy.root / "hub.toml").read_bytes() == before
+    (tmp_path / "empty").mkdir()
+    assert cli("hub", "restore", archive, tmp_path / "empty").status == 0
+
+
+def rewritten(archive: Path, change: Callable[[dict[str, bytes]], None]) -> Path:
+    with tarfile.open(archive) as tar:
+        files = {member.name: tar.extractfile(member).read() for member in tar.getmembers()}  # type: ignore[union-attr]
+    change(files)
+    target = archive.with_name("changed.tar")
+    with tarfile.open(target, "w") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return target
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (lambda files: files.pop("hub.pem"), "has no hub.pem"),
+        (lambda files: files.pop("hub.db"), "has no hub.db"),
+        (lambda files: files.update({"hub.db": b"SQLite" * 1000}), "database"),
+        (lambda files: files.update({"hub.toml": b""}), "hub.toml is empty"),
+        (lambda files: files.update({"../evil": b"x"}), "'../evil' does not belong there"),
+        (lambda files: files.update({"blobs/../../evil": b"x"}), "does not belong there"),
+        (lambda files: files.update({next(name for name in files if "blobs" in name): b"x"}), "is damaged in"),
+        (lambda files: files.update({"checkpoint": b"x"}), "that is no checkpoint of the hub"),
+    ],
+)
+def test_what_is_wrong_with_a_backup_is_found_before_it_is_needed(
+    cli: Cli, archive: Path, tmp_path: Path, change: Callable[[dict[str, bytes]], None], reason: str
+) -> None:
+    result = cli("hub", "restore", rewritten(archive, change), tmp_path / "restored")
+    assert result.status == 2
+    assert reason in result.err
+    assert not (tmp_path / "restored").exists()
+    assert [path for path in tmp_path.iterdir() if path.name.startswith(".csci")] == []
+
+
+def test_half_a_backup(cli: Cli, archive: Path, tmp_path: Path) -> None:
+    data = archive.read_bytes()
+    for size in (0, 700, len(data) // 2):
+        (tmp_path / "half.tar").write_bytes(data[:size])
+        assert cli("hub", "restore", tmp_path / "half.tar", tmp_path / "restored").status == 2, size
+        assert not (tmp_path / "restored").exists()
+
+
+def test_a_link_in_a_backup(cli: Cli, archive: Path, tmp_path: Path) -> None:
+    with tarfile.open(archive, "a") as tar:
+        link = tarfile.TarInfo("checkpoint")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        tar.addfile(link)
+    assert "does not belong there" in cli("hub", "restore", archive, tmp_path / "restored").err
+
+
+def test_restoring_what_an_older_csci_has_saved(cli: Cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    unpack(1, tmp_path / "old")
+    (tmp_path / "old" / "kept.json").unlink()
+    with tarfile.open(tmp_path / "old.tar", "w") as tar:
+        for path in sorted((tmp_path / "old").rglob("*")):
+            if path.is_file():
+                tar.add(path, path.relative_to(tmp_path / "old").as_posix())
+    assert cli("hub", "restore", tmp_path / "old.tar", tmp_path / "restored").status == 0
+    monkeypatch.setattr(csci.hub.server, "serve", lambda *_: None)
+    assert cli("hub", "serve", tmp_path / "restored", "--port", free_port()).status == 0
+    assert "2 running" in cli("hub", "status", tmp_path / "restored").out

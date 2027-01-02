@@ -1,0 +1,17 @@
+# For compose.yaml. If you have a Prometheus already, take the job and the file with the alerts.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files: [alerts.yml]
+
+scrape_configs:
+  - job_name: csci-hub
+    static_configs:
+      - targets: [hub:9464]
+
+# Alerts only show up at http://127.0.0.1:3000 until something sends them. With an Alertmanager, which can send mail:
+# alerting:
+#   alertmanagers:
+#     - static_configs:
+#         - targets: [alertmanager:9093]

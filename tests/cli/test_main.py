@@ -23,9 +23,11 @@ from csci.cli import errors, main, parser, volunteer
 from csci.cli.signals import TERMINATE, handling, raise_interrupt
 from csci.client import HubBusy, HubKeyChanged, HubRefused, HubUnreachable, InsecureHub, KnownHubs
 from csci.dag import GraphError
+from csci.hub.backups import BackupError
 from csci.hub.config import ConfigError
 from csci.hub.core import NotFound
 from csci.hub.log import LogRolledBack
+from csci.hub.migrations import UpgradeError
 from csci.kernels import BuildError
 from csci.loader import LoadError
 from csci.model import BlobRef
@@ -208,6 +210,8 @@ EXAMPLES: list[tuple[BaseException, str]] = [
     (NotFound("no volunteer x"), "no volunteer x"),
     (ConfigError("hub.toml: no"), "hub.toml: no"),
     (LogRolledBack("it looks like an old backup"), "it looks like an old backup"),
+    (UpgradeError("the database is damaged"), "the database is damaged"),
+    (BackupError("x.tar has no hub.pem"), "x.tar has no hub.pem"),
     (sqlite3.OperationalError("database is locked"), "the hub's database cannot be used: database is locked"),
     (PermissionError(13, "Permission denied", "/x"), "/x: Permission denied"),
     (OSError(28, "No space left on device"), "No space left on device"),

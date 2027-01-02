@@ -19,8 +19,9 @@ from starlette.routing import Route
 from csci import quorum
 from csci.hub import metrics
 from csci.hub.app import create_app
+from csci.hub.backups import STAMP
 from csci.hub.meter import KINDS, SECONDS, Meter, kind_of
-from csci.hub.metrics import BACKUP_STAMP, Listener, Observed, Page
+from csci.hub.metrics import Listener, Observed, Page
 from csci.hub.server import Service
 from tests.hub.world import World, outcome_with, output_of, simple_graph
 from tests.net.support import Wire, eventually
@@ -186,7 +187,7 @@ def test_what_there_is(world: World, page: Page) -> None:
     with hub.db.write() as tx:
         tx.execute("UPDATE jobs SET state = 'review', review = 'dispute' WHERE id = (SELECT max(id) FROM jobs)")
     now.time += 90
-    (hub.root / BACKUP_STAMP).touch()
+    (hub.root / STAMP).touch()
 
     fresh = Page(hub, lambda: {"ok": False, "checks": {"disk": True, "referee": False}})
     numbers = read(fresh.text())

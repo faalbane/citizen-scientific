@@ -22,6 +22,7 @@ from socketserver import TCPServer
 from typing import Any, Final, Literal
 
 from csci import __version__
+from csci.hub.backups import STAMP
 from csci.hub.core import Hub
 from csci.hub.db import SCHEMA_VERSION
 from csci.hub.meter import KINDS, SECONDS, Meter, Sums, kind_of
@@ -33,7 +34,6 @@ log = logging.getLogger("csci.metrics")
 FRESH_SECONDS: Final = 10.0
 PATIENCE_SECONDS: Final = 5.0  # with somebody who connects and says nothing
 CONTENT_TYPE: Final = "text/plain; version=0.0.4; charset=utf-8"
-BACKUP_STAMP: Final = "last-backup"  # touched whenever `csci hub backup` has made and checked one
 
 Scope = Any
 Message = Any
@@ -117,7 +117,7 @@ class Page:
             sum(_size(root / name) for name in ("hub.db", "hub.db-wal")),
         )
         yield from _metric("referee_cores", "gauge", "How many tasks the hub checks at a time.", config.referee_cores)
-        if (made := _changed_at(root / BACKUP_STAMP)) is not None:
+        if (made := _changed_at(root / STAMP)) is not None:
             yield from _metric("backup_timestamp_seconds", "gauge", "When the newest backup was complete.", made)
 
     def _from_database(self) -> Iterator[str]:
@@ -188,7 +188,7 @@ def _counted(sums: Sums) -> Iterator[str]:
     requests: dict[Pairs, float] = {
         (("kind", kind), ("status", status or "other")): count
         for (kind, status), count in sums.requests().items()
-        if count or status in (200, 500)  # from the beginning, so that the first failure is an increase
+        if count or status in (200, 429, 500)  # from the beginning, so that the first failure is an increase
     }
     yield from _metric("requests_total", "counter", "Requests answered.", requests)
     durations: dict[Pairs, tuple[list[int], float]] = {(("kind", kind),): sums.durations(kind) for kind in KINDS}

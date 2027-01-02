@@ -16,6 +16,7 @@ from csci.blobs import BlobError
 from csci.bundle import BundleError, first_problem
 from csci.client import HubBusy, HubKeyChanged, HubRefused, HubUnreachable, InsecureHub
 from csci.dag import GraphError
+from csci.hub.backups import BackupError
 from csci.hub.config import ConfigError
 from csci.hub.log import LogRolledBack
 from csci.hub.migrations import UpgradeError
@@ -59,6 +60,7 @@ EXPLAINED: Final = (
     ConfigError,
     LogRolledBack,
     UpgradeError,
+    BackupError,
     ValidationError,
     sqlite3.Error,
     OSError,

@@ -1,36 +1,109 @@
-# A public hub behind Caddy, which obtains and renews the TLS certificate by itself.
+# A public hub behind Caddy, which obtains and renews the TLS certificate by itself. Needs Docker 26 or newer.
 #
-#   1. Point a domain at this machine and put it into Caddyfile.
-#   2. docker compose run --rm hub hub init /data/hub --name "My project" --trusted-proxy 172.30.0.0/24
-#      The last part tells the hub to believe Caddy about where volunteers come from. Without it, all of them appear to come
-#      from Caddy's address, and the hub takes them for one household.
-#   3. docker compose up -d
-#   4. To allow somebody to submit:  docker compose exec hub csci hub authorize /data/hub KEY
+#   1. Point a domain at this machine, and write its name into the file .env next to this one:
+#          echo "DOMAIN=hub.example.org" > .env
+#   2. Make a place for backups. The containers write as user 10001:
+#          install -d -o 10001 -m 700 backups
+#   3. Create the hub:
+#          docker compose run --rm hub hub init /data/hub --name "My project" \
+#              --trusted-proxy 172.30.0.0/24 --proxy-sends-files
+#      The network is the one below. Without it, all volunteers would appear to come from Caddy's address, and the hub would
+#      take them for one household.
+#   4. Start it, with Prometheus and Grafana if you want to watch it:
+#          docker compose up -d        or        docker compose --profile monitoring up -d
+#   5. Allow somebody to submit:  docker compose exec hub csci hub authorize /data/hub KEY
 #
 # See docs/operating-a-hub.md, above all the part about backups.
+name: csci
+
+x-csci: &csci
+  image: ghcr.io/faalbane/citizen-scientific:${CSCI_VERSION:-latest}
+  build: ..
+  init: true
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: &logging
+    driver: json-file
+    options: { max-size: 50m, max-file: "5" }
+
 services:
   hub:
-    build: ..
-    command: hub serve /data/hub --host 0.0.0.0
+    <<: *csci
+    command: hub serve /data/hub --host 0.0.0.0 --log-format json --metrics 0.0.0.0:9464
     volumes: ["hub:/data"]
-    restart: unless-stopped
-    networks: [front]
+    networks: [front, back]
+    stop_grace_period: 30s
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8765/healthz', timeout=5)"]
+      # Whether it answers. What /healthz says about itself is for the operator, and no reason to start it again.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8765/v1/hub', timeout=5)"]
       interval: 60s
       start_period: 20s
+
+  # Once a day, checked, and the newest seven stay. Copy them to another building: this is still the same disk.
+  backup:
+    <<: *csci
+    command: hub backup /data/hub /backups --every 24h --keep 7
+    volumes: ["hub:/data", "${BACKUPS:-./backups}:/backups"]
+    network_mode: none
+
   caddy:
     image: caddy:2
-    ports: ["80:80", "443:443", "443:443/udp"]
-    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy:/data"]
     restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      DOMAIN: ${DOMAIN:?write DOMAIN=hub.example.org into the file .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+      # Only the files that volunteers need, not the hub's key or its database.
+      - type: volume
+        source: hub
+        target: /srv/csci-files
+        read_only: true
+        volume: { subpath: hub/blobs }
     networks: [front]
+    logging: *logging
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [monitoring]
+    restart: unless-stopped
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=90d"]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus:/prometheus
+    networks: [back]
+    logging: *logging
+
+  # http://127.0.0.1:3000, from this machine only. Through a tunnel: ssh -L 3000:127.0.0.1:3000 SERVER
+  grafana:
+    image: grafana/grafana:13.4.1
+    profiles: [monitoring]
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/csci-hub.json
+    volumes:
+      - ./monitoring/grafana:/etc/grafana/provisioning:ro
+      - ./monitoring/dashboards:/etc/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    networks: [back, desk]
+    logging: *logging
 
 networks:
   front:
     ipam:
       config: [{ subnet: 172.30.0.0/24 }]
+  back:
+    internal: true
+  desk: # only so that Grafana's port can be reached from this machine
 
 volumes:
   hub:
   caddy:
+  prometheus:
+  grafana:
