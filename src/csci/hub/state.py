@@ -123,10 +123,17 @@ class HubState:
 
     @staticmethod
     def create(
-        root: Path, name: str, trusted_proxies: Sequence[str] = (), referee_memory_bytes: int = 2 * GIB
+        root: Path,
+        name: str,
+        trusted_proxies: Sequence[str] = (),
+        referee_memory_bytes: int = 2 * GIB,
+        *,
+        proxy_sends_files: bool = False,
     ) -> Identity:
         """Set up a new hub directory. Refuses to touch an existing one."""
-        settings = HubConfig.first_file(name, trusted_proxies, referee_memory_bytes)
+        settings = HubConfig.first_file(
+            name, trusted_proxies, referee_memory_bytes, proxy_sends_files=proxy_sends_files
+        )
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if any(root.iterdir()):
             raise Conflict(f"{root} is not empty")

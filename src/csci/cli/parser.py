@@ -418,6 +418,11 @@ def _operator(commands: Commands) -> None:
         help="address or network of the web server in front of the hub, such as 127.0.0.1, without which all volunteers "
         "seem to share one address; may be repeated, and changed later in hub.toml",
     )
+    parser.add_argument(
+        "--proxy-sends-files",
+        action="store_true",
+        help="that web server sends public files itself, as with deploy/Caddyfile; can be changed later in hub.toml",
+    )
 
     parser = command(
         "serve",

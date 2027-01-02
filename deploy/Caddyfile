@@ -1,6 +1,28 @@
-hub.example.org {
-	reverse_proxy hub:8765
+# What stands between a hub and the internet. Caddy obtains the certificate for the domain and renews it, by itself.
+#
+#   DOMAIN   under which name the hub is reached, such as hub.example.org
+#   HUB      where the hub listens: hub:8765 with compose.yaml, 127.0.0.1:8765 without
+#   FILES    a directory with the hub's "blobs" directory in it, by the name of csci-files
+{$DOMAIN} {
 	request_body {
 		max_size 1100MB
+	}
+	reverse_proxy {$HUB:hub:8765} {
+		# The hub decides whether a file is public. Then it only says where the file is, and Caddy sends it. So thousands of
+		# volunteers who all need the same large kernel do not keep the hub busy. Needs proxy_sends_files in hub.toml.
+		@file header X-Accel-Redirect *
+		handle_response @file {
+			# The date of a file says when somebody last uploaded these bytes, perhaps as a result that nobody may know yet.
+			request_header -If-Modified-Since
+			request_header -If-Unmodified-Since
+			request_header -If-Range
+			header >Last-Modified "Thu, 01 Jan 1970 00:00:00 GMT"
+			copy_response_headers {
+				exclude X-Accel-Redirect Content-Length
+			}
+			root * {$FILES:/srv}
+			rewrite * {rp.header.X-Accel-Redirect}
+			file_server
+		}
 	}
 }

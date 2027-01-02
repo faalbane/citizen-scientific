@@ -80,6 +80,8 @@ _BLOB_HEADERS: Final = {
     # The real date would change whenever a volunteer uploads the same bytes again, as part of a result nobody may know yet.
     "Last-Modified": "Thu, 01 Jan 1970 00:00:00 GMT",
 }
+# Where a proxy finds the files of this hub, if it sends them itself: see proxy_sends_files in csci.hub.config.
+_FILES: Final = "/csci-files/"
 _STATIC: Final = {
     "index.html": "text/html; charset=utf-8",
     "app.js": "text/javascript; charset=utf-8",
@@ -151,7 +153,7 @@ class Api:
 
     def address(self, request: Request) -> str:
         """The caller's address, looking through proxies only if the operator listed them."""
-        current = _ip(request.client.host) if request.client else None
+        current = _peer(request)
         trusted = self.hub.config.proxy_networks
         hops = [hop.strip() for hop in ",".join(request.headers.getlist("x-forwarded-for")).split(",") if hop.strip()]
         # Walk from our side outwards. The first hop that is not one of our proxies is the caller; anything further left is
@@ -477,10 +479,17 @@ class Api:
                 raise Missing("this file is missing from the hub's disk")
         except Exception as exc:
             return self.failure(request, exc)
-        return FileResponse(
-            self.hub.blobs.path(digest),
-            headers={**_BLOB_HEADERS, "ETag": f'"{digest}"'},
-            media_type="application/octet-stream",
+        file, headers = self.hub.blobs.path(digest), {**_BLOB_HEADERS, "ETag": f'"{digest}"'}
+        if self._proxy_sends_files(request):
+            headers["X-Accel-Redirect"] = _FILES + file.relative_to(self.hub.blobs.root).as_posix()
+            return Response(b"", 200, headers, "application/octet-stream")
+        return FileResponse(file, headers=headers, media_type="application/octet-stream")
+
+    def _proxy_sends_files(self, request: Request) -> bool:
+        """Whether whoever asks is a proxy that only needs to know which file it is. Everybody else gets the file itself."""
+        config, peer = self.hub.config, _peer(request)
+        return (
+            config.proxy_sends_files and peer is not None and any(peer in network for network in config.proxy_networks)
         )
 
     async def static(self, request: Request) -> Response:
@@ -507,6 +516,11 @@ def _parse(message: type[Model], body: bytes) -> Model:
         raise HubError(f"{where}: {first['msg']}" if where else str(first["msg"])) from exc
     except CanonicalError as exc:
         raise HubError(str(exc)) from exc
+
+
+def _peer(request: Request) -> IPv4Address | IPv6Address | None:
+    """Who is at the other end of this connection: the caller, or a proxy."""
+    return _ip(request.client.host) if request.client else None
 
 
 def _ip(text: str) -> IPv4Address | IPv6Address | None:

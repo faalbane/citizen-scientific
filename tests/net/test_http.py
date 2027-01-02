@@ -313,3 +313,26 @@ def test_the_hub_works_through_all_of_this(server: tuple[Hub, str]) -> None:
     assert H_HUB_SIGNATURE in answer.headers
     report = httpx.get(f"{url}/healthz")
     assert (report.status_code, report.json()["checks"]["referee"]) == (200, True)
+
+
+def test_a_proxy_that_sends_files_itself_only_learns_which(wire: Wire) -> None:
+    """See tests/deploy/test_caddy.py for the other half. Whoever is no such proxy gets the file, or would get nothing."""
+    hub = wire.world.hub
+    digest = hub.blobs.put(b"a large kernel")
+    with hub.db.write() as tx:
+        hub._publish_blob(tx, digest)
+    path, undecided = f"/v1/blobs/{digest}", f"/v1/blobs/{hub.blobs.put(b'undecided')}"
+    where = f"/csci-files/{digest[7:9]}/{digest[9:]}"
+    usual = hub.config.model_copy(update={"trusted_proxies": ("203.0.113.0/24",)})
+    for sends_files, peer, told in (
+        (True, "203.0.113.7", where),
+        (True, "198.51.100.1", None),
+        (False, "203.0.113.7", None),
+    ):
+        hub.config = usual.model_copy(update={"proxy_sends_files": sends_files})
+        answer = wire.ask("GET", path, peer=peer)
+        assert answer.headers.get("x-accel-redirect") == told
+        assert answer.body == (b"" if told else b"a large kernel")
+        assert answer.headers["etag"] == f'"{digest}"'
+        secret = wire.ask("GET", undecided, peer=peer)
+        assert (secret.status, "x-accel-redirect" in secret.headers) == (404, False)

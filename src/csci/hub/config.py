@@ -53,6 +53,7 @@ class HubConfig(BaseModel):
     )  # volunteers and verifiers refuse anything larger
     max_blob_bytes: int = Field(default=GIB, ge=1, le=GIB)
     trusted_proxies: tuple[Annotated[str, Field(max_length=64)], ...] = ()
+    proxy_sends_files: bool = False
 
     @field_validator("trusted_proxies")
     @classmethod
@@ -95,13 +96,21 @@ class HubConfig(BaseModel):
             raise ConfigError(f"{where}, {setting}: {str(problem['msg']).removeprefix('Value error, ')}") from exc
 
     @classmethod
-    def first_file(cls, name: str, trusted_proxies: Sequence[str] = (), referee_memory_bytes: int = 2 * GIB) -> str:
+    def first_file(
+        cls,
+        name: str,
+        trusted_proxies: Sequence[str] = (),
+        referee_memory_bytes: int = 2 * GIB,
+        *,
+        proxy_sends_files: bool = False,
+    ) -> str:
         """The settings file of a new hub, with everything explained and otherwise set to its default."""
         # JSON strings, numbers and arrays of strings are written the same way in TOML.
         given = {
             "name": name,
             "trusted_proxies": list(trusted_proxies),
             "referee_memory_bytes": referee_memory_bytes,
+            "proxy_sends_files": proxy_sends_files,
         }
         text = _TEMPLATE.format(**{key: canonical_json(value).decode("utf-8") for key, value in given.items()})
         cls._parse(text, "these settings are not possible")
@@ -146,4 +155,9 @@ min_free_bytes = 1073741824
 # If a reverse proxy sits in front of this hub, list its address here (for example ["127.0.0.1/32"] or a Docker
 # network). Without it, every volunteer appears to come from the proxy's address.
 trusted_proxies = {trusted_proxies}
+
+# Let that proxy send public files itself, which takes the load of large downloads off this hub. For every request the hub still
+# decides whether the file is public, and then only says where it is. deploy/Caddyfile does its part. A proxy that does not
+# would send empty files.
+proxy_sends_files = {proxy_sends_files}
 """

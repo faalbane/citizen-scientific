@@ -135,7 +135,8 @@ def _bring_up_to_date(directory: Path, say: Callable[[str], None]) -> Path | Non
 def init(args: argparse.Namespace, console: Console) -> int:
     directory: Path = args.directory
     me = own_identity(console)
-    identity = Hub.create(directory, args.name, args.trusted_proxy, _referee_memory(total_memory()))
+    memory = _referee_memory(total_memory())
+    identity = Hub.create(directory, args.name, args.trusted_proxy, memory, proxy_sends_files=args.proxy_sends_files)
     with contextlib.closing(Hub(directory)) as hub:
         hub.authorize(me.id, "created this hub")
     console.say(f"Created the hub {args.name} in {directory}")
