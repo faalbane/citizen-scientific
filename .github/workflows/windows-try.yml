@@ -1,0 +1,53 @@
+name: Windows try
+on:
+  push:
+    branches: [claude/windows]
+permissions:
+  contents: read
+concurrency:
+  group: windows-try-2
+  cancel-in-progress: true
+jobs:
+  speed:
+    name: speed ${{ matrix.os }} ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-11-arm, python: "3.14" }
+          - { os: windows-2025, python: "3.13" }
+          - { os: windows-2022, python: "3.11" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - name: Large kernels
+        run: |
+          mkdir large; cd large
+          Set-Content hello.go 'package main; import "fmt"; func main() { fmt.Println("hello from Go") }'
+          Set-Content web.go "package main`nimport (`"fmt`"; `"net/http`"; `"encoding/json`"; `"text/template`"; `"regexp`"; `"math/big`")`nfunc main() { fmt.Println(http.StatusText(200), json.Valid([]byte(`"{}`")), regexp.MustCompile(`"a+`").MatchString(`"caat`"), new(big.Int).Exp(big.NewInt(3), big.NewInt(300), nil)); template.New(`"x`") }"
+          $env:GOOS = "wasip1"; $env:GOARCH = "wasm"
+          go version
+          go build -o hello.wasm hello.go; go build -o web.wasm web.go
+          dir *.wasm
+          cd ..
+          $env:PYTHONPATH = "."
+          .venv\Scripts\python.exe try\large.py large\hello.wasm large\web.wasm
+      - name: After
+        run: |
+          $env:PYTHONPATH = "."
+          .venv\Scripts\python.exe try\speed.py
+          .venv\Scripts\python.exe try\speed.py
+      - name: Before
+        run: |
+          $env:PYTHONPATH = "."
+          git checkout d204921 -- src
+          .venv\Scripts\python.exe try\speed.py
+          .venv\Scripts\python.exe try\speed.py
