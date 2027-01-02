@@ -1,0 +1,20 @@
+# One backup of the hub that csci-hub.service runs, checked, and the newest seven stay. Started by csci-backup.timer.
+#
+# Copy them to another building: /srv/csci-backups is most likely still the same disk.
+[Unit]
+Description=Backup of the csci hub
+
+[Service]
+Type=oneshot
+ExecStart=/opt/csci/bin/csci hub backup /srv/csci/hub /srv/csci-backups --keep 7
+User=csci
+Nice=10
+IOSchedulingClass=idle
+ReadWritePaths=/srv/csci/hub /srv/csci-backups
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=

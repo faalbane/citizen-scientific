@@ -1,0 +1,88 @@
+# Temporary: removed before this branch is merged.
+name: Ops try
+'on':
+  push:
+    branches:
+    - claude/ops
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+env:
+  CSCI_CACHE_DIR: ${{ github.workspace }}/.csci-cache
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        python-version: '3.13'
+        enable-cache: false
+    - run: python3 tools/assemble_release.py release
+    - run: cat release/SHA256SUMS
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: release
+        path: release/
+  install:
+    name: install on ${{ matrix.os }}
+    needs: files
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+        - ubuntu-24.04
+        - ubuntu-24.04-arm
+        - macos-15
+        - macos-15-intel
+        - windows-2025
+    env:
+      CSCI_RELEASE: release
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        python-version: '3.13'
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: release
+        path: release/
+    - run: uv sync --locked
+    - run: uv run pytest tests/test_install.py -v
+  deploy:
+    needs: files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      with:
+        python-version: '3.13'
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: release
+        path: release/
+    - run: shellcheck install/install.sh
+    - name: Get Caddy and promtool
+      run: "mkdir \"$RUNNER_TEMP/tools\" && cd \"$RUNNER_TEMP/tools\"\ngithub=https://github.com\ncurl -fsSLo caddy.tar.gz $github/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz\n\
+        curl -fsSLo prometheus.tar.gz \\\n  $github/prometheus/prometheus/releases/download/v3.17.0/prometheus-3.17.0.linux-amd64.tar.gz\nsha256sum --check <<'SUMS'\n5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\
+        \  caddy.tar.gz\n9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prometheus.tar.gz\nSUMS\ntar -xzf caddy.tar.gz caddy\ntar -xzf prometheus.tar.gz --strip-components=1 prometheus-3.17.0.linux-amd64/promtool\n\
+        echo \"$PWD\" >> \"$GITHUB_PATH\"\n"
+    - name: Build the image from the files of the release
+      run: docker build --build-context release=release --tag ghcr.io/faalbane/citizen-scientific:latest .
+    - run: uv sync --locked
+    - run: caddy version && promtool --version && uv run pytest tests/deploy -v
+      env:
+        CSCI_IMAGE: ghcr.io/faalbane/citizen-scientific:latest
+    - name: The systemd unit, set up as its first lines say
+      run: sudo tests/deploy/systemd.sh release

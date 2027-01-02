@@ -4,13 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # the release workflow begins with all of this, and publishes the files that were tested here
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   # Python kernels need CPython compiled to WebAssembly. The download is pinned by digest in csci.python.
@@ -77,8 +78,8 @@ jobs:
       - run: oldest/bin/python -c "from csci import Graph; from csci.python import PythonKernel; PythonKernel(Graph('cache'))"
       - run: oldest/bin/python -m pytest
 
-  # What people actually install: the wheel, first as a volunteer without any extras, then with a hub.
-  package:
+  # What a release consists of. Everything below is about these files, and nothing is built a second time.
+  files:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,18 +88,108 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
-      - run: uv build
+          enable-cache: false
+      - run: python3 tools/assemble_release.py release
+      - run: cat release/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+
+  # The wheel, first as a volunteer without any extras, then with everything, for all tests.
+  package:
+    needs: files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
       - name: Volunteer without extras
         run: |
           uv venv volunteer
-          uv pip install --python volunteer dist/*.whl
+          uv pip install --python volunteer --constraint release/constraints.txt release/*.whl
           cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/volunteer/bin/csci" doctor
-      - name: Demo from the wheel
+      - name: Everything, in the versions that the constraints name
         run: |
-          uv venv operator
-          uv pip install --python operator "$(ls dist/*.whl)[hub]"
-          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/operator/bin/csci" demo
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          uv venv everything
+          uv export --quiet --locked --only-group dev --no-emit-workspace --no-hashes --output-file tools.txt
+          uv pip install --python everything --constraint release/constraints.txt \
+            --requirements tools.txt "$(ls release/*.whl)[all]"
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/everything/bin/csci" demo
+          "$GITHUB_WORKSPACE/everything/bin/python" -c "import csci; assert 'site-packages' in csci.__file__"
+      - run: everything/bin/python -c "from csci import Graph; from csci.python import PythonKernel; PythonKernel(Graph('cache'))"
+      - run: everything/bin/python -m pytest
+
+  # The line that people paste into a terminal, with a server on the same computer in the place of GitHub's releases.
+  install:
+    name: install on ${{ matrix.os }}
+    needs: files
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+    env:
+      CSCI_RELEASE: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: dist
-          path: dist/
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
+      - run: uv sync --locked
+      - run: uv run pytest tests/test_install.py -v
+
+  # What an operator gets: the image, the compose file, the systemd unit, the settings of Caddy and Prometheus.
+  deploy:
+    needs: files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
+      - run: shellcheck install/install.sh
+      - name: Get Caddy and promtool
+        run: |
+          mkdir "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          github=https://github.com
+          curl -fsSLo caddy.tar.gz $github/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz
+          curl -fsSLo prometheus.tar.gz \
+            $github/prometheus/prometheus/releases/download/v3.17.0/prometheus-3.17.0.linux-amd64.tar.gz
+          sha256sum --check <<'SUMS'
+          5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb  caddy.tar.gz
+          9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  prometheus.tar.gz
+          SUMS
+          tar -xzf caddy.tar.gz caddy
+          tar -xzf prometheus.tar.gz --strip-components=1 prometheus-3.17.0.linux-amd64/promtool
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Build the image from the files of the release
+        run: docker build --build-context release=release --tag ghcr.io/faalbane/citizen-scientific:latest .
+      - run: uv sync --locked
+      - run: caddy version && promtool --version && uv run pytest tests/deploy -v
+        env:
+          CSCI_IMAGE: ghcr.io/faalbane/citizen-scientific:latest
+      - name: The systemd unit, set up as its first lines say
+        run: sudo tests/deploy/systemd.sh release

@@ -1,0 +1,11 @@
+# Once a day at any minute, and soon after the machine starts if it was off then. See csci-backup.service.
+[Unit]
+Description=Daily backup of the csci hub
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

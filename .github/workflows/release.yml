@@ -1,66 +1,194 @@
-# Pushing a tag such as v0.1.0 publishes that version. Needs two settings, once: a "trusted publisher" for this workflow
-# on PyPI, and a GitHub environment named "pypi", ideally with a required reviewer.
+# Pushing a tag such as v0.1.0 publishes that version, if all tests pass:
+#   * a release on GitHub with the wheel, the source archive, the installers, a software bill of materials and checksums;
+#   * an image for hubs and volunteers, for Intel and ARM, as ghcr.io/faalbane/citizen-scientific;
+#   * attestations, with which anybody can check that this workflow made all of it from the tagged commit;
+#   * the package on PyPI, but only if the repository variable PUBLISH_TO_PYPI is "true". That needs two settings first: a
+#     "trusted publisher" for this workflow on PyPI, and a GitHub environment named "pypi", ideally with a required reviewer.
+# There is no password anywhere: every job proves with a token of its own, which ends with it, who it is.
+#
+# Started by hand, it does everything except publishing.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  CSCI_CACHE_DIR: ${{ github.workspace }}/.csci-cache
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
-  build:
+  tests:
+    uses: ./.github/workflows/ci.yml
+
+  version:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      final: ${{ steps.version.outputs.final }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.13"
-          enable-cache: false
-      - name: The tag must match the version in the package
-        run: test "v$(uv version --short)" = "$GITHUB_REF_NAME"
-      - name: The package must say where it comes from (see CONTRIBUTING.md, Releasing)
-        run: grep -q '^\[project.urls\]' pyproject.toml
-      - run: uv sync --locked
-      - name: Download CPython for the tests of Python kernels, which have no access to the network
-        run: uv run python -c "from csci import Graph; from csci.python import PythonKernel; PythonKernel(Graph('cache'))"
-      - run: uv run pytest
-      - run: uv build
+      - id: version
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" =~ ^[0-9.]+$ ]]; then echo "final=true" >> "$GITHUB_OUTPUT"; fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not belong to version $version"; exit 1
+          fi
+      - name: What the changelog says about it becomes the text of the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python3 tools/release_notes.py "$VERSION" > notes.md
+          cat notes.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
-          path: dist/
+          name: notes
+          path: notes.md
+
+  # Each on a computer with that kind of processor. Nobody can see an image before it gets a name, in the next job.
+  image:
+    needs: [tests, version]
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, processor: amd64 }
+          - { runner: ubuntu-24.04-arm, processor: arm64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
+      - run: (cd release && sha256sum --check SHA256SUMS)
+      - name: Build it and try it
+        run: |
+          docker buildx create --use
+          docker buildx build --build-context release=release --load --tag try .
+          docker run --rm try doctor
+      - name: Upload it, without a name
+        if: github.ref_type == 'tag'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          docker buildx build --build-context release=release --provenance mode=max --sbom true \
+            --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" --metadata-file made.json .
+          mkdir digests && jq -r '."containerimage.digest"' made.json > "digests/${{ matrix.processor }}"
+      - if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.processor }}
+          path: digests/
+
+  publish-image:
+    needs: [version, image]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+      id-token: write # says to the attestation service which workflow this is
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: digests/
+      - id: image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          FINAL: ${{ needs.version.outputs.final }}
+        run: |
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          names=(--tag "$IMAGE:$VERSION")
+          if [ "$FINAL" = true ]; then names+=(--tag "$IMAGE:latest"); fi
+          docker buildx imagetools create "${names[@]}" $(sed "s|^|$IMAGE@|" digests/*)
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false # only for organizations
+
+  attest-files:
+    needs: [tests, version]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release/
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*.whl
+          sbom-path: release/sbom.cdx.json
 
   pypi:
-    needs: build
+    needs: [tests, version]
+    if: github.ref_type == 'tag' && vars.PUBLISH_TO_PYPI == 'true'
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:
-      id-token: write # proves to PyPI that this workflow built the files; there is no password to steal
+      id-token: write # proves to PyPI that this workflow built the files
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
-          path: dist/
+          name: release
+          path: release/
+      - run: mkdir dist && mv release/*.whl release/*.tar.gz dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
+  # Last, because the installers look here. If PyPI was left out, that is no reason not to do this.
   github:
-    needs: pypi
+    needs: [tests, version, publish-image, attest-files, pypi]
+    if: ${{ !cancelled() && !failure() && github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist
-          path: dist/
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
+          name: release
+          path: release/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: notes
+      - name: All files first, then everybody may see it
+        env:
+          FINAL: ${{ needs.version.outputs.final }}
+        run: |
+          kind=(--latest)
+          if [ "$FINAL" != true ]; then kind=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false "${kind[@]}"

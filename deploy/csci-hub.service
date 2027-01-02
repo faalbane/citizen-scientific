@@ -1,31 +1,51 @@
 # Keeps a hub running on a machine with systemd, without Docker.
 #
 #   1. Install csci for everybody:      python3 -m venv /opt/csci && /opt/csci/bin/pip install 'citizen-scientific[hub]'
+#      From a release on GitHub, give pip the address of the wheel, as in 'citizen-scientific[hub] @ https://…/….whl'.
 #   2. Give the hub a user of its own:  useradd --system --home-dir /srv/csci csci
-#   3. Create it as that user:          install -d -o csci /srv/csci
-#                                       sudo -u csci CSCI_HOME=/srv/csci/operator /opt/csci/bin/csci hub init /srv/csci/hub
-#   4. Copy this file to /etc/systemd/system, then:  systemctl enable --now csci-hub
+#   3. Create it as that user:          install -d -o csci -m 700 /srv/csci /srv/csci-backups
+#                                       sudo -u csci CSCI_HOME=/srv/csci/operator /opt/csci/bin/csci hub init /srv/csci/hub \
+#                                           --trusted-proxy 127.0.0.1
+#   4. Copy this file, csci-backup.service and csci-backup.timer to /etc/systemd/system, then:
+#                                       systemctl enable --now csci-hub csci-backup.timer
 #
-# Put a web server with TLS in front of it: see docs/operating-a-hub.md.
+# Put a web server with TLS in front of it: see docs/operating-a-hub.md. Its messages:  journalctl -u csci-hub --output cat
 [Unit]
 Description=csci hub
 After=network-online.target
 Wants=network-online.target
+# Try for ever. Volunteers wait for a hub that is away, and a disk that was full may have been cleaned up.
+StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/opt/csci/bin/csci hub serve /srv/csci/hub
+ExecStart=/opt/csci/bin/csci hub serve /srv/csci/hub --log-format json --metrics 127.0.0.1:9464
 User=csci
 Restart=on-failure
 RestartSec=5
 # Tell only the hub itself to stop. It ends what it has started, and does not take that for a failure of the task.
 KillMode=mixed
+TimeoutStopSec=60
+LimitNOFILE=65536
 # The hub needs its own directory and nothing else. (MemoryDenyWriteExecute would stop the referee: kernels are compiled.)
+ReadWritePaths=/srv/csci
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadWritePaths=/srv/csci
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target
