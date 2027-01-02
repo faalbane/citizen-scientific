@@ -1,4 +1,4 @@
-# Temporary: what the runners can do. Removed before this branch is merged.
+# Temporary: what a quick tunnel needs. Removed before this branch is merged.
 name: Scale probe
 on:
   push:
@@ -11,14 +11,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     steps:
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api repos/cloudflare/cloudflared/releases/latest --jq '.tag_name, (.assets[] | [.name, .size, .digest] | @tsv)' | grep -E '^20|linux|checksums'
-          tag=$(gh api repos/cloudflare/cloudflared/releases/latest --jq .tag_name)
-          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/download/$tag/cloudflared-linux-amd64
-          sha256sum cloudflared; chmod +x cloudflared; ./cloudflared --version
-          mkdir -p www && echo hello > www/index.html
+      - run: |
+          curl -fsSL -o cloudflared https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64
+          echo "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  cloudflared" | sha256sum --check; chmod +x cloudflared
           python3 - <<'PY' &
           import http.server, json
           class H(http.server.BaseHTTPRequestHandler):
@@ -26,27 +21,18 @@ jobs:
               def do_GET(self):
                   body = json.dumps(dict(self.headers.items())).encode()
                   self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+              do_HEAD = do_GET
+              def log_message(self, *a): pass
           http.server.ThreadingHTTPServer(("127.0.0.1", 8765), H).serve_forever()
           PY
-          ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8765 > tunnel.log 2>&1 &
-          for i in $(seq 30); do url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log | head -1); [ -n "$url" ] && break; sleep 1; done
-          echo "url $url after $i seconds"; cat tunnel.log
-          for i in $(seq 40); do curl -fsS -m 5 "$url/" && break; sleep 1; done; echo "answered after $i more seconds"
-          for i in 1 2 3 4 5; do curl -s -o /dev/null -w '%{http_code} dns %{time_namelookup} connect %{time_connect} total %{time_total}\n' "$url/"; done
-          cat tunnel.log | tail -20
-  speed:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.13"
-      - run: uv sync --locked --no-dev
-      - run: uv run --no-dev python tools/probe.py
+          for n in 1 2 3; do ./cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8765 > tunnel$n.log 2>&1 & done
+          sleep 12
+          for n in 1 2 3; do
+            url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel$n.log | head -1); host=${url#https://}; echo "$n: $url"; grep -E "ERR|WRN|Registered|429" tunnel$n.log | cut -c1-300
+            for i in $(seq 60); do a=$(curl -s -m 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$host&type=A"); echo "$a" | grep -q '"Answer"' && break; sleep 1; done; echo "in the DNS after $i tries: $a"
+            for i in $(seq 30); do curl -fsS -m 5 "$url/" && break; sleep 2; done; echo "answered after $i tries"
+            curl -s -H 'X-Forwarded-For: 1.2.3.4' "$url/v1/x"; echo
+            for i in 1 2 3; do curl -s -o /dev/null -w '%{http_code} dns %{time_namelookup} connect %{time_connect} total %{time_total}\n' "$url/"; done
+            for i in $(seq 400); do echo "url = \"$url/$i\""; echo 'output = "/dev/null"'; done > urls
+            start=$(date +%s.%N); curl -s --parallel --parallel-max 100 -K urls -w '%{http_code}\n' | sort | uniq -c; echo "400 requests, 100 at a time, took $(echo "$(date +%s.%N) - $start" | bc) s"
+          done
