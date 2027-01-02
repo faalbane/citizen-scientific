@@ -165,7 +165,7 @@ or anything else on this computer.
     parser.add_argument(
         "--wasm-only",
         action="store_true",
-        help="work even if the operating system offers no second barrier around the sandbox (macOS, Windows, old Linux)",
+        help="work even if there is no second barrier around the sandbox (Windows, or an old version of Linux or macOS)",
     )
 
     _add(

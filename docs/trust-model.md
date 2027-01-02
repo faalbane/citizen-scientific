@@ -138,13 +138,14 @@ one off the list, but then it has signed something that its own log refutes, for
 ## Protecting volunteers
 
 Kernels come from strangers. They run as WebAssembly, in a separate process at the lowest priority, with an in-memory file
-system, a virtual clock and no network. On Linux that process also gives up, before it looks at the kernel, every right to
-open files, create sockets, start programs or signal other processes (Landlock and seccomp), and it cannot take more memory
-than was set aside for the task. It never sees the volunteer's key. The volunteer sets the limits for memory, disk, processor
-cores and time.
+system, a virtual clock and no network. On Linux and macOS that process also gives up, before it looks at the kernel, every right
+to open files, create sockets, start programs or signal other processes (Landlock and seccomp on Linux, Seatbelt on macOS), and it
+cannot take more memory than was set aside for the task. On macOS, it cannot reach any service of the system either, such as the
+keychain or the clipboard. It never sees the volunteer's key. The volunteer sets the limits for memory, disk, processor cores and
+time.
 
-On macOS and Windows, WebAssembly is the only barrier in this version, and `csci work` says so before it starts. There, nothing
-stops a kernel that is unusually expensive to compile from taking more memory than the volunteer allowed.
+On Windows, WebAssembly is the only barrier in this version, and `csci work` says so before it starts. There, nothing stops a
+kernel that is unusually expensive to compile from taking more memory than the volunteer allowed.
 
 A hub learns a volunteer's public key, chosen name, kind of system (such as `linux-x86_64`) and, like any web server, the IP
 address, of which it keeps only a keyed hash of the network part. Results are public and permanent, together with the key

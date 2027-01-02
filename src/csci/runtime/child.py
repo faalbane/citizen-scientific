@@ -51,13 +51,15 @@ def serve(requests: IO[bytes], replies: IO[bytes]) -> None:
     # Compile on this thread only. A compiler thread pool would be started before the lockdown and stay outside it.
     warm_up(engine.make_engine(0, parallel_compilation=False))  # so that nothing has to be loaded later
     gc.collect()  # what the engine leaves behind refers to itself, and would count against the limit until noticed
+    # The one thing that has to be known about the module before: two numbers, which are looked up without any native code. On ARM
+    # Macs, making an engine takes a message to the kernel, and afterwards this process cannot send one to anybody.
+    room = binary.room_to_grow(wasm, unit.limits.memory_bytes)
+    prepared = engine.make_engine(room, parallel_compilation=False)
     lockdown.limit_memory(header["memory_bytes"])
     active = lockdown.apply()
     _exit_when_abandoned(requests)  # after the lockdown, so this thread is confined too
 
     # From here on, assume the module is hostile.
-    room = binary.room_to_grow(wasm, unit.limits.memory_bytes)
-    prepared = engine.make_engine(room, parallel_compilation=False)
     if header["only_compile"]:
         write_frame(replies, {"lockdown": active}, [engine.precompile(prepared, wasm) or b""])
         return

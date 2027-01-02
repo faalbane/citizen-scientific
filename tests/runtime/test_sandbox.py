@@ -32,6 +32,8 @@ def test_sandbox_agrees_with_direct_execution() -> None:
     assert result.execution.outputs["out/probe.txt"].startswith(b"arguments=")
     if sys.platform == "linux":
         assert "seccomp" in result.lockdown
+    if sys.platform == "darwin":
+        assert result.lockdown == ("seatbelt",)
 
 
 def test_wall_clock_limit_is_a_host_error() -> None:
@@ -230,7 +232,7 @@ def test_large_files_are_read_and_written_in_one_go(call: str) -> None:
 
 
 def test_machine_code_is_part_of_what_was_set_aside(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """It can be many times as large as the kernel. The system does not count it, nor the copy that the harness holds."""
+    """It can be many times as large as the kernel. Linux does not count it, and nobody the copy that the harness holds."""
     requests: list[dict[str, Any]] = []
 
     def ask(header: dict[str, Any], blobs: list[bytes], *_: Any) -> tuple[dict[str, Any], list[bytes]]:
@@ -244,7 +246,8 @@ def test_machine_code_is_part_of_what_was_set_aside(tmp_path: Path, monkeypatch:
         assert sandbox.run(unit, kernel, {}, wall_seconds=60, cache=sandbox.CompileCache(tmp_path)).execution == HONEST
     first, second, third = requests
     assert (first["only_compile"], second["only_compile"], third["only_compile"]) == (True, False, False)
-    assert second["memory_bytes"] == third["memory_bytes"] == first["memory_bytes"] - 2 * 5000
+    copies = 2 if sys.platform == "linux" else 1  # other systems count the one in the sandbox process
+    assert second["memory_bytes"] == third["memory_bytes"] == first["memory_bytes"] - copies * 5000
 
 
 def test_large_kernels_are_compiled_once(tmp_path: Path) -> None:
@@ -354,11 +357,11 @@ def test_a_file_with_many_names_is_there_only_once() -> None:
     assert sandbox.run(unit, HELLO, files, wall_seconds=60).execution.outputs["stdout"] == b"ok"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="only Linux enforces it")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not enforce it")
 def test_compiling_a_kernel_cannot_take_more_memory_than_was_set_aside() -> None:
     """A small kernel that is made to be expensive once took 1.3 GiB of a volunteer who allowed 512 MiB."""
     script = """
-import resource
+import resource, sys
 from csci.runtime import sandbox
 from csci.runtime.errors import HostError
 from tests.conftest import make_unit
@@ -370,7 +373,10 @@ try:
     print("compiled")
 except HostError as error:
     print(error.message)
-print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * 1024 < sandbox.memory_needed(unit.limits, len(kernel)))
+most = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+# On macOS, it is the harness that stops the compiler, a moment after it has gone too far.
+most -= 2**30 if sys.platform == "darwin" else 0
+print(most < sandbox.memory_needed(unit.limits, len(kernel)))
 """
     root = Path(__file__).parents[2]
     completed = subprocess.run(

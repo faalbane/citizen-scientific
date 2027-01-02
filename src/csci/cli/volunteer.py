@@ -47,12 +47,12 @@ MAX_INPUT_BYTES: Final = GIB
 SELF_TEST_SECONDS: Final = 300.0
 SPEED_FUEL: Final = 5 * 10**9
 
-_BARRIERS: Final = {"landlock": "Landlock"}
+_BARRIERS: Final = {"landlock": "Landlock", "seatbelt": "Seatbelt"}
 
 ONLY_WEBASSEMBLY: Final = (
     "on this system, nothing but WebAssembly itself keeps tasks away from your files and your network, because csci has no "
-    "second barrier here yet. If that is good enough for you, add --wasm-only; if not, run csci in Docker, which brings the "
-    "protection of Linux with it."
+    "second barrier that works here. If that is good enough for you, add --wasm-only; if not, run csci in Docker, which brings "
+    "the protection of Linux with it."
 )
 
 
@@ -85,7 +85,7 @@ def isolation(lockdown: tuple[str, ...]) -> str:
 
 def is_locked_down(lockdown: tuple[str, ...]) -> bool:
     """Whether the operating system confines the sandbox as well. Landlock alone would leave most system calls open."""
-    return "seccomp" in lockdown
+    return "seccomp" in lockdown or "seatbelt" in lockdown
 
 
 @cache

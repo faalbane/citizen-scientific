@@ -29,12 +29,13 @@ from csci.runtime import abi
 from csci.runtime.engine import Diagnostics, Execution
 from csci.runtime.errors import HostError, HostErrorCode
 from csci.runtime.frames import FrameError, read_frame, write_frame
-from csci.runtime.lockdown import lower_group_priority
+from csci.runtime.lockdown import footprint, lower_group_priority
 
 # What the sandbox process needs besides the kernel's own memory. Small kernels take about 110 MiB, half of it the stack that
 # is reserved for deep recursion. The compiler needs up to ten times the size of the kernel, which itself exists three times.
 OVERHEAD_BYTES: Final = 160 * 2**20
 _COMPILER_FACTOR: Final = 14
+_UNCOUNTED_COPIES: Final = 2 if sys.platform == "linux" else 1  # of the machine code
 _CHECKSUM_BYTES: Final = hashlib.sha256().digest_size
 _OUT_OF_MEMORY: Final = (
     "memory allocation",
@@ -46,10 +47,15 @@ _OUT_OF_MEMORY: Final = (
 
 _CHILD_ERRORS: Final[frozenset[HostErrorCode]] = frozenset({"engine", "mismatch", "stack_overflow", "unsupported"})
 _STDERR_TAIL: Final = 2000
+_LOOK_SECONDS: Final = 0.02 if sys.platform == "darwin" else 0.1  # there, this is also what keeps the limit for memory
 _KEPT_VARIABLES: Final = (
     *("PATH", "SYSTEMROOT", "TEMP", "TMP", "LD_LIBRARY_PATH"),  # Python needs them to start
     *("PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"),  # the engine asks Windows for the kind of processor
 )
+
+# On ARM Macs, malloc() keeps what is freed for later, in a list that it shares with the kernel. When the list is full, it sends
+# the kernel a message, and ends the process if it may not do that. This setting, documented in malloc(3), makes it do without.
+_ALLOCATOR: Final = {"MallocLargeCache": "0"} if sys.platform == "darwin" else {}
 
 # Isolated mode ignores the caller's environment, current directory and per-user packages, so hand over the import path
 # explicitly. That keeps `pip install --user` working without trusting PYTHONPATH.
@@ -141,7 +147,7 @@ class CompileCache:
 
 def _environment() -> dict[str, str]:
     """A minimal environment: no tokens, no proxies, no user configuration."""
-    return {name: os.environ[name] for name in _KEPT_VARIABLES if name in os.environ}
+    return {name: os.environ[name] for name in _KEPT_VARIABLES if name in os.environ} | _ALLOCATOR
 
 
 def _command() -> list[str]:
@@ -150,25 +156,31 @@ def _command() -> list[str]:
 
 
 class _Watchdog:
-    """Kills the child when time is up or the caller gives up, and makes it give way to other programs."""
+    """Kills the child when time is up, the caller gives up or it takes too much memory, and makes it give way to others."""
 
-    def __init__(self, process: subprocess.Popen[bytes], deadline: float, cancel: threading.Event | None) -> None:
+    def __init__(
+        self, process: subprocess.Popen[bytes], deadline: float, cancel: threading.Event | None, memory_bytes: int
+    ) -> None:
         self.reason: HostErrorCode | None = None
+        self.taken = 0  # memory in bytes, if that was the reason
         self._process = process
         self._deadline = deadline
         self._cancel = cancel
+        self._memory_bytes = memory_bytes
         self._done = threading.Event()
         self._thread = threading.Thread(target=self._watch, name="csci-watchdog", daemon=True)
         self._thread.start()
 
     def _watch(self) -> None:
         gives_way = sys.platform != "linux"  # elsewhere it does already
-        while not self._done.wait(0.1):
+        while not self._done.wait(_LOOK_SECONDS):
             gives_way = gives_way or lower_group_priority(self._process.pid)
             if self._cancel is not None and self._cancel.is_set():
                 self.reason = "cancelled"
             elif awake() >= self._deadline:
                 self.reason = "timeout"
+            elif (taken := footprint(self._process.pid)) > self._memory_bytes:
+                self.reason, self.taken = "crashed", taken
             else:
                 continue
             self._process.kill()
@@ -244,8 +256,8 @@ def run(
             if cache is not None and compiled:
                 cache.put(unit.kernel, compiled)
         contents = [wasm, compiled, *distinct.values()]
-        # Machine code exists once more here, and once more there, where the system does not count it.
-        request = {**header, "memory_bytes": max(cap - 2 * len(compiled), 0)}
+        # Machine code exists once more here, and once more there, where the system does not count it if it is Linux.
+        request = {**header, "memory_bytes": max(cap - _UNCOUNTED_COPIES * len(compiled), 0)}
         reply, answer = _ask(request, contents, unit.limits.output_bytes, started, wall_seconds, cancel)
         if "stale" not in reply:
             execution, lockdown = _parse_reply(unit, reply, answer)
@@ -279,7 +291,7 @@ def _ask(
         _running.add(process)
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
-    watchdog = _Watchdog(process, started + wall_seconds, cancel)
+    watchdog = _Watchdog(process, started + wall_seconds, cancel, header["memory_bytes"])
     diagnostics = bytearray()
 
     def feed() -> None:
@@ -308,6 +320,9 @@ def _ask(
         process.kill()
         process.wait()
         watchdog.stop()
+        if watchdog.taken:
+            detail = f"out-of-memory: it was stopped at {watchdog.taken // 2**20} MiB"
+            raise HostError("crashed", _explained(detail, header)) from exc
         if watchdog.reason is not None:
             raise HostError(watchdog.reason, f"stopped after {awake() - started:.0f} s") from exc
         for helper in helpers:

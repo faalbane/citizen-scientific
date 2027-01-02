@@ -6,8 +6,10 @@ and signalling other processes, permanently.
 
 * **Linux**: Landlock denies the file system and TCP; a seccomp allowlist refuses every system call the engine has
   no use for. Works unprivileged.
-* **macOS, Windows**: only the WebAssembly sandbox and process separation for now. :func:`apply` reports what was
-  achieved so the harness can tell the volunteer instead of pretending.
+* **macOS**: Seatbelt allows no more than that either, see :mod:`csci.runtime.lockdown_macos`.
+* **Windows**: only the WebAssembly sandbox and process separation for now.
+
+:func:`apply` reports what was achieved so the harness can tell the volunteer instead of pretending.
 """
 
 from __future__ import annotations
@@ -22,6 +24,9 @@ import sys
 import time
 from pathlib import Path
 from typing import Final
+
+if sys.platform == "darwin":
+    from csci.runtime import lockdown_macos
 
 _PR_SET_PDEATHSIG = 1
 _PR_SET_NO_NEW_PRIVS = 38
@@ -230,7 +235,7 @@ def limit_memory(cap: int) -> None:
     """Cap this process's writable memory, so that a hostile module cannot use more than the owner of this computer allows.
 
     Not even while it is being compiled. If the cap is too low for a module, that is a host error and not a wrong result: the
-    guest's memory is reserved in full before it starts.
+    guest's memory is reserved in full before it starts. On macOS, the harness keeps the limit, see :func:`footprint`.
     """
     if sys.platform == "linux":
         import resource  # noqa: PLC0415 - POSIX only
@@ -241,6 +246,16 @@ def limit_memory(cap: int) -> None:
         resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+
+
+def footprint(pid: int) -> int:
+    """The memory that a sandbox process uses, in bytes, where the harness has to watch it, because the system does not.
+
+    0 on all other systems.
+    """
+    if sys.platform == "darwin":
+        return lockdown_macos.footprint(pid)
+    return 0
 
 
 def _wait_until_alone() -> None:
@@ -261,6 +276,9 @@ def apply() -> list[str]:
     Raises OSError if a mechanism exists on this system but could not be applied: that is a broken environment, not
     a reason to carry on with less protection.
     """
+    if sys.platform == "darwin":
+        lockdown_macos.end_without_a_report()
+        return ["seatbelt"] if lockdown_macos.confine() else []
     if sys.platform != "linux":
         return []
     _wait_until_alone()

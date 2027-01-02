@@ -50,6 +50,7 @@ Another push to the same branch cancels the run before it.
   expect `time.monotonic()` to have moved. Its numbers for errors differ from those of Linux.
 * On macOS and Windows, `J.txt` and `j.txt` are one file.
 * Compiled kernels look different on ARM. Search for data in them, not for machine code.
-* The lockdown of the sandbox (Landlock, seccomp, the memory limit) exists only on Linux.
+* Every system has a lockdown of its own: Landlock, seccomp and a limit for data on Linux, Seatbelt and a limit for address space on
+  macOS, none on Windows. What works on one of them says nothing about the others.
 * When threads are involved, make the order certain, and wait for the thing itself (`eventually` in `tests/net/support.py`). Sleeping
   fails on a busy computer sooner or later.

@@ -26,6 +26,15 @@ that somebody is wrong, and anybody can find out who. Everything below protects 
   and programs with one huge function, as Go makes them, failed at every limit.
 * **An engine setting that sounds harmless can cost a lot.** External references are off because they doubled the memory that the engine
   reserves.
+* **The second wall is a list of system calls, on macOS too.** Most profiles for Seatbelt deny everything and then allow files and
+  services by their names. In the version of its language that they are written in, "everything" leaves out a quarter of all
+  operations. A process could still read the environment of the harness, and the number of the computer. The newest version, with
+  nothing but a list of calls, leaves nothing open.
+* **Messages are not on that list.** On ARM Macs, making an engine takes one to the kernel. So the engine is made before the wall goes
+  up, and for that, two numbers are read out of the kernel before. Whoever can send messages can also talk to every service that the
+  process was connected to earlier, whatever the profile says.
+* **A Mac limits address space, not memory.** Whatever was reserved before the limit can still be filled. Therefore the harness watches
+  as well. The option of `taskpolicy` that promises a limit has no effect for ordinary users.
 
 ## Trust
 

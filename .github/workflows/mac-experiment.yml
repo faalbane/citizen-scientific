@@ -1,0 +1,72 @@
+name: mac experiment
+on:
+  push:
+    branches: [claude/mac]
+permissions:
+  contents: read
+concurrency:
+  group: mac-experiment
+  cancel-in-progress: true
+env:
+  CSCI_CACHE_DIR: ${{ github.workspace }}/.csci-cache
+jobs:
+  look:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, xcode-27, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - name: walls
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          {
+            set +e
+            sw_vers
+            uv run --no-sync pytest -q --maxfail=20 tests/runtime/test_lockdown_macos.py tests/runtime/test_sandbox.py tests/cli/test_volunteer.py -p no:cacheprovider --durations=8 2>&1 | tail -150
+            uv run --no-sync csci doctor
+          } 2>&1 | tee "$RUNNER_TEMP/walls.txt"
+      - name: report walls
+        if: ${{ !cancelled() }}
+        run: python3 "$GITHUB_WORKSPACE/experiment/report.py" walls "$RUNNER_TEMP/walls.txt"
+      - name: denials
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          {
+            uv run --no-sync python -u experiment/alloc.py
+          } 2>&1 | tee "$RUNNER_TEMP/denials.txt"
+      - name: report denials
+        if: ${{ !cancelled() }}
+        run: python3 "$GITHUB_WORKSPACE/experiment/report.py" denials "$RUNNER_TEMP/denials.txt"
+      - name: rosetta
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          {
+            set +e
+            if [ "$(uname -m)" = arm64 ]; then
+              /usr/bin/pgrep oahd; uv venv --managed-python --python cpython-3.13-macos-x86_64 rosetta && uv pip install --python rosetta --only-binary cryptography,wasmtime,pydantic-core -e '.[hub]' pytest hypothesis pytest-timeout 2>&1 | tail -12
+              rosetta/bin/python -c "import platform; print(platform.machine())"
+              rosetta/bin/python -m csci doctor
+              rosetta/bin/python -m pytest -q --maxfail=5 tests/runtime/test_lockdown_macos.py tests/runtime/test_sandbox.py -p no:cacheprovider 2>&1 | tail -60
+            fi
+          } 2>&1 | tee "$RUNNER_TEMP/rosetta.txt"
+      - name: report rosetta
+        if: ${{ !cancelled() }}
+        run: python3 "$GITHUB_WORKSPACE/experiment/report.py" rosetta "$RUNNER_TEMP/rosetta.txt"

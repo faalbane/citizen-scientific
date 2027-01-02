@@ -100,7 +100,14 @@ and then gives up its privileges before it looks at the kernel:
   memory, threads, clocks and the pipes it already has, and refuses all others, including those that open files, create
   sockets or start programs. Both work without special rights. The process cannot use more memory than the harness has set
   aside for the task, not even to compile the kernel.
-* **macOS, Windows**: nothing beyond WebAssembly and the separate process, so far. The kernel's own memory is limited, that of
-  the compiler is not.
+* **macOS**: Seatbelt, which also confines the processes of browsers, allows about sixty system calls for the same purposes and
+  refuses everything else. None of them can send a message, and that is how a program on a Mac reaches the keychain, the
+  clipboard, the screen and nearly everything else. This works without special rights too. The process cannot reserve more
+  memory than the harness has set aside for the task, and the harness looks fifty times a second how much it uses, and stops
+  it beyond that.
+* **Windows**: nothing beyond WebAssembly and the separate process, so far. The kernel's own memory is limited, that of the
+  compiler is not.
+
+`csci doctor` says which of these a computer has. If there is none, `csci work` asks for a decision before it starts.
 
 The harness does not trust the answers it gets back: it checks their size and form and recomputes every digest.

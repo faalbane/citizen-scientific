@@ -32,12 +32,13 @@ New volunteers get one or two tasks at a time. After a few accepted results that
 Tasks are programs written by people you do not know. csci treats them accordingly:
 
 * They run in a sandbox without files, network, clock or any other access to your computer. All they can do is calculate.
-* On Linux, the operating system enforces that a second time, in case the sandbox has a hole.
+* On Linux and macOS, the operating system enforces that a second time, in case the sandbox has a hole.
 * They run at the lowest priority, so your own programs go first, and within the limits you set.
 
-On macOS and Windows, the second barrier does not exist yet, and a task that is unusually expensive to compile can take more
-memory than you allowed. `csci work` tells you and asks you to confirm with `--wasm-only`. Running it in Docker gives you the Linux
-protection.
+On Windows, the second barrier does not exist yet, and a task that is unusually expensive to compile can take more memory than you
+allowed. `csci work` tells you and asks you to confirm with `--wasm-only`. Running it in Docker gives you the Linux protection.
+The same happens on a macOS or Linux that is too old, and on a Mac when another program has put csci into a sandbox of its own.
+`csci doctor` shows what protects you.
 
 Containers and systemd services share the processor among themselves before the priority inside them counts. If csci runs in
 one of its own, give that a low weight as well: `docker run --cpu-shares 2`, or `CPUWeight=idle` in the unit.
