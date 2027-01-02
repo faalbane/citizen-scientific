@@ -272,6 +272,7 @@ class Decisions(Graphs):
 
     def _strike(self, tx: sqlite3.Connection, worker: str) -> None:
         """One wrong result. Could be a cosmic ray, so it costs trust first and membership only when it keeps happening."""
+        self.meter.count("rejected")
         tx.execute(
             "UPDATE workers SET overruled_at = ?, rejected = rejected + 1, streak = 0 WHERE id = ?",
             (self.now(), worker),
@@ -586,6 +587,7 @@ class Decisions(Graphs):
     def _retract(self, tx: sqlite3.Connection, job: sqlite3.Row, right: Outcome) -> None:
         """An accepted result was wrong. Say so in the log, record the right one, and redo whatever was built on it."""
         now, wrong = self.now(), outcome_of(job)
+        log.warning("retracted log entry %d: executing job %d again gave a different result", job["receipt"], job["id"])
         self.log.append(
             tx,
             RetractEntry(

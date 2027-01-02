@@ -55,6 +55,15 @@ def parse_port(text: str) -> int:
     return int(text)
 
 
+def parse_listener(text: str) -> tuple[str, int]:
+    """``127.0.0.1:9464`` or ``[::1]:9464``. A port alone means this computer only."""
+    host, _, port = text.rpartition(":")
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if (":" in bare) != (bare != host) or (not host and ":" in text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not an address with a port, such as 127.0.0.1:9464")
+    return bare or "127.0.0.1", parse_port(port)
+
+
 def parse_line(text: str) -> str:
     """A title or a reason that others will read."""
     try:

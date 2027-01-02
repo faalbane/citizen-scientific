@@ -22,6 +22,7 @@ from csci.canonical import parse_json
 from csci.hub.config import GIB, HubConfig
 from csci.hub.db import Database, row_or_none
 from csci.hub.log import TransparencyLog
+from csci.hub.meter import Meter
 from csci.identity import Identity
 from csci.model import CertificatePolicy, Limits, Outcome, Policy, QuorumPolicy, Unit
 from csci.protocol import HubInfo
@@ -89,8 +90,10 @@ class HubState:
         clock: Callable[[], float] = time.time,
         rng: random.Random | None = None,
         durable: bool = True,
+        meter: Meter | None = None,
     ) -> None:
         self.root = root
+        self.meter = meter or Meter()  # what happens here, for the operator's monitoring
         self.config = config or HubConfig.load(root / "hub.toml")
         # The largest task to accept. If this machine does not have what the operator allows, the system would stop the referee
         # in the middle of a task, again and again, and the computation would fail.
@@ -102,6 +105,7 @@ class HubState:
         self.now = clock
         self._random = rng or random.SystemRandom()
         self.db = Database(root / "hub.db", durable=durable)
+        self.db.on_write = self.meter.wrote
         try:
             self.log = TransparencyLog(self.db, self.identity, root / "checkpoint")
             with self.db.write() as tx:

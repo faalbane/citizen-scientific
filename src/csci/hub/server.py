@@ -17,6 +17,7 @@ import uvicorn
 from csci.hub.app import create_app
 from csci.hub.config import HubConfig
 from csci.hub.core import Hub
+from csci.hub.metrics import Listener, Observed, Page
 from csci.hub.referee import Referee
 
 log = logging.getLogger("csci.hub")
@@ -43,7 +44,7 @@ class Service:
             # Going through all files can take minutes. Leases must expire meanwhile.
             threading.Thread(target=self._garbage_collection, name="csci-garbage", daemon=True),
         ]
-        self.app = create_app(hub, self.health)
+        self.app = Observed(create_app(hub, self.health), hub.meter)
 
     def start(self) -> None:
         self.hub.wake_up()
@@ -97,6 +98,7 @@ def _server(service: Service, host: str, port: int) -> uvicorn.Server:
             host=host,
             port=port,
             log_level="warning",
+            log_config=None,  # where messages go is for the program to say, not for its web server
             access_log=False,
             proxy_headers=False,  # csci resolves the caller itself, from the operator's list of proxies
             server_header=False,
@@ -118,15 +120,20 @@ def _allow_many_files() -> None:
             resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
 
 
-def serve(root: Path, host: str, port: int) -> None:
-    """Run the hub in ``root`` until interrupted."""
+def serve(root: Path, host: str, port: int, metrics: tuple[str, int] | None = None) -> None:
+    """Run the hub in ``root`` until interrupted. ``metrics`` is where the operator's monitoring finds its numbers."""
     _allow_many_files()
     hub = Hub(root)
     service = Service(hub)
+    listener = Listener(Page(hub, service.health), *metrics) if metrics else None
     service.start()
     try:
+        if listener is not None:
+            listener.start()
         _server(service, host, port).run()
     finally:
+        if listener is not None:
+            listener.stop()
         service.stop()
         hub.close()
 

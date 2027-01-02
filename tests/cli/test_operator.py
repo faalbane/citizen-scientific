@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -237,6 +238,51 @@ def test_log_messages_are_shown_and_cannot_control_the_terminal(capsys: pytest.C
         logging.getLogger("csci.http").info("not interesting")
     assert capsys.readouterr().err == "WARNING asked for /x [2J \nfake line\n"
     assert (list(logger.handlers), logger.level, logger.propagate) == before
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_a_hub_that_is_watched_by_programs(directory: Path) -> None:
+    """Every message is one line of JSON, from the first to the last, and the numbers are there as well."""
+    port, numbers = free_port(), free_port()
+    options = ("--port", port, "--log-format", "json", "--metrics", numbers, "--host", EVERYWHERE)
+    with process("hub", "serve", directory, *options) as server:
+        opening = json.loads(read_until(server, "is open"))
+        assert opening["message"] == "Folding at Example University is open"
+        assert (opening["level"], opening["logger"]) == ("info", "csci.hub")
+        assert opening["hub"] == Identity.load(directory / "hub.pem").id
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", opening["time"])
+        _wait_for(port)
+        with urllib.request.urlopen(f"http://127.0.0.1:{numbers}/metrics", timeout=5) as answer:
+            assert b'csci_requests_total{kind="read",status="200"} 1\n' in answer.read()
+        with socket.create_connection(("127.0.0.1", port)) as stranger:
+            stranger.sendall(b"rubbish\r\n\r\n")
+            stranger.recv(1000)
+        server.send_signal(signal.SIGTERM)
+        rest, _ = server.communicate(timeout=60)
+        messages = [json.loads(line) for line in rest.splitlines()]
+        assert server.returncode == 0
+    assert any("without encryption" in message["message"] for message in messages)
+    assert any(message["logger"].startswith("uvicorn") for message in messages), "the web server's are among them"
+    assert messages[-1]["message"] == "stopped"
+    assert "127.0.0.1" not in rest, "nobody's address is written down"
+
+
+def test_a_hub_that_cannot_start_says_so_in_the_same_way(cli: Cli, directory: Path) -> None:
+    (directory / "hub.pem").unlink()
+    result = cli("hub", "serve", directory, "--log-format", "json")
+    assert (result.status, result.out) == (2, "")
+    message = json.loads(result.err)
+    assert message["level"] == "critical"
+    assert "hub.pem is missing. Restore the hub from a backup" in message["message"]
+
+
+def test_a_port_for_the_numbers_that_is_taken(cli: Cli, directory: Path) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        taken = listener.getsockname()[1]
+        result = cli("hub", "serve", directory, "--port", free_port(), "--metrics", f"127.0.0.1:{taken}")
+    assert (result.status, result.out) == (2, "")
+    assert result.err == f"csci: port {taken} is already in use. Choose another one with --metrics.\n"
 
 
 # --- a newer csci ---------------------------------------------------------------------------------------

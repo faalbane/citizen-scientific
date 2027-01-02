@@ -16,15 +16,15 @@ import sqlite3
 import tarfile
 import tempfile
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from ipaddress import ip_address
 from pathlib import Path
 from typing import IO, Final
 
 from csci.blobs import BlobStore
-from csci.cli.console import Console, logging_to_stderr
-from csci.cli.errors import FINE, CliError, needs_extra
+from csci.cli.console import Console, JsonFormatter, logging_to_stderr
+from csci.cli.errors import EXPLAINED, FINE, TROUBLE, CliError, explain, needs_extra
 from csci.cli.locks import held
 from csci.cli.session import own_identity
 from csci.cli.values import format_size, format_time, plural
@@ -36,6 +36,8 @@ from csci.model import Limits
 from csci.paths import patiently
 from csci.runtime.sandbox import memory_needed
 from csci.worker.platform import total_memory
+
+log = logging.getLogger("csci.hub")
 
 LOCK_FILE: Final = "serve.lock"
 SETTINGS: Final = "hub.toml"
@@ -113,19 +115,17 @@ def upgrade(args: argparse.Namespace, console: Console) -> int:
     directory: Path = args.directory
     check_is_whole(directory)
     with serving_alone(directory):
-        copy = _bring_up_to_date(directory, console)
+        copy = _bring_up_to_date(directory, console.note)
     if copy is None:
         console.say(f"The database of the hub in {directory} is up to date.")
     return FINE
 
 
-def _bring_up_to_date(directory: Path, console: Console) -> Path | None:
+def _bring_up_to_date(directory: Path, say: Callable[[str], None]) -> Path | None:
     """Do what a newer csci needs. Call this while nobody else can serve the hub."""
-    copy = migrations.upgrade(directory, console.note)
+    copy = migrations.upgrade(directory, say)
     if copy is not None:
-        console.note(
-            f"The database is up to date. Delete {copy} once you are sure that you will not go back to the older csci."
-        )
+        say(f"The database is up to date. Delete {copy} once you are sure that you will not go back to the older csci.")
     return copy
 
 
@@ -167,53 +167,79 @@ def _referee_memory(available: int) -> int:
 
 
 def serve(args: argparse.Namespace, console: Console) -> int:
-    directory: Path = args.directory
     with needs_extra("hub"):
         from csci.hub.server import serve as serve_hub  # noqa: PLC0415 - volunteers do not have these packages
+    for_programs = args.log_format == "json"
+    layout = JsonFormatter() if for_programs else "%(asctime)s %(levelname)s %(name)s: %(message)s"
+    with logging_to_stderr(logging.INFO, layout, also=("uvicorn", "asyncio")):
+        try:
+            _serve(args, console, serve_hub, for_programs=for_programs)
+        except EXPLAINED as exc:
+            if not for_programs:
+                raise
+            log.critical("%s", explain(exc))  # whoever reads the messages of a hub wants to know why there are no more
+            return TROUBLE
+    return FINE
+
+
+def _serve(args: argparse.Namespace, console: Console, serve_hub: Callable[..., None], *, for_programs: bool) -> None:
+    directory: Path = args.directory
+    warn = log.warning if for_programs else console.warn
     check_is_whole(directory)
     with serving_alone(directory):
-        _bring_up_to_date(directory, console)
+        _bring_up_to_date(directory, log.info if for_programs else console.note)
         with opened(directory) as hub:  # find out what is wrong with it before announcing anything
             config, identity = hub.config, hub.id
         check_can_listen(args.host, args.port)
+        if args.metrics is not None:
+            check_can_listen(args.metrics[0], args.metrics[1], "--metrics")
         address = f"http://{_public_host(args.host)}:{args.port}"
-        console.say(f"{config.name} is open", "bold")
-        console.say(f"Volunteers  csci work {address}")
-        console.say(f"Dashboard   {address}/")
-        console.say(f"Hub key     {identity}")
         # Whoever finds something else here than in their hub.toml has lost a part of that file.
         who = "anybody may contribute" if config.registration == "open" else "only volunteers whom you approve"
-        console.say(f"Open to     {who}")
-        console.say(f"Proxies     {', '.join(config.trusted_proxies) or 'none'}")
+        proxies = ", ".join(config.trusted_proxies) or "none"
+        if for_programs:
+            about = {"address": address, "hub": identity, "open_to": who, "proxies": proxies}
+            log.info("%s is open", config.name, extra=about)
+        else:
+            console.say(f"{config.name} is open", "bold")
+            console.say(f"Volunteers  csci work {address}")
+            console.say(f"Dashboard   {address}/")
+            console.say(f"Hub key     {identity}")
+            console.say(f"Open to     {who}")
+            console.say(f"Proxies     {proxies}")
+            if args.metrics is not None:
+                console.say(f"Metrics     http://{_in_address(args.metrics[0])}:{args.metrics[1]}/metrics")
         if not _is_loopback(args.host) and not config.trusted_proxies:
-            console.warn(
+            warn(
                 f"listening on {args.host} without encryption. Somebody on the way could pose as this hub when a volunteer "
                 "connects for the first time, and csci refuses such addresses outside of private networks. Put a web server "
                 "with TLS in front, and name it under trusted_proxies in hub.toml."
             )
         needed = memory_needed(Limits(memory_bytes=config.referee_memory_bytes)) * config.referee_cores
         if needed > total_memory():
-            console.warn(
+            warn(
                 f"checking the largest tasks that this hub accepts takes {format_size(needed)} of memory, and this computer has "
                 f"{format_size(total_memory())}. The system would stop the check, and the computation would fail. Lower "
                 "referee_memory_bytes or referee_cores in hub.toml."
             )
-        console.say("Ctrl-C stops it. Volunteers keep their work and deliver it when the hub is back.")
-        layout = "%(asctime)s %(levelname)s %(name)s: %(message)s"
-        with logging_to_stderr(logging.INFO, layout), contextlib.suppress(KeyboardInterrupt):  # how a hub is stopped
-            serve_hub(directory, args.host, args.port)
-    console.say("Stopped.")
-    return FINE
+        if not for_programs:
+            console.say("Ctrl-C stops it. Volunteers keep their work and deliver it when the hub is back.")
+        with contextlib.suppress(KeyboardInterrupt):  # how a hub is stopped
+            serve_hub(directory, args.host, args.port, args.metrics)
+    if for_programs:
+        log.info("stopped")
+    else:
+        console.say("Stopped.")
 
 
-def check_can_listen(host: str, port: int) -> None:
+def check_can_listen(host: str, port: int, option: str = "--port") -> None:
     """Try it, because the web server would only log the reason and exit."""
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     try:
         socket.create_server((host, port), family=family).close()
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            raise CliError(f"port {port} is already in use. Choose another one with --port.") from exc
+            raise CliError(f"port {port} is already in use. Choose another one with {option}.") from exc
         reason = str(exc.strerror or exc).split(" (while", 1)[0]  # Python repeats the address here
         raise CliError(f"cannot listen on {host}, port {port}: {reason}.") from exc
 
@@ -231,9 +257,11 @@ def _public_host(host: str) -> str:
         address = ip_address(host)
     except ValueError:
         return host
-    if address.is_unspecified:
-        return "ADDRESS-OF-THIS-COMPUTER"
-    return f"[{host}]" if address.version == 6 else host
+    return "ADDRESS-OF-THIS-COMPUTER" if address.is_unspecified else _in_address(host)
+
+
+def _in_address(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
 
 
 # --- looking --------------------------------------------------------------------------------------------

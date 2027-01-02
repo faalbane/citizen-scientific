@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from typing import Any, Final, Literal, TextIO
 
 from csci.text import blanked
@@ -43,20 +44,51 @@ class PlainFormatter(logging.Formatter):
         return "\n".join(clean(line) for line in super().format(record).split("\n"))
 
 
+class JsonFormatter(logging.Formatter):
+    """One JSON object on one line for every message, for programs that collect logs.
+
+    Whatever a message gets as ``extra`` becomes a field of its own. Everything beyond ASCII is escaped.
+    """
+
+    _USUAL: Final = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | {
+        "message",
+        "asctime",
+        "taskName",
+    }
+
+    def format(self, record: logging.LogRecord) -> str:
+        written = datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds")
+        line = {
+            "time": written.replace("+00:00", "Z"),
+            "level": record.levelname.lower(),
+            "logger": record.name,
+            "message": record.getMessage(),
+            **{name: value for name, value in record.__dict__.items() if name not in self._USUAL},
+        }
+        if record.exc_info:
+            line["exception"] = self.formatException(record.exc_info)
+        return json.dumps(line, default=str)
+
+
 @contextmanager
-def logging_to_stderr(level: int, layout: str = "%(message)s") -> Iterator[None]:
-    """Show csci's own log messages from ``level`` on while the block runs."""
-    logger, handler = logging.getLogger("csci"), logging.StreamHandler()
-    handler.setFormatter(PlainFormatter(layout))
-    before = logger.level, logger.propagate
-    logger.addHandler(handler)
-    logger.setLevel(level)
-    logger.propagate = False
+def logging_to_stderr(
+    level: int, layout: str | logging.Formatter = "%(message)s", *, also: Sequence[str] = ()
+) -> Iterator[None]:
+    """Show csci's own log messages from ``level`` on while the block runs, and those of the loggers ``also``."""
+    handler = logging.StreamHandler()
+    handler.setFormatter(PlainFormatter(layout) if isinstance(layout, str) else layout)
+    loggers = [logging.getLogger(name) for name in ("csci", *also)]
+    before = [(logger, logger.level, logger.propagate) for logger in loggers]
+    for logger in loggers:
+        logger.addHandler(handler)
+        logger.setLevel(level)
+        logger.propagate = False
     try:
         yield
     finally:
-        logger.removeHandler(handler)
-        logger.level, logger.propagate = before
+        for logger, earlier, propagate in before:
+            logger.removeHandler(handler)
+            logger.level, logger.propagate = earlier, propagate
 
 
 class Console:

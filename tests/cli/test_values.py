@@ -37,6 +37,7 @@ def test_durations(text: str, seconds: float) -> None:
         *[(values.parse_duration, text) for text in ("", "30", "-1h", "0m", "1h30", "h", "1y", "nan h")],
         *[(values.parse_count, text) for text in ("", "0", "-1", "1.5", "two", "²")],
         *[(values.parse_port, text) for text in ("", "0", "65536", "http")],
+        *[(values.parse_listener, text) for text in ("", ":", ":80", "::1:80", "[::1]", "host", "[host]:80", "a:b:80")],
         *[(values.parse_replay, text) for text in ("", "some", "-1", "1.5")],
         *[(values.parse_volunteer_name, text) for text in ("", "x" * 41, "two\nlines", "\x1b[31mred")],
         *[(values.parse_line, text) for text in ("", "x" * 201, "bell\a")],
@@ -90,3 +91,16 @@ def test_formats() -> None:
 def test_every_size_that_is_shown_can_be_typed() -> None:
     for size in (2**20, 512 * 2**20, 3 * 2**29):
         assert values.parse_size(values.format_size(size)) == size
+
+
+@pytest.mark.parametrize(
+    ("text", "meant"),
+    [
+        ("9464", ("127.0.0.1", 9464)),
+        ("0.0.0.0:1", ("0.0.0.0", 1)),  # noqa: S104 - what an operator might type
+        ("[::1]:9464", ("::1", 9464)),
+        ("localhost:9464", ("localhost", 9464)),
+    ],
+)
+def test_where_to_listen(text: str, meant: tuple[str, int]) -> None:
+    assert values.parse_listener(text) == meant

@@ -18,6 +18,7 @@ from csci.cli.values import (
     parse_id,
     parse_key,
     parse_line,
+    parse_listener,
     parse_port,
     parse_replay,
     parse_size,
@@ -430,6 +431,18 @@ computing and deliver their results when the hub is back.
     parser.add_argument("--host", default="127.0.0.1", metavar="H", help="address to listen on (default: 127.0.0.1)")
     parser.add_argument(
         "--port", type=parse_port, default=DEFAULT_PORT, help=f"port to listen on (default: {DEFAULT_PORT})"
+    )
+    parser.add_argument(
+        "--metrics",
+        type=parse_listener,
+        metavar="H:PORT",
+        help="also offer numbers for Prometheus at http://H:PORT/metrics, such as 127.0.0.1:9464; not for the public",
+    )
+    parser.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        default="text",
+        help="how to write messages to standard error: for people, or one JSON object for each (default: text)",
     )
 
     command(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import json
+import logging
 import os
 import struct
 import subprocess
@@ -12,7 +14,7 @@ from collections.abc import Callable
 import pytest
 
 from csci.cli import console as module
-from csci.cli.console import Console, clean
+from csci.cli.console import Console, JsonFormatter, clean, logging_to_stderr
 
 HOSTILE = "a\x1b[2Jb\r\nPROVEN HERE.\x07\u202egnp.exe\u2028c"
 
@@ -135,3 +137,23 @@ def test_paragraphs_fit_the_terminal(on_terminal: Callable[..., str]) -> None:
 def test_cleaning() -> None:
     assert clean("Zoë 東京 ✓") == "Zoë 東京 ✓"
     assert clean("\x00\x7f\x9b") == "   "
+
+
+def test_messages_for_programs(capsys: pytest.CaptureFixture[str]) -> None:
+    """One line each, whatever is in them, and with what the program said besides."""
+    with logging_to_stderr(logging.INFO, JsonFormatter(), also=("uvicorn",)):
+        logging.getLogger("csci.http").warning("asked for %s", "/x\x1b[2J\r\nfake line \u2028", extra={"run": "a-1"})
+        logging.getLogger("uvicorn.error").error("trouble")
+        logging.getLogger("somebody.else").error("not ours")
+        try:
+            _ = 1 / 0
+        except ZeroDivisionError:
+            logging.getLogger("csci.hub").exception("housekeeping failed")
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 3
+    assert all(line.isascii() and line.isprintable() for line in lines)
+    first, second, third = map(json.loads, lines)
+    assert first["message"] == "asked for /x\x1b[2J\r\nfake line \u2028"
+    assert (first["level"], first["logger"], first["run"]) == ("warning", "csci.http", "a-1")
+    assert set(second) == {"time", "level", "logger", "message"}
+    assert "ZeroDivisionError" in third["exception"]

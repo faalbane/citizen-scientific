@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Final
@@ -235,6 +236,8 @@ class Database:
         self._idle: list[sqlite3.Connection] = []  # for reading, while nobody does
         self._writer = self._connect()
         self._depth = 0
+        # Told after every change how many seconds it waited for others, and how many it kept others waiting.
+        self.on_write: Callable[[float, float], None] = lambda waited, held: None
         try:
             self._writer.execute("PRAGMA journal_mode = WAL")
             self._create_or_check_schema()
@@ -265,12 +268,13 @@ class Database:
     @contextmanager
     def write(self) -> Iterator[sqlite3.Connection]:
         """An exclusive transaction: committed when the block ends, rolled back if it raises. May be nested."""
+        asked = time.perf_counter()
         with self._lock:
             if self._depth:
                 yield self._writer
                 return
             self._writer.execute("BEGIN IMMEDIATE")
-            self._depth = 1
+            self._depth, began = 1, time.perf_counter()
             try:
                 yield self._writer
             except BaseException:
@@ -280,6 +284,7 @@ class Database:
                 self._writer.execute("COMMIT")
             finally:
                 self._depth = 0
+                self.on_write(began - asked, time.perf_counter() - began)
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
